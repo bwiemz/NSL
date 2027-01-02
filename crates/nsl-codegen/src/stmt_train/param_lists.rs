@@ -195,15 +195,16 @@ impl Compiler<'_> {
         builder: &mut FunctionBuilder,
         state: &mut FuncState,
         grad_accumulation_steps: i64,
+        fase_deferred: bool,
         csla_active: bool,
         num_params_val: Value,
         param_list: Value,
         surface_prev: Value,
     ) -> Result<Option<Value>, CodegenError> {
-        // These persist across batches within each accumulation window. Each buffer
-        // is zeros_like(param) and gets += each batch's grads, then zeroed after
-        // the optimizer step every N batches.
-        let accum_list = if grad_accumulation_steps > 1 {
+        // These persist across batches within each accumulation window (or
+        // single-step GPU FASE Deferred). Each buffer is zeros_like(param) and
+        // receives grads directly from the FASE hook.
+        let accum_list = if grad_accumulation_steps > 1 || fase_deferred {
             let list = self.compile_call_by_name(builder, "nsl_list_new", &[])?;
             // P0.1: grad-accumulation buffers under the MPartial surface.
             let surface_m_partial = builder.ins().iconst(cl_types::I8, SURFACE_M_PARTIAL);

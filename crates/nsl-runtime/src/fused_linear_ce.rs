@@ -866,6 +866,11 @@ pub extern "C" fn nsl_fused_lce_targets_i64_alloc(
             }
         }
         crate::cuda::inner::ensure_context();
+        if crate::cuda::step_graph::is_capturing()
+            && let Some(dev_ptr) = crate::cuda::step_graph::captured_lce_targets_dev(n)
+        {
+            return dev_ptr as i64;
+        }
         // Labels arrive in whatever form the loader/pipeline produced:
         // GPU f32 (batch dicts moved to device), CPU f64/f32, or narrow
         // CPU integer forms (int8 / u16 token streams). All are whole
@@ -978,7 +983,7 @@ pub fn normalize_fused_targets(targets: &mut [i64], vocab: i64) -> Result<(), (u
 #[unsafe(no_mangle)]
 pub extern "C" fn nsl_fused_lce_targets_i64_free(dev_ptr: i64) {
     #[cfg(feature = "cuda")]
-    if dev_ptr != 0 {
+    if dev_ptr != 0 && !crate::cuda::step_graph::is_captured_targets_ptr(dev_ptr as u64) {
         crate::cuda::inner::ensure_context();
         crate::cuda::inner::free_managed(dev_ptr as *mut std::os::raw::c_void);
     }

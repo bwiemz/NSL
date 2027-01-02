@@ -5,12 +5,14 @@ mod cli_reference;
 mod commands;
 mod debug;
 mod formatter;
+mod incremental_cache;
 mod loader;
 mod matmul_args;
 mod meta_flags;
 mod pipeline;
 mod mangling;
 mod resolver;
+mod skill_gen;
 mod specialize;
 mod standalone;
 mod stdlib_reference;
@@ -34,15 +36,15 @@ pub(crate) fn has_train_block(module: &nsl_ast::Module) -> bool {
 
     struct Find(bool);
     impl Visitor for Find {
-        fn visit_stmt(&mut self, stmt: &nsl_ast::stmt::Stmt) {
-            match stmt.kind {
+        fn visit_stmt(&mut self, arena: &nsl_ast::AstArena, stmt: nsl_ast::StmtId) {
+            match *arena.stmt_kind(stmt) {
                 StmtKind::TrainBlock(_) | StmtKind::DistillBlock(_) => self.0 = true,
-                _ => nsl_ast::visitor::walk_stmt(self, stmt),
+                _ => nsl_ast::visitor::walk_stmt(self, arena, stmt),
             }
         }
     }
     let mut find = Find(false);
-    find.visit_module(module);
+    nsl_ast::visitor::walk_module(&mut find, module);
     find.0
 }
 
@@ -53,13 +55,7 @@ fn main() {
     // its compile-time diagnostics go through `nsl_log!` like the runtime's,
     // so without this the two processes would interleave their own `seq`
     // sequences in one file (`events_stream_gate` pins single-writer seq).
-    nsl_runtime::events::opt_out_this_process();
-    // Install the toolchain's stderr subscriber with the runtime's
-    // `NSL_EVENTS` mirror registered, before the compiler's first
-    // `nsl_log!` line (which would otherwise install it without the
-    // mirror; harmless here since this process is opted out, but the
-    // registration order is then the same in every process).
-    nsl_runtime::log::ensure_installed();
+    nsl_log::ensure_installed();
     // Windows debug builds easily overflow the 1MB main-thread stack
     // because NSL's compile pipeline has deeply-nested passes (WRGA +
     // WGGO + source-AD + Cranelift lowering).  Run the real entry
@@ -96,8 +92,8 @@ fn main_inner() {
             nsl_cli::toolchain::enforce_pin(&args.file, args.ignore_toolchain_pin);
             commands::run::dispatch(args)
         }
-        Cli::Test { file, filter } => {
-            commands::test::run_test(&file, filter.as_deref());
+        Cli::Test { file, filter, all, format } => {
+            commands::test::run_test(&file, filter.as_deref(), all, format.into());
         }
         Cli::Export {
             file,
@@ -109,8 +105,43 @@ fn main_inner() {
         Cli::Convert { input, output } => {
             commands::convert::run_convert(&input, &output);
         }
+        Cli::New { name, template } => {
+            commands::init::run_new(&name, &template);
+        }
         Cli::Init { name } => {
             commands::init::run_init(&name);
+        }
+        Cli::Bench {
+            file,
+            iters,
+            warmup,
+            target,
+            format,
+        } => {
+            commands::bench::run(&file, iters, warmup, &target, format);
+        }
+        Cli::Guide { topic, format } => {
+            commands::guide::run(topic.as_deref(), format);
+        }
+        Cli::Map {
+            sig,
+            module,
+            effect,
+            format,
+        } => {
+            commands::map::run(
+                sig.as_deref(),
+                module.as_deref(),
+                effect.as_deref(),
+                format,
+            );
+        }
+        Cli::Show {
+            symbol,
+            docs,
+            format,
+        } => {
+            commands::show::run(symbol.as_deref(), docs.as_deref(), format);
         }
         Cli::Fmt { files, check } => {
             commands::fmt::run_fmt(&files, check);
@@ -164,6 +195,7 @@ fn main_inner() {
                 }
             }
         }
+        #[cfg(feature = "tokenizer-onig")]
         Cli::Tokenize { dirs, output, vocab_size, min_freq, ext, transition, max_token_bytes } => {
             commands::tokenize::run_tokenize(
                 &dirs, &output, vocab_size, min_freq, &ext, transition, max_token_bytes,
@@ -195,6 +227,42 @@ fn main_inner() {
                 Ok(md) => print!("{md}"),
                 Err(e) => {
                     nsl_log::nsl_log!(ERROR, "cli", "nsl doc stdlib: {e}");
+                    std::process::exit(1);
+                }
+            }
+        }
+        Cli::Doc { cmd: DocCmd::Skill } => {
+            use clap::CommandFactory as _;
+            let Some(root) = resolver::stdlib_roots().into_iter().next() else {
+                nsl_log::nsl_log!(
+                    ERROR,
+                    "cli",
+                    "nsl doc skill: no stdlib directory found"
+                );
+                std::process::exit(1);
+            };
+            match skill_gen::render_skill_md(&Cli::command(), &root) {
+                Ok(md) => print!("{md}"),
+                Err(e) => {
+                    nsl_log::nsl_log!(ERROR, "cli", "nsl doc skill: {e}");
+                    std::process::exit(1);
+                }
+            }
+        }
+        Cli::Doc { cmd: DocCmd::Llms } => {
+            use clap::CommandFactory as _;
+            let Some(root) = resolver::stdlib_roots().into_iter().next() else {
+                nsl_log::nsl_log!(
+                    ERROR,
+                    "cli",
+                    "nsl doc llms: no stdlib directory found"
+                );
+                std::process::exit(1);
+            };
+            match skill_gen::render_llms_txt(&Cli::command(), &root) {
+                Ok(txt) => print!("{txt}"),
+                Err(e) => {
+                    nsl_log::nsl_log!(ERROR, "cli", "nsl doc llms: {e}");
                     std::process::exit(1);
                 }
             }

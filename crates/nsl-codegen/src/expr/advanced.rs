@@ -5,7 +5,8 @@ use cranelift_codegen::ir::{BlockArg, InstBuilder, MemFlagsData, Value};
 use cranelift_frontend::FunctionBuilder;
 use cranelift_module::Module;
 
-use nsl_ast::expr::{Expr, ExprKind};
+use nsl_ast::expr::ExprKind;
+use nsl_ast::ExprId;
 use nsl_ast::operator::BinOp;
 use nsl_ast::stmt::{Block, StmtKind};
 use nsl_ast::Symbol;
@@ -24,7 +25,8 @@ impl Compiler<'_> {
         state: &mut FuncState,
         block: &Block,
     ) -> Result<Value, CodegenError> {
-        if block.stmts.is_empty() {
+        let stmts = self.arena.stmts(block.stmts).to_vec();
+        if stmts.is_empty() {
             return Err(CodegenError::new("block expression must end with a value"));
         }
 
@@ -36,7 +38,7 @@ impl Compiler<'_> {
         // statements' to free.
         let outer_floor = state.cleanup.temp_floor;
         state.cleanup.temp_floor = state.cleanup.tensor_temporaries.len();
-        for stmt in &block.stmts[..block.stmts.len() - 1] {
+        for &stmt in &stmts[..stmts.len() - 1] {
             self.compile_stmt(builder, state, stmt)?;
             if state
                 .current_block
@@ -60,7 +62,8 @@ impl Compiler<'_> {
         // accident of the current arm population.
         state.cleanup.dispatch_fresh.clear();
         state.cleanup.temp_floor = outer_floor;
-        let result = match &block.stmts[block.stmts.len() - 1].kind {
+        let last_stmt = stmts[stmts.len() - 1];
+        let result = match *self.arena.stmt_kind(last_stmt) {
             StmtKind::Expr(expr) => self.compile_expr(builder, state, expr),
             _ => Err(CodegenError::new("block expression must end with a value")),
         };
@@ -92,10 +95,10 @@ impl Compiler<'_> {
         &mut self,
         builder: &mut FunctionBuilder,
         state: &mut FuncState,
-        condition: &Expr,
-        then_expr: &Expr,
-        else_expr: &Expr,
-        full_expr: &Expr,
+        condition: ExprId,
+        then_expr: ExprId,
+        else_expr: ExprId,
+        full_expr: ExprId,
     ) -> Result<Value, CodegenError> {
         state.flags.conditional_depth += 1;
         let cond_val = self.compile_condition(builder, state, condition);
@@ -119,7 +122,10 @@ impl Compiler<'_> {
         // `owned_temporaries` where statement cleanup would see them.
         let owned_base_len = state.cleanup.owned_temporaries.len();
 
-        let result_sem_ty = self.node_type(full_expr.id).clone();
+        let full_node_id = self.arena.expr_id(full_expr);
+        let then_node_id = self.arena.expr_id(then_expr);
+        let else_node_id = self.arena.expr_id(else_expr);
+        let result_sem_ty = self.node_type(full_node_id).clone();
         let result_type = nsl_type_to_cl(&result_sem_ty);
         builder.append_block_param(merge_block, result_type);
         // Where the checker does not know the type, no arm is given a
@@ -132,7 +138,7 @@ impl Compiler<'_> {
         let converted = self
             .releasing
             .ifs
-            .get(&full_expr.id)
+            .get(&full_node_id)
             .copied()
             .filter(|_| !state.flags.in_dtype_method);
         builder
@@ -160,7 +166,7 @@ impl Compiler<'_> {
         let then_val = self.coerce_expr_value(
             builder,
             then_val,
-            &self.node_type(then_expr.id).clone(),
+            &self.node_type(then_node_id).clone(),
             &result_sem_ty,
         );
         // Each arm of an `if` that yields a tuple hands on a reference.
@@ -187,7 +193,7 @@ impl Compiler<'_> {
                 then_result_is_temp = true;
             }
             if converted.is_some() {
-                if !then_result_is_temp && self.releasing.arms.contains(&then_expr.id) {
+                if !then_result_is_temp && self.releasing.arms.contains(&then_node_id) {
                     self.retain_unknown(builder, then_val)?;
                 }
             } else if untyped && !then_result_is_temp {
@@ -259,7 +265,7 @@ impl Compiler<'_> {
         let else_val = self.coerce_expr_value(
             builder,
             else_val,
-            &self.node_type(else_expr.id).clone(),
+            &self.node_type(else_node_id).clone(),
             &result_sem_ty,
         );
         // Each arm of an `if` that yields a tuple hands on a reference.
@@ -285,7 +291,7 @@ impl Compiler<'_> {
                 else_result_is_temp = true;
             }
             if converted.is_some() {
-                if !else_result_is_temp && self.releasing.arms.contains(&else_expr.id) {
+                if !else_result_is_temp && self.releasing.arms.contains(&else_node_id) {
                     self.retain_unknown(builder, else_val)?;
                 }
             } else if untyped && !else_result_is_temp {
@@ -377,7 +383,7 @@ impl Compiler<'_> {
         } else if arm_borrows {
             // Releasing the merged value would release someone else's tensor
             // on that path. What the other arm made leaks.
-            state.borrowed_ifs.insert(full_expr.id);
+            state.borrowed_ifs.insert(full_node_id);
         } else if arm_untracked {
             // A call's result may be no tensor at all, which the statement's
             // cleanup cannot take. What a temporary arm made leaks unless a
@@ -404,15 +410,15 @@ impl Compiler<'_> {
     /// still hands over a reference: a call's result, an inner `if` whose
     /// arms do, or a literal, which holds nothing. A name, an element or a
     /// field read is someone else's.
-    fn arm_hands_reference(&self, state: &FuncState, arm: &Expr) -> bool {
-        let arm = super::unparenthesized(arm);
-        match &arm.kind {
+    fn arm_hands_reference(&self, state: &FuncState, arm: ExprId) -> bool {
+        let arm = super::unparenthesized(&self.arena, arm);
+        match self.arena.expr_kind(arm) {
             ExprKind::IntLiteral(_)
             | ExprKind::FloatLiteral(_)
             | ExprKind::BoolLiteral(_)
             | ExprKind::StringLiteral(_)
             | ExprKind::NoneLiteral => true,
-            ExprKind::IfExpr { .. } => !state.borrowed_ifs.contains(&arm.id),
+            ExprKind::IfExpr { .. } => !state.borrowed_ifs.contains(&self.arena.expr_id(arm)),
             _ => self.expr_call_returns_owning_ref(arm),
         }
     }
@@ -750,7 +756,7 @@ impl Compiler<'_> {
         &mut self,
         builder: &mut FunctionBuilder,
         state: &mut FuncState,
-        object: &Expr,
+        object: ExprId,
         model_name: &str,
         method_name: &str,
         args: &[nsl_ast::expr::Arg],
@@ -793,19 +799,19 @@ impl Compiler<'_> {
         let escape_key = crate::escape::method_key(model_name, method_name);
         if std::env::var("NSL_DEBUG_ESCAPE").as_deref() == Ok("1") {
             let flags: Vec<bool> = (args.iter().enumerate())
-                .map(|(i, arg)| self.releases_argument(&escape_key, i, &arg.value))
+                .map(|(i, arg)| self.releases_argument(&escape_key, i, arg.value))
                 .collect();
             nsl_log::nsl_log!(INFO, "codegen", "[escape/site] {escape_key} nargs={} captive={flags:?}", args.len());
         }
         let mut arg_vals = vec![self_val];
         for (i, arg) in args.iter().enumerate() {
-            let v = if self.releases_argument(&escape_key, i, &arg.value) {
-                self.compile_nested_expr(builder, state, &arg.value)?
+            let v = if self.releases_argument(&escape_key, i, arg.value) {
+                self.compile_nested_expr(builder, state, arg.value)?
             } else {
-                self.compile_expr(builder, state, &arg.value)?
+                self.compile_expr(builder, state, arg.value)?
             };
-            self.hold_if_kept(builder, state, &escape_key, i, &arg.value, v)?;
-            arg_vals.push(self.narrow_int_param(builder, &mangled, i + 1, &arg.value, v));
+            self.hold_if_kept(builder, state, &escape_key, i, arg.value, v)?;
+            arg_vals.push(self.narrow_int_param(builder, &mangled, i + 1, arg.value, v));
         }
 
         self.compile_call_by_name(builder, &mangled, &arg_vals)
@@ -815,7 +821,7 @@ impl Compiler<'_> {
         &mut self,
         builder: &mut FunctionBuilder,
         state: &mut FuncState,
-        object: &Expr,
+        object: ExprId,
         method: &str,
         args: &[nsl_ast::expr::Arg],
     ) -> Result<Value, CodegenError> {
@@ -833,10 +839,10 @@ impl Compiler<'_> {
                         "reshape() takes exactly 1 argument (shape list)",
                     ));
                 }
-                let shape_val = self.compile_expr(builder, state, &args[0].value)?;
+                let shape_val = self.compile_expr(builder, state, args[0].value)?;
                 let result =
                     self.compile_call_by_name(builder, "nsl_tensor_reshape", &[obj_val, shape_val])?;
-                self.free_shape_literal(builder, &args[0].value, shape_val)?;
+                self.free_shape_literal(builder, args[0].value, shape_val)?;
                 Ok(result)
             }
             "transpose" => {
@@ -845,16 +851,16 @@ impl Compiler<'_> {
                         "transpose() takes exactly 2 arguments (dim0, dim1)",
                     ));
                 }
-                let d0 = self.compile_expr(builder, state, &args[0].value)?;
-                let d1 = self.compile_expr(builder, state, &args[1].value)?;
+                let d0 = self.compile_expr(builder, state, args[0].value)?;
+                let d1 = self.compile_expr(builder, state, args[1].value)?;
                 self.compile_call_by_name(builder, "nsl_tensor_transpose", &[obj_val, d0, d1])
             }
             "clone" => {
                 // M38b: Ownership lowering can prove clone is unnecessary when
                 // the source is linear, consumed once, with no borrows or sharing.
-                if let ExprKind::Ident(sym) = &object.kind
+                if let ExprKind::Ident(sym) = *self.arena.expr_kind(object)
                     && let Some(ref lowering) = state.ownership.lowering
-                    && lowering.decide_clone(sym) == crate::ownership::CloneDecision::Eliminate
+                    && lowering.decide_clone(&sym) == crate::ownership::CloneDecision::Eliminate
                     && !state.flags.in_tape_region
                 {
                     // Elide the copy, not the reference: the result is
@@ -895,8 +901,8 @@ impl Compiler<'_> {
                     ));
                 }
                 // Check if the argument is a custom dtype name
-                if let ExprKind::Ident(arg_sym) = &args[0].value.kind {
-                    let arg_name = self.resolve_sym(*arg_sym).to_string();
+                if let ExprKind::Ident(arg_sym) = *self.arena.expr_kind(args[0].value) {
+                    let arg_name = self.resolve_sym(arg_sym).to_string();
                     if let Some(dtype_id) = self.resolve_custom_dtype(&arg_name) {
                         // .to(CustomDtype) -- convert to custom dtype
                         let id_val = builder.ins().iconst(cl_types::I64, dtype_id as i64);
@@ -929,7 +935,7 @@ impl Compiler<'_> {
                     }
                 }
                 // Fall through: device transfer (.to(cuda), .to(cpu), etc.)
-                let device_val = self.compile_expr(builder, state, &args[0].value)?;
+                let device_val = self.compile_expr(builder, state, args[0].value)?;
                 self.compile_cast_call(builder, state, "nsl_tensor_to_device", &[obj_val, device_val])
             }
             // M18a shape ops
@@ -939,8 +945,21 @@ impl Compiler<'_> {
                         "unsqueeze() takes exactly 1 argument (dim)",
                     ));
                 }
-                let dim_val = self.compile_expr(builder, state, &args[0].value)?;
+                let dim_val = self.compile_expr(builder, state, args[0].value)?;
                 self.compile_call_by_name(builder, "nsl_tensor_unsqueeze", &[obj_val, dim_val])
+            }
+            "squeeze" => {
+                if args.len() > 1 {
+                    return Err(CodegenError::new(
+                        "squeeze() takes at most 1 argument (dim)",
+                    ));
+                }
+                let dim_val = if args.len() == 1 {
+                    self.compile_expr(builder, state, args[0].value)?
+                } else {
+                    builder.ins().iconst(cl_types::I64, i64::MIN)
+                };
+                self.compile_call_by_name(builder, "nsl_tensor_squeeze", &[obj_val, dim_val])
             }
             "select" => {
                 if args.len() != 2 {
@@ -948,8 +967,8 @@ impl Compiler<'_> {
                         "select() takes exactly 2 arguments (dim, index)",
                     ));
                 }
-                let dim_val = self.compile_expr(builder, state, &args[0].value)?;
-                let idx_val = self.compile_expr(builder, state, &args[1].value)?;
+                let dim_val = self.compile_expr(builder, state, args[0].value)?;
+                let idx_val = self.compile_expr(builder, state, args[1].value)?;
                 self.compile_call_by_name(
                     builder,
                     "nsl_tensor_select",
@@ -962,10 +981,10 @@ impl Compiler<'_> {
                         "expand() takes exactly 1 argument (shape list)",
                     ));
                 }
-                let shape_val = self.compile_expr(builder, state, &args[0].value)?;
+                let shape_val = self.compile_expr(builder, state, args[0].value)?;
                 let result =
                     self.compile_call_by_name(builder, "nsl_tensor_expand", &[obj_val, shape_val])?;
-                self.free_shape_literal(builder, &args[0].value, shape_val)?;
+                self.free_shape_literal(builder, args[0].value, shape_val)?;
                 Ok(result)
             }
             "contiguous" => self.compile_call_by_name(builder, "nsl_tensor_contiguous", &[obj_val]),
@@ -975,9 +994,9 @@ impl Compiler<'_> {
                         "slice() takes exactly 3 arguments (dim, start, end)",
                     ));
                 }
-                let dim_val = self.compile_expr(builder, state, &args[0].value)?;
-                let start_val = self.compile_expr(builder, state, &args[1].value)?;
-                let end_val = self.compile_expr(builder, state, &args[2].value)?;
+                let dim_val = self.compile_expr(builder, state, args[0].value)?;
+                let start_val = self.compile_expr(builder, state, args[1].value)?;
+                let end_val = self.compile_expr(builder, state, args[2].value)?;
                 self.compile_call_by_name(
                     builder,
                     "nsl_tensor_slice",
@@ -989,7 +1008,7 @@ impl Compiler<'_> {
                 if args.len() != 1 {
                     return Err(CodegenError::new("cumsum() takes exactly 1 argument (dim)"));
                 }
-                let dim_val = self.compile_expr(builder, state, &args[0].value)?;
+                let dim_val = self.compile_expr(builder, state, args[0].value)?;
                 self.compile_call_by_name(builder, "nsl_tensor_cumsum", &[obj_val, dim_val])
             }
             // M19: shape(dim) -- returns a single dimension size as i64
@@ -997,7 +1016,7 @@ impl Compiler<'_> {
                 if args.len() != 1 {
                     return Err(CodegenError::new("shape() takes exactly 1 argument (dim)"));
                 }
-                let dim_val = self.compile_expr(builder, state, &args[0].value)?;
+                let dim_val = self.compile_expr(builder, state, args[0].value)?;
                 self.compile_call_by_name(builder, "nsl_tensor_shape_dim", &[obj_val, dim_val])
             }
             _ => Err(CodegenError::new(format!(
@@ -1010,7 +1029,7 @@ impl Compiler<'_> {
         &mut self,
         builder: &mut FunctionBuilder,
         state: &mut FuncState,
-        object: &Expr,
+        object: ExprId,
         method: &str,
         args: &[nsl_ast::expr::Arg],
     ) -> Result<Value, CodegenError> {
@@ -1025,18 +1044,18 @@ impl Compiler<'_> {
 
         let mut arg_vals = vec![obj_val];
         for arg in args {
-            arg_vals.push(self.compile_expr(builder, state, &arg.value)?);
+            arg_vals.push(self.compile_expr(builder, state, arg.value)?);
         }
         let given = arg_vals.clone();
         let result = self.emit_str_method(builder, &rt_name, method, args, arg_vals)?;
         // Every str method copies what it keeps, so a str made to be its
         // receiver or an argument is done with.
-        let operands = std::iter::once(object).chain(args.iter().map(|arg| &arg.value));
+        let operands = std::iter::once(object).chain(args.iter().map(|arg| arg.value));
         for (expr, &value) in operands.zip(&given) {
             self.free_consumed_str(builder, state, expr, value)?;
         }
         if let ("join", [parts]) = (method, args) {
-            self.free_consumed_list(builder, state, &parts.value, given[1])?;
+            self.free_consumed_list(builder, state, parts.value, given[1])?;
         }
         Ok(result)
     }
@@ -1063,7 +1082,7 @@ impl Compiler<'_> {
                         Some("maxsplit") => 1,
                         Some(_) => 2,
                     };
-                    let none = matches!(arg.value.kind, ExprKind::NoneLiteral);
+                    let none = matches!(self.arena.expr_kind(arg.value), ExprKind::NoneLiteral);
                     match given.get_mut(slot) {
                         Some(place) => *place = (!none).then_some(value),
                         None => return Err(CodegenError::new("split() takes `sep` and `maxsplit`")),
@@ -1083,7 +1102,7 @@ impl Compiler<'_> {
             }
             "strip" if !args.is_empty() => {
                 // `strip(none)` strips white space, as `strip()` does.
-                if matches!(args[0].value.kind, ExprKind::NoneLiteral) {
+                if matches!(self.arena.expr_kind(args[0].value), ExprKind::NoneLiteral) {
                     arg_vals.truncate(1);
                 } else {
                     return self.compile_call_by_name(builder, "nsl_str_strip_chars", &arg_vals);
@@ -1098,7 +1117,7 @@ impl Compiler<'_> {
         &mut self,
         builder: &mut FunctionBuilder,
         state: &mut FuncState,
-        object: &Expr,
+        object: ExprId,
         method: &str,
         args: &[nsl_ast::expr::Arg],
     ) -> Result<Value, CodegenError> {
@@ -1108,27 +1127,30 @@ impl Compiler<'_> {
                 let [arg] = args else {
                     return Err(CodegenError::new(format!("{method}() takes 1 argument")));
                 };
-                let val = self.compile_expr(builder, state, &arg.value)?;
+                let val = self.compile_expr(builder, state, arg.value)?;
                 // `[]` has no element type until something is appended.
-                let elem = match self.node_type(object.id) {
+                let elem = match self.node_type(self.arena.expr_id(object)) {
                     Type::List(elem) => elem.as_ref().clone(),
                     _ => Type::Unknown,
                 };
                 let mut push = "nsl_list_push";
-                if state.owned.holds_tensors(object) {
-                    self.hand_to_tensor_list(builder, state, &arg.value, val)?;
+                if state.owned.holds_tensors(&self.arena, object) {
+                    self.hand_to_tensor_list(builder, state, arg.value, val)?;
                 } else {
-                    let handed = self.hand_to_container(builder, state, &arg.value, val);
-                    if self.list_may_release(state, &arg.value, handed) {
+                    let handed = self.hand_to_container(builder, state, arg.value, val);
+                    if self.list_may_release(state, arg.value, handed) {
                         push = "nsl_list_push_owned";
                     }
                 }
                 // The list takes a reference of its own, which lets the name
                 // go on to release its.
-                if state.owned.counts_store(arg.value.id) {
+                if state.owned.counts_store(self.arena.expr_id(arg.value)) {
                     push = "nsl_list_push_shared";
                 } else {
-                    debug_assert!(!state.owned.frees_list(&arg.value), "a freed list was lent");
+                    debug_assert!(
+                        !state.owned.frees_list(&self.arena, arg.value),
+                        "a freed list was lent"
+                    );
                 }
                 let slot = self.element_slot(builder, val, &elem);
                 self.compile_call_by_name(builder, push, &[obj_val, slot])
@@ -1154,6 +1176,7 @@ impl Compiler<'_> {
     /// is directly unit-testable without a `FunctionBuilder`. The
     /// caller turns the returned `Variable` into a Cranelift `Value`
     /// via `builder.use_var`.
+    #[cfg(feature = "experimental-csha")]
     pub(crate) fn find_csha_x_param(
         &self,
         state: &FuncState,
@@ -1255,7 +1278,9 @@ impl Compiler<'_> {
         // `pca_tier_b::tier_b_enabled` / `tier_b_disabled_sentinel` so the
         // runtime launcher (`should_dispatch_tier_b_at_runtime` in
         // `nsl-runtime/src/pca_tier_b_runtime.rs`) can pick the variant.
+        #[allow(unused_variables)]
         let csha_with_saves_tier_b_on_ptx_id = ctx.csha_with_saves_tier_b_on_ptx_id;
+        #[allow(unused_variables)]
         let csha_with_saves_tier_b_on_name_id = ctx.csha_with_saves_tier_b_on_name_id;
         // The active-head count each launch below passes is the one in the
         // configuration its kernel was synthesized from (0 = every head): the
@@ -1274,6 +1299,7 @@ impl Compiler<'_> {
                 (Some(_), Some(_), Some(c)) => kernel_active_heads(c),
                 _ => inference_active_heads,
             };
+        #[allow(unused_variables)]
         let csha_training_shmem_bytes = ctx
             .csha_training_config
             .as_ref()
@@ -1402,6 +1428,7 @@ impl Compiler<'_> {
         // misses — e.g. single-layer toy models whose function name
         // doesn't carry a `blocks.N` prefix.
         let ordinal = self.csha_fa_call_ordinal;
+        #[cfg(feature = "experimental-csha")]
         let (csha_layer, csha_extras) = match self.bus.csha_bridge() {
             Some(b) => {
                 let by_name = state
@@ -1419,9 +1446,19 @@ impl Compiler<'_> {
             }
             None => (None, None),
         };
+        #[cfg(not(feature = "experimental-csha"))]
+        let (csha_layer, csha_extras): (Option<String>, Option<()>) = (None, None);
+        let _ = (&csha_layer, ordinal);
         self.csha_fa_call_ordinal = ordinal.saturating_add(1);
 
         if let Some(extras) = csha_extras {
+            #[cfg(not(feature = "experimental-csha"))]
+            {
+                let _ = (extras, with_saves_active_heads, inference_active_heads);
+                unreachable!("csha_extras is always None without experimental-csha")
+            }
+            #[cfg(feature = "experimental-csha")]
+            {
             let eps_bits = builder
                 .ins()
                 .iconst(cl_types::I64, extras.rmsnorm_eps.to_bits() as i64);
@@ -1802,6 +1839,7 @@ impl Compiler<'_> {
                 )?;
                 Self::trap_on_attention_launch_failure(builder, state, launch_rc);
             }
+            }
         } else {
             // PCA Tier B planner spec §4: the non-CSHA path has no Tier-B-on
             // emission (the module-scan gate at compiler/kernel.rs only fires
@@ -1872,9 +1910,9 @@ impl Compiler<'_> {
         }
 
         // arg 0: model instance
-        let model_val = self.compile_expr(builder, state, &args[0].value)?;
+        let model_val = self.compile_expr(builder, state, args[0].value)?;
 
-        let model_type = self.node_type(args[0].value.id).clone();
+        let model_type = self.node_type(self.arena.expr_id(args[0].value)).clone();
         let model_name = match &model_type {
             Type::Model { name, .. } => self.resolve_sym(*name).to_string(),
             _ => {
@@ -1885,13 +1923,13 @@ impl Compiler<'_> {
         };
 
         // arg 1: input tensor
-        let input_val = self.compile_expr(builder, state, &args[1].value)?;
+        let input_val = self.compile_expr(builder, state, args[1].value)?;
 
         // arg 2: output path string
-        let path_val = self.compile_expr(builder, state, &args[2].value)?;
+        let path_val = self.compile_expr(builder, state, args[2].value)?;
 
-        let path_str = match &args[2].value.kind {
-            ExprKind::StringLiteral(s) => s.clone(),
+        let path_str = match *self.arena.expr_kind(args[2].value) {
+            ExprKind::StringLiteral(s) => self.arena.str(s).to_string(),
             _ => {
                 return Err(CodegenError::new(
                     "to_onnx(): third argument must be a string literal (output path)",
@@ -1961,11 +1999,11 @@ impl Compiler<'_> {
         }
 
         // arg 0: repo_id string
-        let repo_val = self.compile_expr(builder, state, &args[0].value)?;
+        let repo_val = self.compile_expr(builder, state, args[0].value)?;
 
         // Extract the string literal for length calculation
-        let repo_str = match &args[0].value.kind {
-            ExprKind::StringLiteral(s) => s.clone(),
+        let repo_str = match *self.arena.expr_kind(args[0].value) {
+            ExprKind::StringLiteral(s) => self.arena.str(s).to_string(),
             _ => {
                 return Err(CodegenError::new(
                     "from_hf(): first argument must be a string literal (repo ID)",
@@ -1975,9 +2013,9 @@ impl Compiler<'_> {
         let repo_len_val = builder.ins().iconst(cl_types::I64, repo_str.len() as i64);
 
         // arg 1: model variable
-        let model_val = self.compile_expr(builder, state, &args[1].value)?;
+        let model_val = self.compile_expr(builder, state, args[1].value)?;
 
-        let model_type = self.node_type(args[1].value.id).clone();
+        let model_type = self.node_type(self.arena.expr_id(args[1].value)).clone();
         let model_name = match &model_type {
             Type::Model { name, .. } => self.resolve_sym(*name).to_string(),
             _ => {
@@ -1989,7 +2027,7 @@ impl Compiler<'_> {
 
         // optional arg 2: device (default 0 = CPU)
         let device_val = if args.len() > 2 {
-            self.compile_expr(builder, state, &args[2].value)?
+            self.compile_expr(builder, state, args[2].value)?
         } else {
             builder.ins().iconst(cl_types::I64, 0)
         };
@@ -2186,7 +2224,7 @@ impl Compiler<'_> {
         &mut self,
         builder: &mut FunctionBuilder,
         state: &mut FuncState,
-        expr: &Expr,
+        expr: ExprId,
     ) -> Result<Option<Value>, CodegenError> {
         if state.flags.in_fuse_bypass || self.fusion.disabled {
             return Ok(None);
@@ -2200,8 +2238,11 @@ impl Compiler<'_> {
         let resolve =
             |sym: Symbol| -> Option<String> { interner.resolve(sym.0).map(|s| s.to_string()) };
 
-        if let Some((ops, inputs)) = crate::fusion::analyze_fusible_chain(expr, &resolve)
-            && ops.len() >= 2 && !inputs.is_empty() && inputs.len() <= 2
+        if let Some((ops, inputs)) =
+            crate::fusion::analyze_fusible_chain(&self.arena, expr, &resolve)
+            && ops.len() >= 2
+            && !inputs.is_empty()
+            && inputs.len() <= 2
         {
             // Convert op names to runtime op codes
             let op_codes: Vec<i64> = ops
@@ -2231,8 +2272,9 @@ impl Compiler<'_> {
             // Only fuse when ALL inputs are confirmed tensors (not Unknown/Error).
             // Unknown types could be scalars (struct fields, function returns)
             // which would crash the fused tensor kernel.
-            let all_confirmed_tensors =
-                inputs.iter().all(|inp| self.node_type(inp.id).is_tensor());
+            let all_confirmed_tensors = inputs
+                .iter()
+                .all(|&inp| self.node_type(self.arena.expr_id(inp)).is_tensor());
             if !all_confirmed_tensors {
                 return Ok(None);
             }
@@ -2249,7 +2291,7 @@ impl Compiler<'_> {
             state.flags.in_fuse_bypass = true;
             let compiled_inputs: Vec<Value> = inputs
                 .iter()
-                .map(|inp| self.compile_released_operand(builder, state, inp))
+                .map(|&inp| self.compile_released_operand(builder, state, inp))
                 .collect::<Result<Vec<_>, _>>()?;
             state.flags.in_fuse_bypass = false;
 
@@ -2281,7 +2323,7 @@ impl Compiler<'_> {
             self.compile_call_by_name(builder, "nsl_list_free", &[ops_list])?;
 
             // As after the operators the kernel stands for.
-            if self.node_type(expr.id).is_tensor() {
+            if self.node_type(self.arena.expr_id(expr)).is_tensor() {
                 self.own_new_tensor(builder, state, result);
             }
 
@@ -2363,8 +2405,8 @@ impl Compiler<'_> {
         }
 
         // arg 0: model instance
-        let model_val = self.compile_expr(builder, state, &args[0].value)?;
-        let model_type = self.node_type(args[0].value.id).clone();
+        let model_val = self.compile_expr(builder, state, args[0].value)?;
+        let model_type = self.node_type(self.arena.expr_id(args[0].value)).clone();
         let model_name = match &model_type {
             Type::Model { name, .. } => self.resolve_sym(*name).to_string(),
             _ => {
@@ -2375,16 +2417,13 @@ impl Compiler<'_> {
         };
 
         // arg 1: path string
-        let path_val = self.compile_expr(builder, state, &args[1].value)?;
-        let path_str = match &args[1].value.kind {
-            ExprKind::StringLiteral(s) => s.clone(),
-            _ => {
-                return Err(CodegenError::new(
-                    "model_save(): second argument must be a string literal (file path)",
-                ));
+        let path_val = self.compile_expr(builder, state, args[1].value)?;
+        let path_len = match *self.arena.expr_kind(args[1].value) {
+            ExprKind::StringLiteral(s) => {
+                builder.ins().iconst(cl_types::I64, self.arena.str(s).len() as i64)
             }
+            _ => self.compile_call_by_name(builder, "nsl_str_len", &[path_val])?,
         };
-        let path_len = builder.ins().iconst(cl_types::I64, path_str.len() as i64);
 
         if !self.types.struct_layouts.contains_key(&model_name) {
             return Err(CodegenError::new(format!(
@@ -2469,8 +2508,8 @@ impl Compiler<'_> {
         }
 
         // arg 0: model instance
-        let model_val = self.compile_expr(builder, state, &args[0].value)?;
-        let model_type = self.node_type(args[0].value.id).clone();
+        let model_val = self.compile_expr(builder, state, args[0].value)?;
+        let model_type = self.node_type(self.arena.expr_id(args[0].value)).clone();
         let model_name = match &model_type {
             Type::Model { name, .. } => self.resolve_sym(*name).to_string(),
             _ => {
@@ -2481,16 +2520,13 @@ impl Compiler<'_> {
         };
 
         // arg 1: path string
-        let path_val = self.compile_expr(builder, state, &args[1].value)?;
-        let path_str = match &args[1].value.kind {
-            ExprKind::StringLiteral(s) => s.clone(),
-            _ => {
-                return Err(CodegenError::new(
-                    "model_load(): second argument must be a string literal (file path)",
-                ));
+        let path_val = self.compile_expr(builder, state, args[1].value)?;
+        let path_len = match *self.arena.expr_kind(args[1].value) {
+            ExprKind::StringLiteral(s) => {
+                builder.ins().iconst(cl_types::I64, self.arena.str(s).len() as i64)
             }
+            _ => self.compile_call_by_name(builder, "nsl_str_len", &[path_val])?,
         };
-        let path_len = builder.ins().iconst(cl_types::I64, path_str.len() as i64);
 
         if !self.types.struct_layouts.contains_key(&model_name) {
             return Err(CodegenError::new(format!(

@@ -26,7 +26,10 @@
 //! [`ELEMENTWISE_BLOCK`](super::elementwise::ELEMENTWISE_BLOCK).
 
 use super::elementwise::{f32_op1, f32_op2, f32_ptr, finish, index_and_bound, load_f32, store_f32, verified_ptx};
-use crate::kernel_ir::{AddressSpace, CmpOp, ConstValue, KernelIR, KirBuilder, KirConst, KirEdge, KirOp, KirTerminator, KirType, VarId};
+use crate::kernel_ir::{
+    AddressSpace, CmpOp, ConstValue, KernelIR, KirBuilder, KirConst, KirEdge, KirOp,
+    KirTerminator, KirType, VarId,
+};
 
 /// The entry name the runtime launches.
 pub const FASE_ADAMW_STEP_NAME: &str = "nsl_fase_fused_adamw_step_f32";
@@ -455,6 +458,12 @@ pub fn multi_kernel_name(theta: Theta, m_bf16: bool, tail: MpTail) -> String {
     }
 }
 
+/// The entry name of a device-control-block multi-tensor step:
+/// [`multi_kernel_name`] with `_ctrl` appended.
+pub fn multi_ctrl_kernel_name(theta: Theta, m_bf16: bool, tail: MpTail) -> String {
+    format!("{}_ctrl", multi_kernel_name(theta, m_bf16, tail))
+}
+
 /// The multi-tensor step for a parameter storage, a first-moment dtype and an
 /// accumulator tail. With [`MpTail::Zero`] it is [`build_param_multi`] (and,
 /// for [`Theta::F32`], [`build_fase_adamw_multi`] /
@@ -469,6 +478,19 @@ pub fn build_multi_kernel(theta: Theta, m_bf16: bool, tail: MpTail) -> KernelIR 
     build_multi(&multi_kernel_name(theta, m_bf16, tail), fm, theta, tail)
 }
 
+/// Device-control-block variant of [`build_multi_kernel`]: reads
+/// `[neg_lr, neg_lr_wd, bc1, bc2, clip_scale]` from `ctrl_ptr: *const f32`
+/// instead of literal kernel args so CUDA-graph captures stay invariant across
+/// steps while LR schedules and device-computed gradient clipping update.
+pub fn build_multi_ctrl_kernel(theta: Theta, m_bf16: bool, tail: MpTail) -> KernelIR {
+    let fm = if m_bf16 {
+        FirstMoment::Bf16
+    } else {
+        FirstMoment::F32
+    };
+    build_multi_impl(&multi_ctrl_kernel_name(theta, m_bf16, tail), fm, theta, tail, true)
+}
+
 /// [`build_multi_kernel`], lowered to a NUL-terminated PTX module.
 ///
 /// # Panics
@@ -476,6 +498,36 @@ pub fn build_multi_kernel(theta: Theta, m_bf16: bool, tail: MpTail) -> KernelIR 
 /// If the built kernel fails verification: a bug in this module.
 pub fn multi_kernel_ptx(theta: Theta, m_bf16: bool, tail: MpTail) -> Vec<u8> {
     verified_ptx(build_multi_kernel(theta, m_bf16, tail))
+}
+
+/// [`build_multi_ctrl_kernel`], lowered to a NUL-terminated PTX module.
+///
+/// # Panics
+///
+/// If the built kernel fails verification: a bug in this module.
+pub fn multi_ctrl_kernel_ptx(theta: Theta, m_bf16: bool, tail: MpTail) -> Vec<u8> {
+    verified_ptx(build_multi_ctrl_kernel(theta, m_bf16, tail))
+}
+
+pub fn multi_ctrl_vec_kernel_name(theta: Theta, m_bf16: bool, tail: MpTail, width: usize) -> String {
+    format!("{}_x{width}", multi_ctrl_kernel_name(theta, m_bf16, tail))
+}
+
+pub fn build_multi_ctrl_vec_kernel(theta: Theta, m_bf16: bool, tail: MpTail, width: usize) -> KernelIR {
+    let fm = if m_bf16 { FirstMoment::Bf16 } else { FirstMoment::F32 };
+    build_multi_ctrl_vec_impl(&multi_ctrl_vec_kernel_name(theta, m_bf16, tail, width), fm, theta, tail, width)
+}
+
+pub fn multi_ctrl_vec_kernel_ptx(theta: Theta, m_bf16: bool, tail: MpTail, width: usize) -> Vec<u8> {
+    verified_ptx(build_multi_ctrl_vec_kernel(theta, m_bf16, tail, width))
+}
+
+pub fn multi_ctrl_x4_kernel_name(theta: Theta, m_bf16: bool, tail: MpTail) -> String {
+    multi_ctrl_vec_kernel_name(theta, m_bf16, tail, 4)
+}
+
+pub fn multi_ctrl_x4_kernel_ptx(theta: Theta, m_bf16: bool, tail: MpTail) -> Vec<u8> {
+    multi_ctrl_vec_kernel_ptx(theta, m_bf16, tail, 4)
 }
 
 /// [`build_param_multi`], lowered to a NUL-terminated PTX module.
@@ -558,6 +610,16 @@ fn split_hi_kir(b: &mut KirBuilder, bits: VarId) -> VarId {
 }
 
 fn build_multi(name: &str, first_moment: FirstMoment, theta_mode: Theta, tail: MpTail) -> KernelIR {
+    build_multi_impl(name, first_moment, theta_mode, tail, false)
+}
+
+fn build_multi_impl(
+    name: &str,
+    first_moment: FirstMoment,
+    theta_mode: Theta,
+    tail: MpTail,
+    ctrl: bool,
+) -> KernelIR {
     use AddressSpace::Global;
     let mut b = KirBuilder::new(name);
     let table =
@@ -578,7 +640,7 @@ fn build_multi(name: &str, first_moment: FirstMoment, theta_mode: Theta, tail: M
     let vtab = b.add_param("vtab", table(KirType::F32), Global);
     let mptab = b.add_param("mptab", table(KirType::F32), Global);
     let ntab = b.add_param("ntab", u32_ptr(), Global);
-    let s = add_adamw_scalars(&mut b);
+    let mut s = add_adamw_scalars(&mut b);
     let sr = (theta_mode == Theta::Bf16Sr).then(|| {
         (
             b.add_param("sr_key", KirType::U64, Global),
@@ -587,11 +649,30 @@ fn build_multi(name: &str, first_moment: FirstMoment, theta_mode: Theta, tail: M
     });
     let bptab = b.add_param("bptab", u32_ptr(), Global);
     let bbtab = b.add_param("bbtab", u32_ptr(), Global);
-    let mp_scale = b.add_param("mp_scale", KirType::F32, Global);
+    let mp_scale_or_ctrl = if ctrl {
+        b.add_param("ctrl_ptr", f32_ptr(), Global)
+    } else {
+        b.add_param("mp_scale", KirType::F32, Global)
+    };
+    let clip_ptr = ctrl.then(|| b.add_param("clip_ptr", f32_ptr(), Global));
 
     let MultiHeader { param, e32, body, exit } = multi_header(&mut b, bptab, bbtab, ntab);
 
     b.set_block(body);
+    let mp_scale = if let Some(cptr) = clip_ptr {
+        let mut load_ctrl = |idx: u64| {
+            let ci = int_const(&mut b, KirType::U64, ConstValue::U64(idx));
+            load_f32(&mut b, mp_scale_or_ctrl, ci)
+        };
+        s.neg_lr = load_ctrl(0);
+        s.neg_lr_wd = load_ctrl(1);
+        s.bc1 = load_ctrl(2);
+        s.bc2 = load_ctrl(3);
+        let z = int_const(&mut b, KirType::U64, ConstValue::U64(0));
+        load_f32(&mut b, cptr, z)
+    } else {
+        mp_scale_or_ctrl
+    };
     let theta = table_load(&mut b, ttab, param, elem_ptr(theta_mode.param_elem()));
     let master = wtab.map(|(w, e)| table_load(&mut b, w, param, elem_ptr(e)));
     let m = table_load(&mut b, mtab, param, m_ptr(first_moment));
@@ -680,6 +761,259 @@ fn build_multi(name: &str, first_moment: FirstMoment, theta_mode: Theta, tail: M
 /// If the built kernel fails verification: a bug in this module.
 pub fn fase_adamw_multi_ptx() -> Vec<u8> {
     verified_ptx(build_fase_adamw_multi())
+}
+
+fn build_multi_ctrl_vec_impl(
+    name: &str,
+    first_moment: FirstMoment,
+    theta_mode: Theta,
+    tail: MpTail,
+    width: usize,
+) -> KernelIR {
+    use AddressSpace::Global;
+    assert!(matches!(width, 2 | 4), "vec width must be 2 or 4");
+    assert!(
+        matches!(theta_mode, Theta::F32 | Theta::Bf16Split),
+        "vec multi ctrl only supports F32 and Bf16Split"
+    );
+    let pairs = width / 2;
+    let shift = if width == 4 { 2u32 } else { 1u32 };
+    let mut b = KirBuilder::new(name);
+    let table =
+        |elem: KirType| KirType::Ptr(Box::new(KirType::Ptr(Box::new(elem), Global)), Global);
+    let u32_ptr = || KirType::Ptr(Box::new(KirType::U32), Global);
+    let elem_ptr = |elem: KirType| KirType::Ptr(Box::new(elem), Global);
+    let theta_ptr_ty = match theta_mode {
+        Theta::F32 => f32_ptr(),
+        Theta::Bf16Split => u32_ptr(),
+        _ => unreachable!(),
+    };
+    let m_ptr_ty = m_ptr(first_moment);
+
+    let ttab = b.add_param("ttab", KirType::Ptr(Box::new(theta_ptr_ty.clone()), Global), Global);
+    let wtab = (theta_mode == Theta::Bf16Split)
+        .then(|| b.add_param("wtab", table(KirType::U32), Global));
+    let mtab = b.add_param("mtab", KirType::Ptr(Box::new(m_ptr_ty.clone()), Global), Global);
+    let vtab = b.add_param("vtab", table(KirType::F32), Global);
+    let mptab = b.add_param("mptab", table(KirType::F32), Global);
+    let ntab = b.add_param("ntab", u32_ptr(), Global);
+    let mut s = add_adamw_scalars(&mut b);
+    let bptab = b.add_param("bptab", u32_ptr(), Global);
+    let bbtab = b.add_param("bbtab", u32_ptr(), Global);
+    let ctrl_ptr = b.add_param("ctrl_ptr", f32_ptr(), Global);
+    let clip_ptr = b.add_param("clip_ptr", f32_ptr(), Global);
+
+    let entry = b.new_block();
+    let body = b.new_block();
+    let exit = b.new_block();
+    b.set_block(entry);
+    let blk = b.new_typed_var(KirType::U32);
+    b.emit(KirOp::BlockIdx(blk, 0));
+    let blk = widen_u64(&mut b, blk);
+    let param = table_load(&mut b, bptab, blk, KirType::U32);
+    let first = table_load(&mut b, bbtab, blk, KirType::U32);
+    let tid = b.new_typed_var(KirType::U32);
+    b.emit(KirOp::ThreadId(tid, 0));
+    let tid_s = u32_imm(&mut b, KirOp::Shl, tid, shift);
+    let e32 = int_op2(&mut b, KirType::U32, KirOp::Add, first, tid_s);
+    let param = widen_u64(&mut b, param);
+    let len = table_load(&mut b, ntab, param, KirType::U32);
+    let past = b.new_typed_var(KirType::Bool);
+    b.emit(KirOp::Cmp(past, e32, len, CmpOp::Ge));
+    b.terminate(KirTerminator::CondBranch(past, KirEdge::to(exit), KirEdge::to(body)));
+
+    b.set_block(body);
+    let mut load_ctrl = |idx: u64| {
+        let ci = int_const(&mut b, KirType::U64, ConstValue::U64(idx));
+        load_f32(&mut b, ctrl_ptr, ci)
+    };
+    s.neg_lr = load_ctrl(0);
+    s.neg_lr_wd = load_ctrl(1);
+    s.bc1 = load_ctrl(2);
+    s.bc2 = load_ctrl(3);
+    let z64 = int_const(&mut b, KirType::U64, ConstValue::U64(0));
+    let mp_scale = load_f32(&mut b, clip_ptr, z64);
+
+    let theta = table_load(&mut b, ttab, param, theta_ptr_ty.clone());
+    let master = wtab.map(|w| table_load(&mut b, w, param, u32_ptr()));
+    let m = table_load(&mut b, mtab, param, m_ptr_ty.clone());
+    let v = table_load(&mut b, vtab, param, f32_ptr());
+    let mp = table_load(&mut b, mptab, param, f32_ptr());
+
+    let i = widen_u64(&mut b, e32);
+    let c1_32 = int_const(&mut b, KirType::U32, ConstValue::U32(1));
+    let i_half = int_op2(&mut b, KirType::U64, KirOp::Shr, i, c1_32);
+
+    let load_vec = |b: &mut KirBuilder, base: VarId, idx: VarId, ptr_ty: KirType, elem: KirType, n: usize| {
+        let addr = b.new_typed_var(ptr_ty);
+        b.emit(KirOp::PtrOffset(addr, base, idx));
+        if n == 1 {
+            let d = b.new_typed_var(elem);
+            b.emit(KirOp::Load(d, addr, Global));
+            vec![d]
+        } else {
+            let dsts: Vec<VarId> = (0..n).map(|_| b.new_typed_var(elem.clone())).collect();
+            b.emit(KirOp::LoadVec {
+                dsts: dsts.clone(),
+                ptr: addr,
+                space: Global,
+            });
+            dsts
+        }
+    };
+    let store_vec = |b: &mut KirBuilder, base: VarId, idx: VarId, ptr_ty: KirType, vals: Vec<VarId>| {
+        let addr = b.new_typed_var(ptr_ty);
+        b.emit(KirOp::PtrOffset(addr, base, idx));
+        if vals.len() == 1 {
+            b.emit(KirOp::Store(addr, vals[0], Global));
+        } else {
+            b.emit(KirOp::StoreVec { ptr: addr, vals, space: Global });
+        }
+    };
+
+    let ths: Vec<VarId> = match (theta_mode, master) {
+        (Theta::F32, _) => load_vec(&mut b, theta, i, f32_ptr(), KirType::F32, width),
+        (Theta::Bf16Split, Some(lo_base)) => {
+            let hws = load_vec(&mut b, theta, i_half, u32_ptr(), KirType::U32, pairs);
+            let lws = load_vec(&mut b, lo_base, i_half, u32_ptr(), KirType::U32, pairs);
+            let mut out = Vec::with_capacity(width);
+            for k in 0..pairs {
+                let hi0 = u32_imm(&mut b, KirOp::And, hws[k], 0xFFFF);
+                let hi1 = u32_imm(&mut b, KirOp::Shr, hws[k], 16);
+                let lo0 = u32_imm(&mut b, KirOp::And, lws[k], 0xFFFF);
+                let lo1 = u32_imm(&mut b, KirOp::Shr, lws[k], 16);
+                out.push(join_kir(&mut b, hi0, lo0));
+                out.push(join_kir(&mut b, hi1, lo1));
+            }
+            out
+        }
+        _ => unreachable!(),
+    };
+
+    let mis: Vec<VarId> = match first_moment {
+        FirstMoment::F32 => load_vec(&mut b, m, i, f32_ptr(), KirType::F32, width),
+        FirstMoment::Bf16 => {
+            let hs = load_vec(&mut b, m, i, bf16_ptr(), KirType::Bf16, width);
+            let mut out = Vec::with_capacity(width);
+            for h in hs {
+                let f = b.new_typed_var(KirType::F32);
+                b.emit(KirOp::Cast(f, h, KirType::F32));
+                out.push(f);
+            }
+            out
+        }
+    };
+
+    let vis = load_vec(&mut b, v, i, f32_ptr(), KirType::F32, width);
+    let g_raw = load_vec(&mut b, mp, i, f32_ptr(), KirType::F32, width);
+
+    let scale_bb = b.new_block();
+    let scaled_bb = b.new_block();
+    let gs: Vec<VarId> = (0..width).map(|_| b.add_block_param(scaled_bb, KirType::F32)).collect();
+    let one = b.new_typed_var(KirType::F32);
+    b.emit(KirOp::Const(one, KirConst { ty: KirType::F32, value: ConstValue::F32(1.0) }));
+    let unscaled = b.new_typed_var(KirType::Bool);
+    b.emit(KirOp::Cmp(unscaled, mp_scale, one, CmpOp::Eq));
+    b.terminate(KirTerminator::CondBranch(unscaled, KirEdge::with(scaled_bb, g_raw.clone()), KirEdge::to(scale_bb)));
+
+    b.set_block(scale_bb);
+    let g_scaled: Vec<VarId> = g_raw.iter().map(|&g| f32_op2(&mut b, KirOp::MulRn, g, mp_scale)).collect();
+    b.terminate(KirTerminator::Branch(KirEdge::with(scaled_bb, g_scaled)));
+
+    b.set_block(scaled_bb);
+    let mut m_nexts = Vec::with_capacity(width);
+    let mut v_nexts = Vec::with_capacity(width);
+    let mut adjs = Vec::with_capacity(width);
+    for j in 0..width {
+        let m_decay = f32_op2(&mut b, KirOp::MulRn, mis[j], s.b1);
+        let m_new = f32_op2(&mut b, KirOp::MulRn, gs[j], s.omb1);
+        let m_next = f32_op2(&mut b, KirOp::AddRn, m_decay, m_new);
+        let g2 = f32_op2(&mut b, KirOp::MulRn, gs[j], gs[j]);
+        let v_new = f32_op2(&mut b, KirOp::MulRn, g2, s.omb2);
+        let v_decay = f32_op2(&mut b, KirOp::MulRn, vis[j], s.b2);
+        let v_next = f32_op2(&mut b, KirOp::AddRn, v_decay, v_new);
+        let m_hat = f32_op2(&mut b, KirOp::MulRn, m_next, s.bc1);
+        let v_hat = f32_op2(&mut b, KirOp::MulRn, v_next, s.bc2);
+        let root = f32_op1(&mut b, KirOp::Sqrt, v_hat);
+        let denom = f32_op2(&mut b, KirOp::AddRn, root, s.eps);
+        let u = f32_op2(&mut b, KirOp::DivApprox, m_hat, denom);
+        let adj = f32_op2(&mut b, KirOp::MulRn, u, s.neg_lr);
+        m_nexts.push(m_next);
+        v_nexts.push(v_next);
+        adjs.push(adj);
+    }
+
+    match first_moment {
+        FirstMoment::F32 => store_vec(&mut b, m, i, f32_ptr(), m_nexts),
+        FirstMoment::Bf16 => {
+            let mut hs = Vec::with_capacity(width);
+            for &mn in &m_nexts {
+                let h = b.new_typed_var(KirType::Bf16);
+                b.emit(KirOp::Cast(h, mn, KirType::Bf16));
+                hs.push(h);
+            }
+            store_vec(&mut b, m, i, bf16_ptr(), hs);
+        }
+    }
+    store_vec(&mut b, v, i, f32_ptr(), v_nexts);
+
+    let wd_bb = b.new_block();
+    let join_bb = b.new_block();
+    let adj_ins: Vec<VarId> = (0..width).map(|_| b.add_block_param(join_bb, KirType::F32)).collect();
+    let zero_u = int_const(&mut b, KirType::U32, ConstValue::U32(0));
+    let no_wd = b.new_typed_var(KirType::Bool);
+    b.emit(KirOp::Cmp(no_wd, s.has_wd, zero_u, CmpOp::Eq));
+    b.terminate(KirTerminator::CondBranch(no_wd, KirEdge::with(join_bb, adjs.clone()), KirEdge::to(wd_bb)));
+
+    b.set_block(wd_bb);
+    let adj_wds: Vec<VarId> = (0..width)
+        .map(|j| {
+            let decay = f32_op2(&mut b, KirOp::MulRn, ths[j], s.neg_lr_wd);
+            f32_op2(&mut b, KirOp::AddRn, adjs[j], decay)
+        })
+        .collect();
+    b.terminate(KirTerminator::Branch(KirEdge::with(join_bb, adj_wds)));
+
+    b.set_block(join_bb);
+    let th_nexts: Vec<VarId> = (0..width)
+        .map(|j| f32_op2(&mut b, KirOp::AddRn, ths[j], adj_ins[j]))
+        .collect();
+    match (theta_mode, master) {
+        (Theta::F32, _) => store_vec(&mut b, theta, i, f32_ptr(), th_nexts),
+        (Theta::Bf16Split, Some(lo_base)) => {
+            let mut hi_words = Vec::with_capacity(pairs);
+            let mut lo_words = Vec::with_capacity(pairs);
+            let mut bits = Vec::with_capacity(width);
+            let mut his = Vec::with_capacity(width);
+            for &th_next in &th_nexts {
+                let bt = b.new_typed_var(KirType::U32);
+                b.emit(KirOp::Bitcast(bt, th_next));
+                his.push(split_hi_kir(&mut b, bt));
+                bits.push(bt);
+            }
+            for k in 0..pairs {
+                let h1_sh = u32_imm(&mut b, KirOp::Shl, his[k * 2 + 1], 16);
+                let hw = int_op2(&mut b, KirType::U32, KirOp::Or, h1_sh, his[k * 2]);
+                hi_words.push(hw);
+                let l1_sh = u32_imm(&mut b, KirOp::Shl, bits[k * 2 + 1], 16);
+                let l0_mask = u32_imm(&mut b, KirOp::And, bits[k * 2], 0xFFFF);
+                let lw = int_op2(&mut b, KirType::U32, KirOp::Or, l1_sh, l0_mask);
+                lo_words.push(lw);
+            }
+            store_vec(&mut b, theta, i_half, u32_ptr(), hi_words);
+            store_vec(&mut b, lo_base, i_half, u32_ptr(), lo_words);
+        }
+        _ => unreachable!(),
+    }
+    if tail == MpTail::Zero {
+        let fzero = b.new_typed_var(KirType::F32);
+        b.emit(KirOp::Const(fzero, KirConst { ty: KirType::F32, value: ConstValue::F32(0.0) }));
+        store_vec(&mut b, mp, i, f32_ptr(), vec![fzero; width]);
+    }
+    let _ = elem_ptr;
+    b.set_workgroup_size([256, 1, 1]);
+    b.set_launch_bounds(256, None);
+    finish(b, exit)
 }
 
 /// [`build_fase_adamw_step_mbf16`], lowered to a NUL-terminated PTX module.
@@ -1508,5 +1842,19 @@ mod tests {
         assert_eq!(s.matches("st.global.u16 ").count(), 2, "{s}");
         let j = String::from_utf8(param_join_ptx()).unwrap();
         assert_eq!(j.matches("ld.global.u16 ").count(), 2, "{j}");
+        for theta in [Theta::F32, Theta::Bf16Split] {
+            for m_bf16 in [false, true] {
+                for tail in [MpTail::Zero, MpTail::Keep] {
+                    for width in [2usize, 4usize] {
+                        let ptx = String::from_utf8(multi_ctrl_vec_kernel_ptx(theta, m_bf16, tail, width)).unwrap();
+                        assert!(ptx.contains(&multi_ctrl_vec_kernel_name(theta, m_bf16, tail, width)));
+                        assert!(ptx.contains(&format!("ld.global.v{width}.f32")));
+                        if m_bf16 {
+                            assert!(ptx.contains(&format!("ld.global.v{width}.b16")));
+                        }
+                    }
+                }
+            }
+        }
     }
 }

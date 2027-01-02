@@ -1,100 +1,76 @@
 use serde::Serialize;
-use crate::expr::Expr;
-use crate::{NodeId, Span, Symbol};
 
-#[derive(Debug, Clone, Serialize)]
-pub struct TypeExpr {
-    pub kind: TypeExprKind,
-    pub span: Span,
-    pub id: NodeId,
-}
+use crate::arena::{DimSlice, ExprId, TypeExprId, TypeExprSlice};
+use crate::Symbol;
 
-/// The error for a `Sparse<...>` type, shared by the parser (which refuses
-/// the `Sparse<...>` spelling) and the resolver (which refuses a bare
-/// `Sparse` that names no user type). General sparse tensors (M50) had no
-/// constructor, so no program could hold one; the type, its code generation
-/// and the runtime sparse library were removed in 2026-11.
 pub const SPARSE_TYPE_REMOVED: &str = "`Sparse<...>` types were removed: general sparse tensors (M50) had no \
      constructor, so no program could hold one; the code is preserved at tag `attic/sparse-tensors-2026-11`. \
      Use a dense `Tensor`";
 
-#[derive(Debug, Clone, Serialize)]
+#[derive(Debug, Clone, Copy, Serialize)]
 pub enum TypeExprKind {
-    /// Simple named type: int, float, bool, str, fp32, etc.
+    /// Simple named type: `int`, `float`, `str`, `MyStruct`
     Named(Symbol),
 
-    /// Generic type: list<int>, dict<str, float>
+    /// Generic type: `List<int>`, `Dict<str, int>`, `Optional<Tensor>`
     Generic {
         name: Symbol,
-        args: Vec<TypeExpr>,
+        args: TypeExprSlice,
     },
 
-    /// Tensor<[shape], dtype, device>
+    /// Tensor type: `Tensor<[B, seq, 768], f16, cuda(0)>`
     Tensor {
-        shape: Vec<DimExpr>,
+        shape: DimSlice,
         dtype: Symbol,
         device: Option<DeviceExpr>,
     },
 
-    /// Param<[shape], dtype>
-    Param {
-        shape: Vec<DimExpr>,
-        dtype: Symbol,
-    },
+    /// Tuple type: `(int, float)`
+    Tuple(TypeExprSlice),
 
-    /// Buffer<[shape], dtype>
-    Buffer {
-        shape: Vec<DimExpr>,
-        dtype: Symbol,
-    },
-
-    /// (A, B) -> C
+    /// Function type: `(int, float) -> bool`
     Function {
-        params: Vec<TypeExpr>,
-        ret: Box<TypeExpr>,
+        params: TypeExprSlice,
+        ret: TypeExprId,
     },
 
-    /// (A, B, C)
-    Tuple(Vec<TypeExpr>),
-
-    /// _
-    Wildcard,
-
-    /// Fixed-size array type: [TransformerBlock; 12]
+    /// Fixed-size array: `[f32; 4]`
     FixedArray {
-        element_type: Box<TypeExpr>,
+        element_type: TypeExprId,
         size: i64,
     },
 
-    /// Immutable borrow: &T
-    Borrow(Box<TypeExpr>),
-}
+    /// Immutable borrow: `&Tensor<...>`, `&T`
+    Borrow(TypeExprId),
 
-#[derive(Debug, Clone, Serialize)]
-pub enum DimExpr {
-    /// Concrete dimension: 768
-    Concrete(i64),
-    /// Symbolic dimension: batch, seq
-    Symbolic(Symbol),
-    /// Named dimension: batch="B", heads=12
-    Named { name: Symbol, value: DimValue },
-    /// Bounded symbolic dimension: SeqLen < 4096
-    Bounded { name: Symbol, upper_bound: i64 },
-    /// Wildcard: _
+    /// Wildcard / inferred: `_`
     Wildcard,
 }
 
-#[derive(Debug, Clone, Serialize)]
+#[derive(Debug, Clone, Copy, Serialize)]
+pub enum DimExpr {
+    /// Concrete dimension: `768`
+    Concrete(i64),
+    /// Symbolic dimension: `batch`, `seq`
+    Symbolic(Symbol),
+    /// Named dimension: `heads=12` or `batch="B"`
+    Named { name: Symbol, value: DimValue },
+    /// Bounded dimension: `seq < 4096`
+    Bounded { name: Symbol, upper_bound: i64 },
+    /// Wildcard: `_`
+    Wildcard,
+}
+
+#[derive(Debug, Clone, Copy, Serialize)]
 pub enum DimValue {
-    String(String),
     Int(i64),
 }
 
-#[derive(Debug, Clone, Serialize)]
+#[derive(Debug, Clone, Copy, Serialize)]
 pub enum DeviceExpr {
     Cpu,
-    Cuda(Option<Box<Expr>>),
+    Cuda(Option<ExprId>),
     Metal,
-    Rocm(Option<Box<Expr>>),
+    Rocm(Option<ExprId>),
     Npu(Symbol),
 }

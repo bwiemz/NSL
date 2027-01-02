@@ -1,12 +1,46 @@
 pub mod array_args;
 pub mod builtins;
+pub mod incremental;
+#[cfg(feature = "experimental-cep")]
 pub mod cep;
+#[cfg(feature = "experimental-cfie")]
 pub mod cfie;
 pub mod cftp;
+#[cfg(feature = "experimental-cpkd")]
 pub mod cpkd;
+#[cfg(feature = "experimental-csha")]
 pub mod csha;
+#[cfg(not(feature = "experimental-csha"))]
+pub mod csha {
+    use nsl_ast::Span;
+    #[derive(Debug, Clone, Copy, PartialEq, Eq)]
+    pub enum CshaLevel {
+        Boundary,
+        Pipeline,
+        Block,
+    }
+    impl CshaLevel {
+        pub fn from_u8(n: u8) -> Option<Self> {
+            match n {
+                1 => Some(CshaLevel::Boundary),
+                2 => Some(CshaLevel::Pipeline),
+                3 => Some(CshaLevel::Block),
+                _ => None,
+            }
+        }
+    }
+    #[derive(Debug, Clone)]
+    pub struct CshaConfig {
+        pub level: Option<CshaLevel>,
+        pub target: Option<String>,
+        pub disabled: bool,
+        pub span: Span,
+    }
+}
 pub mod checker;
+#[cfg(feature = "experimental-cpdt")]
 pub mod cpdt;
+#[cfg(feature = "experimental-cpdt")]
 pub mod context_parallel;
 /// Milestone A: the decorator namespace, closed (known names + typed
 /// refusals for documented-but-unimplemented ones).
@@ -16,20 +50,24 @@ pub mod effects;
 pub mod export;
 pub mod fp8;
 pub mod inspect;
+#[cfg(feature = "experimental-cpdt")]
 pub mod moe;
 pub mod nan_analysis;
 pub mod optim_config;
 pub mod quant_requests;
 pub mod ownership;
+#[cfg(feature = "experimental-cpdt")]
 pub mod pipeline;
 pub mod ownership_walker;
 pub mod resolve;
 pub mod scope;
 pub mod shapes;
+#[cfg(feature = "experimental-cfie")]
 pub mod speculative;
 pub mod train_config;
 pub mod types;
 pub mod vmap;
+#[cfg(feature = "experimental-wrga")]
 pub mod wrga;
 
 use std::collections::{HashMap, HashSet};
@@ -39,6 +77,7 @@ use nsl_errors::Diagnostic;
 use nsl_lexer::Interner;
 
 use crate::checker::{TypeChecker, TypeMap};
+pub use crate::types::{ShapeId, ShapePool, TypeId, TypePool};
 use crate::export::WeightIndexMap;
 use crate::scope::ScopeMap;
 use crate::types::Type;
@@ -68,30 +107,32 @@ pub struct ImportedParamNames {
 
 /// The parameter names of every function, model constructor and method
 /// declared at the top level of `stmts` (decorated declarations included).
-pub fn declared_param_names(stmts: &[nsl_ast::stmt::Stmt], interner: &Interner) -> ParamNames {
+pub fn declared_param_names(module: &Module, interner: &Interner) -> ParamNames {
     use nsl_ast::stmt::StmtKind;
-    let names = |params: &[nsl_ast::decl::Param]| -> Vec<Symbol> {
-        params
+    let arena = &module.arena;
+    let names = |params: nsl_ast::ParamSlice| -> Vec<Symbol> {
+        arena
+            .params(params)
             .iter()
             .map(|p| p.name)
             .filter(|n| interner.resolve(n.0) != Some("self"))
             .collect()
     };
     let mut out = ParamNames::new();
-    for stmt in stmts {
+    for &stmt in module.stmts() {
         let mut inner = stmt;
-        while let StmtKind::Decorated { stmt: wrapped, .. } = &inner.kind {
+        while let StmtKind::Decorated { stmt: wrapped, .. } = *arena.stmt_kind(inner) {
             inner = wrapped;
         }
-        match &inner.kind {
+        match *arena.stmt_kind(inner) {
             StmtKind::FnDef(fn_def) => {
-                out.insert((None, fn_def.name), names(&fn_def.params));
+                out.insert((None, fn_def.name), names(fn_def.params));
             }
             StmtKind::ModelDef(model_def) => {
-                out.insert((None, model_def.name), names(&model_def.params));
-                for member in &model_def.members {
+                out.insert((None, model_def.name), names(model_def.params));
+                for member in arena.model_members(model_def.members) {
                     if let nsl_ast::decl::ModelMember::Method(method, _) = member {
-                        out.insert((Some(model_def.name), method.name), names(&method.params));
+                        out.insert((Some(model_def.name), method.name), names(method.params));
                     }
                 }
             }
@@ -169,10 +210,13 @@ pub struct AnalysisResult {
     pub ownership_info: HashMap<String, FunctionOwnershipInfo>,
     /// WRGA: validated `@wrga(...)` configurations for later consumption by
     /// `nsl-codegen::wrga::run`.  One entry per decorator occurrence.
+    #[cfg(feature = "experimental-wrga")]
     pub wrga_configs: Vec<crate::wrga::WrgaConfig>,
     /// WRGA: validated `@freeze(...)` configurations.
+    #[cfg(feature = "experimental-wrga")]
     pub freeze_configs: Vec<crate::wrga::FreezeConfig>,
     /// WRGA: validated `@adapter(...)` configurations.
+    #[cfg(feature = "experimental-wrga")]
     pub adapter_configs: Vec<crate::wrga::AdapterConfig>,
     /// CSHA Sprint 2: validated `@csha(...)` configurations, keyed by the
     /// decorated model's name (or the LHS binding name for
@@ -180,6 +224,7 @@ pub struct AnalysisResult {
     /// `CompileOptions.csha_configs` side-channel that the CSHA hook in
     /// `nsl-codegen/src/stmt.rs` consults per-model so `level=`, `target=`,
     /// and `disable=` take observable effect on codegen.
+    #[cfg(feature = "experimental-csha")]
     pub csha_configs: Vec<(String, crate::csha::CshaConfig)>,
     /// M62: Maps each `self.<field>` MemberAccess expression NodeId (inside an
     /// `@export` model method) to the declaration-order index of that field in
@@ -202,6 +247,7 @@ pub struct AnalysisResult {
     /// decorated `distill` block. Codegen plumbs these via
     /// `CompileOptions.fused_kl_ce_configs` (same bridge pattern as
     /// `fused_ce_configs`).
+    #[cfg(feature = "experimental-cpkd")]
     pub fused_kl_ce_configs: Vec<crate::cpkd::FusedKlCeConfig>,
     /// CFTP §4.3 G2 Strategy 3 (Item 4): validated `@pca(...)` configurations.
     /// One entry per decorator occurrence. Codegen reads these at the
@@ -211,6 +257,8 @@ pub struct AnalysisResult {
     /// Pre-Item-4 the validated config was dropped at
     /// `nsl_semantic::checker::stmt::stmt_decorator`.
     pub pca_configs: Vec<crate::cftp::PcaConfig>,
+    /// Resolved effect sets for functions and model methods in this module.
+    pub fn_effects: HashMap<String, crate::effects::EffectSet>,
 }
 
 /// Run semantic analysis on a parsed module (single-file, backward compatible).
@@ -244,16 +292,61 @@ pub fn analyze_with_import_context(
     import_param_names: &ImportedParamNames,
     linear_types: bool,
 ) -> AnalysisResult {
+    analyze_with_import_context_selective(
+        module,
+        interner,
+        import_types,
+        import_param_names,
+        linear_types,
+        None,
+    )
+    .0
+}
+
+/// Incremental counterpart to [`analyze_with_import_context`]. When
+/// `only_stmts` is `Some(set)`, only the top-level statement indices in `set`
+/// have their bodies type-checked; top-level signature collection still covers
+/// the entire module. Returns `(AnalysisResult, per_stmt_diagnostics)`.
+pub fn analyze_with_import_context_selective(
+    module: &Module,
+    interner: &mut Interner,
+    import_types: &ImportTypes,
+    import_param_names: &ImportedParamNames,
+    linear_types: bool,
+    only_stmts: Option<&HashSet<usize>>,
+) -> (AnalysisResult, HashMap<usize, Vec<Diagnostic>>) {
+    analyze_with_full_import_context(
+        module,
+        interner,
+        import_types,
+        import_param_names,
+        &HashMap::new(),
+        linear_types,
+        only_stmts,
+    )
+}
+
+/// Full-context semantic analysis including imported function/method effects.
+pub fn analyze_with_full_import_context(
+    module: &Module,
+    interner: &mut Interner,
+    import_types: &ImportTypes,
+    import_param_names: &ImportedParamNames,
+    import_effects: &HashMap<String, crate::effects::EffectSet>,
+    linear_types: bool,
+    only_stmts: Option<&HashSet<usize>>,
+) -> (AnalysisResult, HashMap<usize, Vec<Diagnostic>>) {
     let mut scopes = ScopeMap::new();
 
     // Phase 1: Register built-in types and functions
     builtins::register_builtins(&mut scopes, interner);
 
     // Phase 2: Run the type checker with import context
-    let mut checker = TypeChecker::new(interner, &mut scopes);
+    let mut checker = TypeChecker::new(interner, &mut scopes, &module.arena);
     checker.set_import_types(import_types);
     checker.set_import_param_names(import_param_names);
-    checker.check_module(module);
+    checker.set_import_effects(import_effects);
+    let per_stmt_diags = checker.check_module_selective(module, only_stmts);
 
     // M51: Effect analysis is now integrated into TypeChecker — propagation
     // and validation run at the end of check_module(). Diagnostics are merged.
@@ -264,13 +357,19 @@ pub fn analyze_with_import_context(
     let model_calls = checker.model_calls;
     let rewrites = checker.rewrites;
     let class_values = checker.class_values;
+    #[cfg(feature = "experimental-wrga")]
     let wrga_configs = checker.wrga_configs;
+    #[cfg(feature = "experimental-wrga")]
     let freeze_configs = checker.freeze_configs;
+    #[cfg(feature = "experimental-wrga")]
     let adapter_configs = checker.adapter_configs;
+    #[cfg(feature = "experimental-csha")]
     let csha_configs = checker.csha_configs;
     // Checkpoint policies, for codegen.
     let checkpoint_policies = checker.effect_checker.checkpoint_policies().clone();
+    let fn_effects = checker.effect_checker.resolved_fn_effects();
     let fused_ce_configs = checker.fused_ce_configs;
+    #[cfg(feature = "experimental-cpkd")]
     let fused_kl_ce_configs = checker.fused_kl_ce_configs;
     let pca_configs = checker.pca_configs;
 
@@ -287,9 +386,9 @@ pub fn analyze_with_import_context(
         let allow_unknown =
             std::env::var("NSL_ALLOW_UNKNOWN_DECORATORS").ok().as_deref() == Some("1");
         for u in nsl_ast::decorator_walk::collect_decorators(module) {
-            let name = u
-                .deco
-                .name
+            let name = module
+                .arena
+                .symbols(u.deco.name)
                 .iter()
                 .map(|s| interner.resolve(s.0).unwrap_or(""))
                 .collect::<Vec<_>>()
@@ -329,6 +428,7 @@ pub fn analyze_with_import_context(
     // user-defined adapter models.  Runs after `check_module` so all top-
     // level model declarations are visible; reports undeclared / empty /
     // forward-less adapters loudly.
+    #[cfg(feature = "experimental-wrga")]
     {
         let resolve = |sym: nsl_ast::Symbol| {
             interner.resolve(sym.0).unwrap_or("<unknown>").to_string()
@@ -353,7 +453,7 @@ pub fn analyze_with_import_context(
         ownership_info = info;
     }
 
-    AnalysisResult {
+    let result = AnalysisResult {
         diagnostics,
         type_map,
         model_calls,
@@ -361,14 +461,21 @@ pub fn analyze_with_import_context(
         class_values,
         scopes,
         ownership_info,
+        #[cfg(feature = "experimental-wrga")]
         wrga_configs,
+        #[cfg(feature = "experimental-wrga")]
         freeze_configs,
+        #[cfg(feature = "experimental-wrga")]
         adapter_configs,
+        #[cfg(feature = "experimental-csha")]
         csha_configs,
         weight_index_map,
         checkpoint_policies,
         fused_ce_configs,
+        #[cfg(feature = "experimental-cpkd")]
         fused_kl_ce_configs,
         pca_configs,
-    }
+        fn_effects,
+    };
+    (result, per_stmt_diags)
 }

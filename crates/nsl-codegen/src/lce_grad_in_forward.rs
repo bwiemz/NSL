@@ -35,7 +35,7 @@
 //! nothing else reads it ([`LceGifHead::free_x`]).
 
 use crate::tied_embed_fusion::TiedEmbedPlan;
-use crate::wengert::{PrimalOp, VarId, WengertList, WengertOp};
+use crate::wengert::{PrimalOp, VarId, WengertTape};
 use std::collections::{HashMap, HashSet};
 
 /// One LM head whose backward runs inside its forward.
@@ -85,9 +85,9 @@ impl LceGifPlan {
 
 /// What [`plan`] reads.
 pub struct PlanInputs<'a> {
-    pub primal: &'a WengertList,
+    pub primal: &'a WengertTape,
     /// The adjoint after the tape optimizations, before CCR's splice.
-    pub adjoint: &'a WengertList,
+    pub adjoint: &'a WengertTape,
     /// The loss seed: the adjoint of `primal.output`.
     pub seed: VarId,
     /// Parameter adjoints with an accumulation buffer the forward can write.
@@ -111,25 +111,24 @@ fn is_extract(op: &PrimalOp) -> Option<u8> {
 pub fn plan(inp: &PlanInputs<'_>) -> (LceGifPlan, Vec<String>) {
     let mut out = LceGifPlan::default();
     let mut declined = Vec::new();
-    let adjoint_producer: HashMap<VarId, &WengertOp> =
-        inp.adjoint.ops.iter().map(|o| (o.result, o)).collect();
     let mut adjoint_readers: HashMap<VarId, usize> = HashMap::new();
-    for op in &inp.adjoint.ops {
+    for op in inp.adjoint.iter() {
         if matches!(op.op, PrimalOp::FreeTensor) {
             continue;
         }
-        for &v in &op.inputs {
+        for &v in op.inputs {
             *adjoint_readers.entry(v).or_insert(0) += 1;
         }
     }
     // The loss seed: `generate`'s `Constant`, the value every planned head's
     // forward scales by.
-    let seed = adjoint_producer.get(&inp.seed).and_then(|o| match o.op {
+    let seed = inp.adjoint.find_producer(inp.seed).and_then(|o| match *o.op {
         PrimalOp::Constant(c) if o.inputs.is_empty() => Some(c),
         _ => None,
     });
-    for (idx, op) in inp.primal.ops.iter().enumerate() {
-        let PrimalOp::FusedLinearCe { has_bias, .. } = op.op else {
+    for op in inp.primal.iter() {
+        let idx = op.idx;
+        let PrimalOp::FusedLinearCe { has_bias, .. } = *op.op else {
             continue;
         };
         let key = op.result;
@@ -150,11 +149,10 @@ pub fn plan(inp: &PlanInputs<'_>) -> (LceGifPlan, Vec<String>) {
             decline("the loss seed is not the constant 1");
             continue;
         };
-        let extracts: Vec<&WengertOp> = inp
+        let extracts: Vec<_> = inp
             .adjoint
-            .ops
             .iter()
-            .filter(|o| is_extract(&o.op).is_some() && o.inputs.get(5) == Some(&key))
+            .filter(|o| is_extract(o.op).is_some() && o.inputs.get(5) == Some(&key))
             .collect();
         if extracts
             .iter()
@@ -166,7 +164,7 @@ pub fn plan(inp: &PlanInputs<'_>) -> (LceGifPlan, Vec<String>) {
         let of = |c: u8| -> Vec<VarId> {
             extracts
                 .iter()
-                .filter(|o| is_extract(&o.op) == Some(c))
+                .filter(|o| is_extract(o.op) == Some(c))
                 .map(|o| o.result)
                 .collect()
         };
@@ -197,20 +195,17 @@ pub fn plan(inp: &PlanInputs<'_>) -> (LceGifPlan, Vec<String>) {
         let x = op.inputs[0];
         let x_is_computed = inp
             .primal
-            .ops
             .iter()
             .take(idx)
             .any(|o| o.result == x && !matches!(o.op, PrimalOp::Input(_) | PrimalOp::Param(_)));
         let read_later = inp
             .primal
-            .ops
             .iter()
             .skip(idx + 1)
             .any(|o| o.inputs.contains(&x));
         let extract_ids: HashSet<VarId> = extracts.iter().map(|o| o.result).collect();
         let read_by_backward = inp
             .adjoint
-            .ops
             .iter()
             .any(|o| !extract_ids.contains(&o.result) && o.inputs.contains(&x));
         let free_x = x_is_computed
@@ -238,17 +233,18 @@ pub fn plan(inp: &PlanInputs<'_>) -> (LceGifPlan, Vec<String>) {
 /// Point every planned extract's `x`, `W`, bias and targets operands at the
 /// head's key: the lowering reads only the upstream gradient and the key, and
 /// no later pass may think the backward still needs the head's input.
-pub fn rewrite_adjoint(adjoint: &mut WengertList, plan: &LceGifPlan) {
-    for op in &mut adjoint.ops {
-        if is_extract(&op.op).is_none() {
+pub fn rewrite_adjoint(adjoint: &mut WengertTape, plan: &LceGifPlan) {
+    for i in 0..adjoint.len() {
+        if is_extract(&adjoint.ops[i]).is_none() {
             continue;
         }
-        let Some(&key) = op.inputs.get(5) else {
+        let Some(&key) = adjoint.inputs(i).get(5) else {
             continue;
         };
         if plan.by_key.contains_key(&key) {
-            for i in 1..5 {
-                op.inputs[i] = key;
+            let ins = adjoint.inputs_mut(i);
+            for slot in &mut ins[1..5] {
+                *slot = key;
             }
         }
     }
@@ -258,6 +254,7 @@ pub fn rewrite_adjoint(adjoint: &mut WengertList, plan: &LceGifPlan) {
 mod tests {
     use super::*;
     use crate::tied_embed_fusion::TiedEmbedFusion;
+    use crate::wengert::WengertOp;
 
     fn op(id: u32, result: VarId, o: PrimalOp, inputs: Vec<VarId>) -> WengertOp {
         WengertOp {
@@ -270,13 +267,8 @@ mod tests {
         }
     }
 
-    fn list(ops: Vec<WengertOp>, output: VarId) -> WengertList {
-        WengertList {
-            ops,
-            output,
-            var_names: HashMap::new(),
-            var_types: HashMap::new(),
-        }
+    fn list(ops: Vec<WengertOp>, output: VarId) -> WengertTape {
+        WengertTape::from_ops(ops, output)
     }
 
     fn lce(has_bias: bool) -> PrimalOp {
@@ -309,7 +301,7 @@ mod tests {
 
     /// Primal: h=1 (input), g=2 (param), W=3 (param), t=4 (input),
     /// x = rmsnorm(h, g) = 5, loss = lce(x, W, W, t) = 6.
-    fn primal(bias: bool) -> WengertList {
+    fn primal(bias: bool) -> WengertTape {
         list(
             vec![
                 op(0, 1, PrimalOp::Input("h".into()), vec![]),
@@ -331,7 +323,7 @@ mod tests {
     }
 
     /// Adjoint: seed=100, dx=101, dW=102 (W's whole adjoint), dh=103.
-    fn adjoint(seed: f64) -> WengertList {
+    fn adjoint(seed: f64) -> WengertTape {
         list(
             vec![
                 op(1000, 100, PrimalOp::Constant(seed), vec![]),
@@ -349,8 +341,8 @@ mod tests {
     }
 
     fn run(
-        p: &WengertList,
-        a: &WengertList,
+        p: &WengertTape,
+        a: &WengertTape,
         params: &[VarId],
         tied: &TiedEmbedPlan,
     ) -> (LceGifPlan, Vec<String>) {
@@ -403,14 +395,13 @@ mod tests {
         assert!(run(&primal(false), &adjoint(1.0), &[], &none).0.is_empty());
         // The upstream gradient is a scaled seed, not the seed.
         let mut a = adjoint(1.0);
-        a.ops
-            .insert(1, op(1004, 104, PrimalOp::Mul, vec![100, 100]));
-        a.ops[2].inputs[0] = 104;
-        a.ops[3].inputs[0] = 104;
+        a.insert(1, op(1004, 104, PrimalOp::Mul, vec![100, 100]));
+        a.inputs_mut(2)[0] = 104;
+        a.inputs_mut(3)[0] = 104;
         assert!(run(&primal(false), &a, &[102], &none).0.is_empty());
         // dW read by another op besides the hook.
         let mut a = adjoint(1.0);
-        a.ops.push(op(1005, 105, PrimalOp::Neg, vec![102]));
+        a.push_op(op(1005, 105, PrimalOp::Neg, vec![102]));
         assert!(run(&primal(false), &a, &[102], &none).0.is_empty());
         // Checkpointing recomputes the head.
         let set = HashSet::from([102]);
@@ -428,7 +419,7 @@ mod tests {
     #[test]
     fn a_free_marker_does_not_count_as_a_reader_of_dw() {
         let mut a = adjoint(1.0);
-        a.ops.push(op(1006, 106, PrimalOp::FreeTensor, vec![102]));
+        a.push_op(op(1006, 106, PrimalOp::FreeTensor, vec![102]));
         assert!(
             !run(&primal(false), &a, &[102], &TiedEmbedPlan::default())
                 .0
@@ -441,19 +432,19 @@ mod tests {
         let none = TiedEmbedPlan::default();
         // A later primal op.
         let mut p = primal(false);
-        p.ops.push(op(6, 7, PrimalOp::Neg, vec![5]));
+        p.push_op(op(6, 7, PrimalOp::Neg, vec![5]));
         assert!(!run(&p, &adjoint(1.0), &[102], &none).0.by_key[&6].free_x);
         // A backward op other than the extracts.
         let mut a = adjoint(1.0);
-        a.ops[3].inputs.push(5);
+        a.push_input(3, 5);
         assert!(!run(&primal(false), &a, &[102], &none).0.by_key[&6].free_x);
         // An input of the step (not a value the step computed).
         let mut p = primal(false);
-        p.ops[5].inputs[0] = 1;
+        p.inputs_mut(5)[0] = 1;
         let mut a = adjoint(1.0);
-        a.ops[1].inputs[1] = 1;
-        a.ops[2].inputs[1] = 1;
-        a.ops[3].inputs = vec![101, 2];
+        a.inputs_mut(1)[1] = 1;
+        a.inputs_mut(2)[1] = 1;
+        a.set_inputs(3, &[101, 2]);
         assert!(!run(&p, &a, &[102], &none).0.by_key[&6].free_x);
     }
 
@@ -461,13 +452,13 @@ mod tests {
     fn a_tied_head_goes_to_the_sum_the_embedding_plan_made() {
         // dW=102 + scatter=107 -> g=108 (the embedding's adjoint).
         let mut a = adjoint(1.0);
-        a.ops.push(op(
+        a.push_op(op(
             1007,
             107,
             PrimalOp::Passthrough("embedding_backward".into()),
             vec![103, 1, 3],
         ));
-        a.ops.push(op(1008, 108, PrimalOp::Add, vec![102, 107]));
+        a.push_op(op(1008, 108, PrimalOp::Add, vec![102, 107]));
         let mut tied = TiedEmbedPlan::default();
         let f = TiedEmbedFusion {
             param_adjoint: 108,
@@ -504,9 +495,9 @@ mod tests {
         );
         let mut a = adjoint(1.0);
         rewrite_adjoint(&mut a, &p);
-        for o in &a.ops[1..3] {
-            assert_eq!(o.inputs, vec![100, 6, 6, 6, 6, 6]);
+        for i in 1..3 {
+            assert_eq!(a.inputs(i), &[100, 6, 6, 6, 6, 6]);
         }
-        assert!(!a.ops.iter().any(|o| o.inputs.contains(&5)));
+        assert!(!a.iter().any(|o| o.inputs.contains(&5)));
     }
 }

@@ -36,7 +36,7 @@
 
 use std::collections::{BTreeMap, BTreeSet};
 
-use crate::wengert::{OpId, VarId, WengertList};
+use crate::wengert::{OpId, VarId, WengertTape};
 use crate::weight_aware::WeightMap;
 use crate::wggo_apply::AppliedPlan;
 use crate::wggo_graph::LayerRole;
@@ -157,7 +157,7 @@ pub fn var_in_layer(var_name: &str, layer_name: &str) -> bool {
 ///
 /// See spec §5.3 for the three-phase contract.
 pub fn run(
-    wengert: &mut WengertList,
+    wengert: &mut WengertTape,
     applied_plan: &AppliedPlan,
     weight_map: &WeightMap,
 ) -> PruneRewriteResult {
@@ -243,7 +243,7 @@ pub fn run(
         // delete ops and lose this info): every closure op's result and
         // every residual Add's result (h1..hk).
         let deleted = plan.deleted_op_ids();
-        for o in wengert.ops.iter().filter(|o| deleted.contains(&o.id)) {
+        for o in wengert.iter().filter(|o| deleted.contains(&o.id)) {
             pruned_forward_var_ids.insert(o.result);
         }
 
@@ -263,7 +263,6 @@ pub fn run(
     // compiler bug, and lowering would otherwise skip the ghost read
     // silently (a dead op over deleted inputs lowers to nothing).
     let dangling: Vec<(OpId, VarId)> = wengert
-        .ops
         .iter()
         .flat_map(|o| {
             o.inputs
@@ -321,7 +320,7 @@ fn resolve_alias(aliases: &BTreeMap<VarId, VarId>, mut v: VarId) -> VarId {
 /// repointing: Phase 1 proved their only readers are closure ops and the
 /// next chain Add, all of which are deleted here.
 fn apply_rewrite(
-    wengert: &mut WengertList,
+    wengert: &mut WengertTape,
     plan: PruneRewritePlan,
     aliases: &mut BTreeMap<VarId, VarId>,
 ) -> PruneRewrite {
@@ -330,11 +329,11 @@ fn apply_rewrite(
 
     // Repoint every surviving op's inputs from h_after_var → the layer's
     // (alias-resolved) input.
-    for op in wengert.ops.iter_mut() {
-        if to_delete.contains(&op.id) {
+    for i in 0..wengert.len() {
+        if to_delete.contains(&wengert.ids[i]) {
             continue;
         }
-        for input in op.inputs.iter_mut() {
+        for input in wengert.inputs_mut(i).iter_mut() {
             if *input == plan.h_after_var {
                 *input = target;
             }
@@ -346,20 +345,26 @@ fn apply_rewrite(
     }
     aliases.insert(plan.h_after_var, target);
 
-    // Delete closure ops + residual Adds from wengert.ops. `ops_deleted` is
+    // Delete closure ops + residual Adds from wengert. `ops_deleted` is
     // what actually left the list (spec §6.1: "ops actually removed"), not
     // the plan's count — the two can only differ through a bug, and the
     // success line is where that would show.
-    let before = wengert.ops.len();
-    wengert.ops.retain(|op| !to_delete.contains(&op.id));
-    let ops_deleted = before - wengert.ops.len();
+    let before = wengert.len();
+    let keep: Vec<bool> = wengert.ids.iter().map(|id| !to_delete.contains(id)).collect();
+    let mut kidx = 0usize;
+    wengert.retain(|_| {
+        let k = keep[kidx];
+        kidx += 1;
+        k
+    });
+    let ops_deleted = before - wengert.len();
 
     // Prune stale var_names / var_types for VarIds that no surviving op produces.
     // (h_before_var survives because it's produced by an upstream op outside the
     // closure OR is an initial input — either way, keep its entry.)
-    let surviving_var_ids: BTreeSet<VarId> = wengert.ops.iter().map(|o| o.result).collect();
-    wengert.var_names.retain(|v, _| surviving_var_ids.contains(v) || *v == wengert.output);
-    wengert.var_types.retain(|v, _| surviving_var_ids.contains(v) || *v == wengert.output);
+    let surviving_var_ids: BTreeSet<VarId> = wengert.results.iter().copied().collect();
+    let output_vid = wengert.output;
+    wengert.retain_var_metadata(|vid| surviving_var_ids.contains(&vid) || vid == output_vid);
 
     let residual_add_op = *plan
         .residual_add_op_ids
@@ -450,7 +455,7 @@ enum PartialRefusal {
 /// Spec §2 (closure), §1.3 (pattern-match), §3 (refusals); the
 /// `LayerRole::Block` branch is the v2 chain-collapse (module docs).
 pub(crate) fn plan_rewrite(
-    wengert: &WengertList,
+    wengert: &WengertTape,
     layer: &crate::wggo_apply::AppliedLayer,
     _weight_map: &WeightMap,
 ) -> PlanResult {
@@ -463,9 +468,8 @@ pub(crate) fn plan_rewrite(
     //     prefix, optionally behind the model variable — see `var_in_layer`).
     let prefix = format!("{}.", layer.layer_name);
     let parameter_var_ids: BTreeSet<VarId> = wengert
-        .var_names
-        .iter()
-        .filter_map(|(v, name)| var_in_layer(name, &layer.layer_name).then_some(*v))
+        .iter_var_names()
+        .filter_map(|(v, name)| var_in_layer(name, &layer.layer_name).then_some(v))
         .collect();
 
     // Spec §2.3 precondition #1 / §3.5: if no VarIds match the layer prefix,
@@ -523,11 +527,13 @@ pub(crate) fn plan_rewrite(
 
         // (a) Scan for external readers.
         for closure_op_id in &closure_op_ids {
-            let closure_op = wengert.ops.iter().find(|o| o.id == *closure_op_id)
-                .expect("closure op id missing from wengert.ops");
+            let closure_op = wengert
+                .iter()
+                .find(|o| o.id == *closure_op_id)
+                .expect("closure op id missing from wengert");
             let result_var = closure_op.result;
 
-            for other_op in &wengert.ops {
+            for other_op in wengert.iter() {
                 if closure_set.contains(&other_op.id) { continue; }
                 if chain_adds.contains(&other_op.id) { continue; }
                 if !other_op.inputs.contains(&result_var) { continue; }
@@ -536,7 +542,7 @@ pub(crate) fn plan_rewrite(
                 // if the closure op's result is a layer-N param VarId.
                 let (param_name, param_var) = if parameter_var_ids.contains(&result_var) {
                     (
-                        wengert.var_names.get(&result_var).cloned().unwrap_or_default(),
+                        wengert.var_name(result_var).unwrap_or_default().to_string(),
                         result_var,
                     )
                 } else {
@@ -546,11 +552,12 @@ pub(crate) fn plan_rewrite(
                         .copied();
                     match sibling_param {
                         Some(p) => (
-                            wengert.var_names.get(&p).cloned().unwrap_or_default(),
+                            wengert.var_name(p).unwrap_or_default().to_string(),
                             p,
                         ),
                         None => (
-                            wengert.var_names.get(&result_var).cloned()
+                            wengert.var_name(result_var)
+                                .map(str::to_string)
                                 .unwrap_or_else(|| format!("v{result_var}")),
                             result_var,
                         ),
@@ -571,8 +578,10 @@ pub(crate) fn plan_rewrite(
         // (b) wengert.output is a closure op's result.
         if wengert.output != h_after_var {
             for closure_op_id in &closure_op_ids {
-                let closure_op = wengert.ops.iter().find(|o| o.id == *closure_op_id)
-                    .expect("closure op id missing from wengert.ops");
+                let closure_op = wengert
+                    .iter()
+                    .find(|o| o.id == *closure_op_id)
+                    .expect("closure op id missing from wengert");
                 if closure_op.result == wengert.output {
                     // Global escape leak.
                     let sibling_param = closure_op.inputs.iter()
@@ -580,11 +589,12 @@ pub(crate) fn plan_rewrite(
                         .copied();
                     let (param_name, param_var) = match sibling_param {
                         Some(p) => (
-                            wengert.var_names.get(&p).cloned().unwrap_or_default(),
+                            wengert.var_name(p).unwrap_or_default().to_string(),
                             p,
                         ),
                         None => (
-                            wengert.var_names.get(&wengert.output).cloned()
+                            wengert.var_name(wengert.output)
+                                .map(str::to_string)
                                 .unwrap_or_else(|| format!("v{}", wengert.output)),
                             wengert.output,
                         ),
@@ -618,7 +628,7 @@ pub(crate) fn plan_rewrite(
 ///
 /// Returns `OpId`s in topological order (same order as `wengert.ops`).
 pub(crate) fn compute_closure(
-    wengert: &WengertList,
+    wengert: &WengertTape,
     param_var_ids: &std::collections::BTreeSet<VarId>,
 ) -> Vec<OpId> {
     use crate::wengert::PrimalOp;
@@ -627,7 +637,7 @@ pub(crate) fn compute_closure(
     let mut tainted_vars: BTreeSet<VarId> = param_var_ids.clone();
     let mut closure: Vec<OpId> = Vec::new();
 
-    for op in &wengert.ops {
+    for op in wengert.iter() {
         let produces_param = param_var_ids.contains(&op.result);
         let reads_tainted = op.inputs.iter().any(|v| tainted_vars.contains(v));
 
@@ -660,7 +670,7 @@ pub(crate) fn compute_closure(
 /// ops outside the closure computing `Add(a, b)` with exactly one of `a`,
 /// `b` tainted (a layer parameter or a closure op's result).
 fn residual_candidates(
-    wengert: &WengertList,
+    wengert: &WengertTape,
     closure: &[OpId],
     param_var_ids: &BTreeSet<VarId>,
 ) -> Vec<ResidualCandidate> {
@@ -671,7 +681,7 @@ fn residual_candidates(
     // Rebuild the tainted set from parameters + closure op outputs.
     let tainted: BTreeSet<VarId> = {
         let mut t: BTreeSet<VarId> = param_var_ids.clone();
-        for op in &wengert.ops {
+        for op in wengert.iter() {
             if closure_set.contains(&op.id) {
                 t.insert(op.result);
             }
@@ -680,7 +690,7 @@ fn residual_candidates(
     };
 
     let mut candidates: Vec<ResidualCandidate> = Vec::new();
-    for op in &wengert.ops {
+    for op in wengert.iter() {
         if closure_set.contains(&op.id) { continue; }
         if !matches!(op.op, PrimalOp::Add) { continue; }
         if op.inputs.len() != 2 { continue; }
@@ -714,7 +724,7 @@ fn residual_candidates(
 /// - `Err(PartialRefusal::AmbiguousPatternMatch)` when ≥2 candidates share
 ///   the SAME h_before (architecturally ambiguous boundary).
 fn find_residual_add(
-    wengert: &WengertList,
+    wengert: &WengertTape,
     closure: &[OpId],
     param_var_ids: &BTreeSet<VarId>,
 ) -> Result<ResidualCandidate, PartialRefusal> {
@@ -761,7 +771,7 @@ fn multi_candidate_refusal(candidates: &[ResidualCandidate]) -> PartialRefusal {
 /// Zero candidates is `NoResidualAdd`; ≥2 candidates that all share one
 /// stream operand is `AmbiguousPatternMatch` (as for a sub-block).
 fn find_residual_chain(
-    wengert: &WengertList,
+    wengert: &WengertTape,
     closure: &[OpId],
     param_var_ids: &BTreeSet<VarId>,
 ) -> Result<Vec<ResidualCandidate>, PartialRefusal> {
@@ -776,7 +786,6 @@ fn find_residual_chain(
     let broken = |reason: String| PartialRefusal::BrokenChain { adds: adds.clone(), reason };
     let op_kind = |id: OpId| -> String {
         wengert
-            .ops
             .iter()
             .find(|o| o.id == id)
             .map_or_else(|| "?".to_string(), |o| format!("{:?}", o.op))
@@ -807,7 +816,7 @@ fn find_residual_chain(
                 link.add_op
             )));
         }
-        if let Some(reader) = wengert.ops.iter().find(|o| {
+        if let Some(reader) = wengert.iter().find(|o| {
             o.inputs.contains(&h) && !closure_set.contains(&o.id) && o.id != next_add
         }) {
             return Err(broken(format!(
@@ -830,7 +839,6 @@ fn find_residual_chain(
             )));
         }
         if let Some(reader) = wengert
-            .ops
             .iter()
             .find(|o| o.inputs.contains(&link.block_output) && o.id != link.add_op)
         {
@@ -1004,16 +1012,14 @@ mod tests {
     use crate::wggo_apply::{AppliedLayer, AppliedPlan};
     use crate::wggo_dp::CoarseDecision;
     use crate::weight_aware::WeightMap;
-    use std::collections::HashMap;
 
-    /// Build a minimal synthetic WengertList for unit tests.
-    fn mk_wengert(ops: Vec<WengertOp>, output: VarId, var_names: &[(VarId, &str)]) -> WengertList {
-        WengertList {
-            ops,
-            output,
-            var_names: var_names.iter().map(|(v, s)| (*v, s.to_string())).collect(),
-            var_types: HashMap::new(),
+    /// Build a minimal synthetic WengertTape for unit tests.
+    fn mk_wengert(ops: Vec<WengertOp>, output: VarId, var_names: &[(VarId, &str)]) -> WengertTape {
+        let mut tape = WengertTape::from_ops(ops, output);
+        for &(v, s) in var_names {
+            tape.set_var_name(v, s.to_string());
         }
+        tape
     }
 
     /// Shorthand: unary op with one input.
@@ -1404,11 +1410,11 @@ mod tests {
         assert_eq!(result.ops_deleted, 3, "closure=2 (op0+op1) + residual Add (op2) = 3");
 
         // Exactly one op survives: op3 (the downstream consumer).
-        assert_eq!(wengert.ops.len(), 1, "expected only op3 to survive; got {}", wengert.ops.len());
-        let surviving = &wengert.ops[0];
+        assert_eq!(wengert.len(), 1, "expected only op3 to survive; got {}", wengert.len());
+        let surviving = wengert.op_view(0);
         assert_eq!(surviving.id, 3);
         assert_eq!(
-            surviving.inputs, vec![v_hb],
+            surviving.inputs, &[v_hb],
             "downstream consumer must be aliased from v_ha to v_hb"
         );
 
@@ -1546,7 +1552,7 @@ mod tests {
     /// a downstream `Relu(h_final)` consumer when `tail_consumer` (otherwise
     /// `wengert.output` is the last block's h2 directly). Op id == VarId for
     /// readability.
-    fn mk_blocks_wengert(n_blocks: u32, tail_consumer: bool) -> (WengertList, Vec<BlkIds>, Option<OpId>) {
+    fn mk_blocks_wengert(n_blocks: u32, tail_consumer: bool) -> (WengertTape, Vec<BlkIds>, Option<OpId>) {
         let mut ops = vec![op_leaf(0, 0, PrimalOp::Input("x".into()))];
         let mut names: Vec<(VarId, String)> = vec![(0, "x".into())];
         let mut blocks = Vec::new();
@@ -1584,10 +1590,10 @@ mod tests {
 
     /// Every input of every surviving op is produced by a surviving op, and
     /// so is `wengert.output` — the rewrite left nothing dangling.
-    fn assert_no_dangling(w: &WengertList) {
-        let produced: BTreeSet<VarId> = w.ops.iter().map(|o| o.result).collect();
-        for op in &w.ops {
-            for v in &op.inputs {
+    fn assert_no_dangling(w: &WengertTape) {
+        let produced: BTreeSet<VarId> = w.results.iter().copied().collect();
+        for op in w.iter() {
+            for v in op.inputs {
                 assert!(produced.contains(v), "op {} reads VarId {v}, which no surviving op produces", op.id);
             }
         }
@@ -1638,15 +1644,15 @@ mod tests {
         assert_eq!(w.ops.len(), before - 6);
 
         // Every op of blocks.1 is gone.
-        let surviving: BTreeSet<OpId> = w.ops.iter().map(|o| o.id).collect();
+        let surviving: BTreeSet<OpId> = w.ids.iter().copied().collect();
         for id in [b1.wa_op, b1.mm_a_op, b1.add1_op, b1.wb_op, b1.mm_b_op, b1.add2_op] {
             assert!(!surviving.contains(&id), "op {id} of blocks.1 survived");
         }
         // blocks.2's stream consumers (its first Matmul and first Add) now
         // read blocks.1's input h0 — the block is an identity.
-        let mm = w.ops.iter().find(|o| o.id == b2.mm_a_op).unwrap();
+        let mm = w.iter().find(|o| o.id == b2.mm_a_op).unwrap();
         assert_eq!(mm.inputs[0], b1.h0, "blocks.2 matmul must read h0 of blocks.1");
-        let add = w.ops.iter().find(|o| o.id == b2.add1_op).unwrap();
+        let add = w.iter().find(|o| o.id == b2.add1_op).unwrap();
         assert_eq!(add.inputs[0], b1.h0, "blocks.2 residual Add must read h0 of blocks.1");
         assert_eq!(Some(w.output), tail, "output (a downstream op) is untouched");
         assert_no_dangling(&w);
@@ -1656,8 +1662,8 @@ mod tests {
             assert!(result.pruned_forward_var_ids.contains(&v), "VarId {v} missing from pruned set");
         }
         // The pruned params' names are gone; the survivors' are not.
-        assert!(!w.var_names.values().any(|n| n.starts_with("m.blocks.1.")));
-        assert!(w.var_names.values().any(|n| n == "m.blocks.2.wa"));
+        assert!(!w.iter_var_names().any(|(_, n)| n.starts_with("m.blocks.1.")));
+        assert!(w.iter_var_names().any(|(_, n)| n == "m.blocks.2.wa"));
     }
 
     #[test]
@@ -1694,8 +1700,8 @@ mod tests {
         assert_eq!(rw.residual_add_ops, vec![3]);
         assert_eq!(rw.closure_ops, vec![1, 2]);
         assert_eq!(rw.ops_deleted, 3);
-        assert_eq!(w.ops.iter().map(|o| o.id).collect::<Vec<_>>(), vec![0, 4]);
-        assert_eq!(w.ops[1].inputs, vec![0], "consumer of h1 now reads h0");
+        assert_eq!(w.ids, vec![0, 4]);
+        assert_eq!(w.inputs(1), &[0], "consumer of h1 now reads h0");
         assert_no_dangling(&w);
     }
 
@@ -1707,7 +1713,7 @@ mod tests {
         let (mut w, blocks, _) = mk_blocks_wengert(2, false);
         let b0 = blocks[0];
         let skip: VarId = 100;
-        w.ops.push(op_add(skip, skip, blocks[1].h2, b0.h1));
+        w.push_op(op_add(skip, skip, blocks[1].h2, b0.h1));
         w.output = skip;
         let snapshot = w.ops.len();
 
@@ -1772,7 +1778,7 @@ mod tests {
         let (mut w, blocks, _) = mk_blocks_wengert(1, false);
         let b0 = blocks[0];
         let extra: VarId = 100;
-        w.ops.push(op_add(extra, extra, b0.h2, b0.mm_a_op));
+        w.push_op(op_add(extra, extra, b0.h2, b0.mm_a_op));
         w.output = extra;
 
         let result = run(&mut w, &plan_of(vec![mk_prune_layer(1, "blocks.0")]), &WeightMap::default());
@@ -1816,7 +1822,7 @@ mod tests {
             assert!(result.refusals.is_empty(), "{order:?}: refusals {:?}", result.refusals);
             assert_eq!(result.rewrites.len(), 2);
             assert_eq!(result.ops_deleted, 12);
-            let mm = w.ops.iter().find(|o| o.id == b3.mm_a_op).unwrap();
+            let mm = w.iter().find(|o| o.id == b3.mm_a_op).unwrap();
             assert_eq!(mm.inputs[0], b1.h0, "{order:?}: blocks.3 must read blocks.1's input");
             assert_eq!(Some(w.output), tail);
             assert_no_dangling(&w);

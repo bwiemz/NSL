@@ -24,7 +24,7 @@ use crate::list::{nsl_list_new, nsl_list_push};
 mod entry {
     use std::collections::HashSet;
     use std::ffi::CStr;
-    use std::hash::{Hash, Hasher};
+    use std::hash::{BuildHasher, Hash, Hasher};
     use std::os::raw::c_char;
     use std::ptr::NonNull;
     use std::sync::{LazyLock, Mutex, MutexGuard, PoisonError};
@@ -67,7 +67,7 @@ mod entry {
 
     impl Eq for Kept {}
 
-    type Set = HashSet<Kept, ahash::RandomState>;
+    type Set = HashSet<Kept, rustc_hash::FxBuildHasher>;
 
     /// Every key a walk has been handed, once each. Nothing frees one. None is
     /// filed by the hash a dict knows it by, which is not keyed: keys that agree
@@ -351,7 +351,6 @@ pub(crate) fn entries(dict_ptr: i64) -> impl Iterator<Item = (&'static CStr, i64
 /// The address of each of a dict's keys, in insertion order, for the runtime's
 /// own use: nothing is interned, and each is good only until the dict is walked
 /// or freed. Compiled code is handed [`nsl_dict_keys`].
-#[cfg(any(feature = "interop", test))]
 pub(crate) fn own_keys(dict_ptr: i64) -> Vec<i64> {
     let entries = &checked(dict_ptr, "list the keys of").entries;
     entries.iter().map(|e| e.key().as_ptr() as i64).collect()
@@ -732,8 +731,7 @@ mod tests {
         let a = tensor(1);
         let dict = nsl_dict_new();
         nsl_dict_set_owned(dict, key(c"k"), a);
-        crate::autodiff::TAPE.with(|t| {
-            let mut tape = t.borrow_mut();
+        crate::context::with_tape_mut(|tape| {
             tape.recording = true;
             tape.pause_depth = 1;
         });

@@ -34,11 +34,11 @@
 /// (sm_80 floor at the call site); tid arithmetic uses `mul.lo.u32` +
 /// `add.u32` (never `mad.lo.u32` at ISA 7.0); ASCII only; NUL-terminated.
 pub fn synthesize_fused_chain_ptx(
-    sig: &crate::ew_chain_fusion::ChainSig,
+    sig: &super::ew_chain_fusion::ChainSig,
     kname: &str,
     gpu_sm: u32,
 ) -> Vec<u8> {
-    use crate::ew_chain_fusion::{EwOpcode, Operand};
+    use super::ew_chain_fusion::{EwOpcode, Operand};
 
     let n_inputs = sig.n_inputs as usize;
     let n_steps = sig.steps.len();

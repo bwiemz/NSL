@@ -96,19 +96,19 @@ pub enum CompilePhase {
 }
 
 /// Where a pass sits relative to source-AD extraction. This is the axis that
-/// actually constrains ordering: a pass that consumes the `WengertList` cannot
+/// actually constrains ordering: a pass that consumes the `WengertTape` cannot
 /// run before it exists, and a pass that rewrites the adjoint cannot run
 /// before adjoint generation.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum PipelineStage {
-    /// Runs before source-AD extraction builds the `WengertList`.
+    /// Runs before source-AD extraction builds the `WengertTape`.
     PreExtraction,
     /// Scans the module AST directly and synthesises kernels from it, without
-    /// ever seeing the `WengertList`. Verified for PCA: no `pca_*.rs` module
-    /// mentions `WengertList`, and activation is driven from
+    /// ever seeing the `WengertTape`. Verified for PCA: no `pca_*.rs` module
+    /// mentions `WengertTape`, and activation is driven from
     /// `compiler/kernel.rs::compile_flash_attention_kernels(stmts)`.
     ModuleScan,
-    /// Consumes/rewrites the primal `WengertList` after extraction.
+    /// Consumes/rewrites the primal `WengertTape` after extraction.
     OnWengert,
     /// Rewrites the adjoint program, or splices into it.
     OnAdjoint,
@@ -223,21 +223,21 @@ pub struct PassDescriptor {
     /// passes share `OnWengert` while two of them (CPDT, CPKD) never touch
     /// the tape at all. This field records actual access, with the
     /// reference kinds each pass's product captures — the staleness rules
-    /// differ per kind (see `WengertList`'s header) and the CSHA claim
+    /// differ per kind (see `WengertTape`'s header) and the CSHA claim
     /// mis-keying survived precisely because nothing named which kind a
     /// claim table held. Checked by `tape_access_drift.rs`.
     pub tape: TapeAccess,
 }
 
 /// A kind of reference into the tape that a pass's product can hold.
-/// Staleness rules per kind are documented on `WengertList`.
+/// Staleness rules per kind are documented on `WengertTape`.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum TapeRef {
     /// A position in `ops` — valid only against the list state it was
     /// captured from; must convert to `OpId` to outlive the scan.
     PositionalIndex,
     /// Stable across deletion; unique only while fresh ids are minted above
-    /// the max (`WengertList::fresh_op_id`).
+    /// the max (`WengertTape::fresh_op_id`).
     OpId,
     /// Stable across every mutation; no pass renumbers VarIds.
     VarId,
@@ -249,7 +249,7 @@ pub enum TapeRef {
 /// A pass's declared relationship to the Wengert tape.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum TapeAccess {
-    /// Never sees a WengertList. The drift gate checks the pass's
+    /// Never sees a WengertTape. The drift gate checks the pass's
     /// registered source files carry no code-level mention of the type.
     None,
     /// Scans the tape to build its product; `refs` are the reference kinds
@@ -264,7 +264,7 @@ pub enum TapeAccess {
     },
     /// Scans, and REWRITES the shared primal tape in place at its commit
     /// point. Every such site re-asserts id uniqueness
-    /// (`WengertList::assert_unique_op_ids`); `what` names the rewrite.
+    /// (`WengertTape::assert_unique_op_ids`); `what` names the rewrite.
     MutatesInPlace {
         refs: &'static [TapeRef],
         via: &'static [&'static str],
@@ -505,7 +505,7 @@ pub const PASSES: &[PassDescriptor] = &[
             "crates/nsl-codegen/src/pca_tier_b.rs",
         ],
         cli_flags: &[],
-        // NOT OnWengert. No `pca_*.rs` module references `WengertList`;
+        // NOT OnWengert. No `pca_*.rs` module references `WengertTape`;
         // activation happens in `compiler/kernel.rs` (the scheduled
         // segment-masked decision and per-doc admission inside
         // `maybe_synthesize_csha_training_ptx`, plus direct predicate calls)
@@ -586,7 +586,7 @@ pub const PASSES: &[PassDescriptor] = &[
         phases: &[],
         decorator_triggers: &["cfie"],
         wiki: WikiCoverage::Documented("CFIE — Compiler-Fused Inference Engine"),
-        // cfie.rs says it outright: "CFIE never sees a WengertList."
+        // cfie.rs says it outright: "CFIE never sees a WengertTape."
         tape: TapeAccess::None,
     },
     PassDescriptor {
@@ -614,11 +614,11 @@ pub const PASSES: &[PassDescriptor] = &[
         phases: &[CompilePhase::TrainBlock, CompilePhase::Lowering],
         decorator_triggers: &[],
         // Documented under its own top-level heading rather than in the
-        // per-pass list, because it does not operate on the WengertList — it
+        // per-pass list, because it does not operate on the WengertTape — it
         // runs over already-lowered function bodies.
         wiki: WikiCoverage::Undocumented(
             "covered by the top-level '## Memory planning — the slab allocator' \
-             section instead; it is not a WengertList pass and does not belong \
+             section instead; it is not a WengertTape pass and does not belong \
              in the per-pass list",
         ),
     },

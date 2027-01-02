@@ -6,9 +6,9 @@ from nsl.nn.norms import RMSNorm
 from nsl.nn.gqa import GroupedQueryAttention
 
 model SwiGLUFFN(d_model: int, d_ff: int):
-    w_gate: Tensor = randn([d_model, d_ff])
-    w_up: Tensor = randn([d_model, d_ff])
-    w_down: Tensor = randn([d_ff, d_model])
+    param w_gate: Tensor = randn([d_model, d_ff])
+    param w_up: Tensor = randn([d_model, d_ff])
+    param w_down: Tensor = randn([d_ff, d_model])
 
     fn forward(self, x: Tensor) -> Tensor:
         let gate = silu(x @ self.w_gate)
@@ -16,19 +16,19 @@ model SwiGLUFFN(d_model: int, d_ff: int):
         return (gate * up) @ self.w_down
 
 model TransformerBlock(d_model: int, n_heads: int, n_kv_heads: int, head_dim: int, d_ff: int, max_seq_len: int, rope_theta: float, n_layers: int):
-    attn_norm: RMSNorm = RMSNorm(d_model)
-    attn: GroupedQueryAttention = GroupedQueryAttention(d_model, n_heads, n_kv_heads, head_dim, 0.0, max_seq_len, rope_theta, n_layers)
-    ffn_norm: RMSNorm = RMSNorm(d_model)
-    ffn: SwiGLUFFN = SwiGLUFFN(d_model, d_ff)
+    param attn_norm: RMSNorm = RMSNorm(d_model)
+    param attn: GroupedQueryAttention = GroupedQueryAttention(d_model, n_heads, n_kv_heads, head_dim, 0.0, max_seq_len, rope_theta, n_layers)
+    param ffn_norm: RMSNorm = RMSNorm(d_model)
+    param ffn: SwiGLUFFN = SwiGLUFFN(d_model, d_ff)
 
     fn forward(self, x: Tensor) -> Tensor:
         let h = x + self.attn.forward(self.attn_norm.forward(x), false)
         return h + self.ffn.forward(self.ffn_norm.forward(h))
 
 model TinyCoder:
-    embed: Tensor = randn([256, 64])
-    blocks: [TransformerBlock; 2] = TransformerBlock(64, 4, 2, 16, 176, 1024, 10000.0, 2)
-    norm: RMSNorm = RMSNorm(64)
+    param embed: Tensor = randn([256, 64])
+    param blocks: [TransformerBlock; 2] = TransformerBlock(64, 4, 2, 16, 176, 1024, 10000.0, 2)
+    param norm: RMSNorm = RMSNorm(64)
 
     fn forward(self, input_ids: Tensor) -> Tensor:
         let emb = embedding_lookup(self.embed, input_ids)

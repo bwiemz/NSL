@@ -26,15 +26,19 @@ use crate::tensor::{NslTensor, DTYPE_BF16, DTYPE_F32};
 #[derive(Clone, Copy, PartialEq, Eq, Hash, Debug)]
 enum Kernel {
     Binary(BinaryOp, [Storage; 2], Storage),
+    BinaryV4(BinaryOp, [Storage; 2], Storage),
     Unary(UnaryOp, Storage, Storage),
     SwigluGate([Storage; 3], Storage),
     RotateHalf(RotateHalfOp, Storage, Storage),
     Norm(NormOp, Storage, Storage),
+    FastRmsNorm(Storage, Storage, Option<u32>),
     Rope(nsl_kir::kernels::rope::RopeDir, Storage, Storage),
     RopeRows(nsl_kir::kernels::rope::RopeDir, Storage, Storage),
     Swiglu(nsl_kir::kernels::swiglu::SwigluKernel),
+    SwigluAmax(nsl_kir::kernels::swiglu::SwigluKernel),
     /// The residual add + RMSNorm: storages of `x`, `o`, the sum `h`, the norm output.
     AddRmsNorm([Storage; 4]),
+    FastAddRmsNorm([Storage; 4], Option<u32>),
     /// Storage-parameterized key dropout forward (`inp -> out`).
     DropoutKey(Storage, Storage),
     /// Storage-parameterized key dropout backward (`grad -> dx`).
@@ -54,15 +58,23 @@ fn module(k: Kernel) -> (&'static str, &'static str) {
         use nsl_kir::kernels::elementwise as ew;
         let ir = match k {
             Kernel::Binary(op, ins, out) => ew::build_binary_st(op, ins, out),
+            Kernel::BinaryV4(op, ins, out) => ew::build_binary_v4_st(op, ins, out),
             Kernel::Unary(op, i, out) => ew::build_unary_st(op, i, out),
             Kernel::SwigluGate(ins, out) => ew::build_backward_st(BackwardOp::SwigluGate, &ins, out),
             Kernel::RotateHalf(op, i, out) => ew::build_rotate_half_st(op, i, out),
             Kernel::Norm(op, i, out) => nsl_kir::kernels::norm::build_st(op, i, out),
+            Kernel::FastRmsNorm(i, out, slots) => {
+                nsl_kir::kernels::norm::build_fast_rmsnorm(i, out, slots)
+            }
             Kernel::Rope(dir, i, out) => nsl_kir::kernels::rope::build(dir, i, out),
             Kernel::RopeRows(dir, i, out) => nsl_kir::kernels::rope::build_rows(dir, i, out),
             Kernel::Swiglu(k) => k.build(),
+            Kernel::SwigluAmax(k) => k.build_with_amax(),
             Kernel::AddRmsNorm([x, o, h, n]) => {
                 nsl_kir::kernels::norm::build_add_rmsnorm(x, o, h, n)
+            }
+            Kernel::FastAddRmsNorm([x, o, h, n], slots) => {
+                nsl_kir::kernels::norm::build_fast_add_rmsnorm(x, o, h, n, slots)
             }
             Kernel::DropoutKey(i, o) => nsl_kir::kernels::dropout::build_dropout_key_st(i, o),
             Kernel::DropoutBwd(i, o) => nsl_kir::kernels::dropout::build_dropout_bwd_st(i, o),
@@ -135,10 +147,20 @@ fn launch_grid(k: Kernel, grid: i64, shared: u32, args: &mut [u64]) {
 pub(crate) fn binary(op: BinaryOp, a: i64, b: i64, out: Storage) -> i64 {
     super::inner::set_oom_context("binary_dt");
     let (ta, tb) = (NslTensor::from_ptr_ref(a), NslTensor::from_ptr_ref(b));
-    let k = Kernel::Binary(op, [storage_of(ta), storage_of(tb)], out);
+    let st = [storage_of(ta), storage_of(tb)];
     let c = alloc_like(ta, out);
     let n = ta.len as usize;
-    launch(k, n, &mut [data(a), data(b), data(c), n as u64]);
+    if !crate::deterministic_ops::is_deterministic()
+        && n.is_multiple_of(4)
+        && [a, b, c].iter().all(|&p| data(p).is_multiple_of(16))
+    {
+        let k = Kernel::BinaryV4(op, st, out);
+        let threads = (n / 4) as i64;
+        launch_grid(k, (threads + 255) / 256, 0, &mut [data(a), data(b), data(c), n as u64]);
+    } else {
+        let k = Kernel::Binary(op, st, out);
+        launch(k, n, &mut [data(a), data(b), data(c), n as u64]);
+    }
     c
 }
 
@@ -187,10 +209,17 @@ pub(crate) fn rmsnorm(x: i64, gamma: i64, eps: f32, out: Storage) -> i64 {
     let tx = NslTensor::from_ptr_ref(x);
     let cols = unsafe { *tx.shape.add(tx.ndim as usize - 1) } as u64;
     let rows = tx.len as u64 / cols;
-    let k = Kernel::Norm(NormOp::RmsNorm, storage_of(tx), out);
     let c = alloc_like(tx, out);
-    // The kernel's eps is an `.f32` parameter: its bits in the slot's low half.
-    launch_grid(k, rows as i64, 256 * 4, &mut [data(x), data(c), data(gamma), rows, cols, u64::from(eps.to_bits())]);
+    if !crate::deterministic_ops::is_deterministic() && cols > 0 {
+        let slots_u64 = cols.div_ceil(u64::from(nsl_kir::kernels::norm::NORM_BLOCK));
+        let slots = (1..=8).contains(&slots_u64).then_some(slots_u64 as u32);
+        let k = Kernel::FastRmsNorm(storage_of(tx), out, slots);
+        launch_grid(k, rows as i64, 0, &mut [data(x), data(c), data(gamma), rows, cols, u64::from(eps.to_bits())]);
+    } else {
+        let k = Kernel::Norm(NormOp::RmsNorm, storage_of(tx), out);
+        // The kernel's eps is an `.f32` parameter: its bits in the slot's low half.
+        launch_grid(k, rows as i64, 256 * 4, &mut [data(x), data(c), data(gamma), rows, cols, u64::from(eps.to_bits())]);
+    }
     c
 }
 
@@ -211,24 +240,45 @@ pub(crate) fn add_rmsnorm(
     let (tx, to) = (NslTensor::from_ptr_ref(x), NslTensor::from_ptr_ref(o));
     let cols = unsafe { *tx.shape.add(tx.ndim as usize - 1) } as u64;
     let rows = tx.len as u64 / cols;
-    let k = Kernel::AddRmsNorm([storage_of(tx), storage_of(to), h_st, n_st]);
     let h = alloc_like(tx, h_st);
     let n = alloc_like(tx, n_st);
-    launch_grid(
-        k,
-        rows as i64,
-        256 * 4,
-        &mut [
-            data(x),
-            data(o),
-            data(h),
-            data(n),
-            data(gamma),
-            rows,
-            cols,
-            u64::from(eps.to_bits()),
-        ],
-    );
+    if !crate::deterministic_ops::is_deterministic() && cols > 0 {
+        let slots_u64 = cols.div_ceil(u64::from(nsl_kir::kernels::norm::NORM_BLOCK));
+        let slots = (1..=8).contains(&slots_u64).then_some(slots_u64 as u32);
+        let k = Kernel::FastAddRmsNorm([storage_of(tx), storage_of(to), h_st, n_st], slots);
+        launch_grid(
+            k,
+            rows as i64,
+            0,
+            &mut [
+                data(x),
+                data(o),
+                data(h),
+                data(n),
+                data(gamma),
+                rows,
+                cols,
+                u64::from(eps.to_bits()),
+            ],
+        );
+    } else {
+        let k = Kernel::AddRmsNorm([storage_of(tx), storage_of(to), h_st, n_st]);
+        launch_grid(
+            k,
+            rows as i64,
+            256 * 4,
+            &mut [
+                data(x),
+                data(o),
+                data(h),
+                data(n),
+                data(gamma),
+                rows,
+                cols,
+                u64::from(eps.to_bits()),
+            ],
+        );
+    }
     (h, n)
 }
 
@@ -336,11 +386,42 @@ fn launch_swiglu_width(
     launch_grid(k, (threads + 255) / 256, 0, &mut args);
 }
 
+fn can_fuse_swiglu_amax(out: Storage, n: usize, width: u32) -> bool {
+    out == Storage::Bf16
+        && n >= 4096
+        && width >= 4
+        && !super::graph_capture::in_region()
+        && !crate::deterministic_ops::is_deterministic()
+        && crate::storage_dt::declared_gemm_dtype() == nsl_abi::wire::gemm_dtype::FP8
+}
+
 /// `silu(gate) * up`, both one shape and contiguous.
 pub(crate) fn swiglu_forward(gate: i64, up: i64, out: Storage, round_silu: bool) -> i64 {
     super::inner::set_oom_context("swiglu");
-    let c = alloc_like(NslTensor::from_ptr_ref(gate), out);
-    launch_swiglu(nsl_kir::kernels::swiglu::SwigluOp::Forward, &[gate, up], &[c], out, round_silu);
+    let tg = NslTensor::from_ptr_ref(gate);
+    let n = tg.len as usize;
+    let c = alloc_like(tg, out);
+    let in_st = [storage_of(tg), storage_of(NslTensor::from_ptr_ref(up))];
+    let width = swiglu_width(n, &[(gate, in_st[0]), (up, in_st[1]), (c, out)]);
+    if can_fuse_swiglu_amax(out, n, width)
+        && let Some(amax_ptr) = super::bf16_cast_cache::alloc_transient_fp8_amax_slot(
+            data(c),
+            n,
+            nsl_kir::kernels::fp8_quant::Fp8Format::E4m3 as u8,
+        )
+    {
+        let k = Kernel::SwigluAmax(nsl_kir::kernels::swiglu::SwigluKernel::new(
+            nsl_kir::kernels::swiglu::SwigluOp::Forward,
+            &in_st,
+            out,
+            width,
+            round_silu,
+        ));
+        let threads = (n / width as usize) as i64;
+        launch_grid(k, ((threads + 255) / 256).min(492), 0, &mut [data(gate), data(up), data(c), amax_ptr, n as u64]);
+        return c;
+    }
+    launch_swiglu_width(nsl_kir::kernels::swiglu::SwigluOp::Forward, &[gate, up], &[c], out, round_silu, Some(width));
     c
 }
 
@@ -357,15 +438,51 @@ pub(crate) fn swiglu_up_backward(grad: i64, gate: i64, out: Storage, round_silu:
 pub(crate) fn swiglu_backward_recompute(grad: i64, up: i64, gate: i64, out: Storage, round_silu: bool) -> (i64, i64, i64) {
     super::inner::set_oom_context("swiglu_backward_recompute");
     let like = NslTensor::from_ptr_ref(grad);
+    let n = like.len as usize;
     let dg = alloc_like(like, out);
     let du = alloc_like(like, out);
     let p = alloc_like(like, out);
-    launch_swiglu(
+    let in_st = [
+        storage_of(like),
+        storage_of(NslTensor::from_ptr_ref(up)),
+        storage_of(NslTensor::from_ptr_ref(gate)),
+    ];
+    let width = swiglu_width(
+        n,
+        &[(grad, in_st[0]), (up, in_st[1]), (gate, in_st[2]), (dg, out), (du, out), (p, out)],
+    );
+    let e5m2 = nsl_kir::kernels::fp8_quant::Fp8Format::E5m2 as u8;
+    let e4m3 = nsl_kir::kernels::fp8_quant::Fp8Format::E4m3 as u8;
+    if can_fuse_swiglu_amax(out, n, width)
+        && let (Some(amax0), Some(amax1), Some(amax2)) = (
+            super::bf16_cast_cache::alloc_transient_fp8_amax_slot(data(dg), n, e5m2),
+            super::bf16_cast_cache::alloc_transient_fp8_amax_slot(data(du), n, e5m2),
+            super::bf16_cast_cache::alloc_transient_fp8_amax_slot(data(p), n, e4m3),
+        )
+    {
+        let k = Kernel::SwigluAmax(nsl_kir::kernels::swiglu::SwigluKernel::new(
+            nsl_kir::kernels::swiglu::SwigluOp::BackwardRecompute,
+            &in_st,
+            out,
+            width,
+            round_silu,
+        ));
+        let threads = (n / width as usize) as i64;
+        launch_grid(
+            k,
+            ((threads + 255) / 256).min(492),
+            0,
+            &mut [data(grad), data(up), data(gate), data(dg), data(du), data(p), amax0, amax1, amax2, n as u64],
+        );
+        return (dg, du, p);
+    }
+    launch_swiglu_width(
         nsl_kir::kernels::swiglu::SwigluOp::BackwardRecompute,
         &[grad, up, gate],
         &[dg, du, p],
         out,
         round_silu,
+        Some(width),
     );
     (dg, du, p)
 }
@@ -374,9 +491,42 @@ pub(crate) fn swiglu_backward_recompute(grad: i64, up: i64, gate: i64, out: Stor
 pub(crate) fn swiglu_backward(grad: i64, up: i64, gate: i64, out: Storage, round_silu: bool) -> (i64, i64) {
     super::inner::set_oom_context("swiglu_backward");
     let like = NslTensor::from_ptr_ref(grad);
+    let n = like.len as usize;
     let dg = alloc_like(like, out);
     let du = alloc_like(like, out);
-    launch_swiglu(nsl_kir::kernels::swiglu::SwigluOp::Backward, &[grad, up, gate], &[dg, du], out, round_silu);
+    let in_st = [
+        storage_of(like),
+        storage_of(NslTensor::from_ptr_ref(up)),
+        storage_of(NslTensor::from_ptr_ref(gate)),
+    ];
+    let width = swiglu_width(
+        n,
+        &[(grad, in_st[0]), (up, in_st[1]), (gate, in_st[2]), (dg, out), (du, out)],
+    );
+    let e5m2 = nsl_kir::kernels::fp8_quant::Fp8Format::E5m2 as u8;
+    if can_fuse_swiglu_amax(out, n, width)
+        && let (Some(amax0), Some(amax1)) = (
+            super::bf16_cast_cache::alloc_transient_fp8_amax_slot(data(dg), n, e5m2),
+            super::bf16_cast_cache::alloc_transient_fp8_amax_slot(data(du), n, e5m2),
+        )
+    {
+        let k = Kernel::SwigluAmax(nsl_kir::kernels::swiglu::SwigluKernel::new(
+            nsl_kir::kernels::swiglu::SwigluOp::Backward,
+            &in_st,
+            out,
+            width,
+            round_silu,
+        ));
+        let threads = (n / width as usize) as i64;
+        launch_grid(
+            k,
+            ((threads + 255) / 256).min(492),
+            0,
+            &mut [data(grad), data(up), data(gate), data(dg), data(du), amax0, amax1, n as u64],
+        );
+        return (dg, du);
+    }
+    launch_swiglu_width(nsl_kir::kernels::swiglu::SwigluOp::Backward, &[grad, up, gate], &[dg, du], out, round_silu, Some(width));
     (dg, du)
 }
 

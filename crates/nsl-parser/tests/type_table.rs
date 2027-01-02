@@ -32,8 +32,24 @@ cases! { ty;
     tensor_on_metal: "Tensor<[4], f32, metal>" => "(Tensor [4] f32 metal)";
     tensor_on_rocm: "Tensor<[4], f32, rocm>" => "(Tensor [4] f32 rocm)";
     tensor_wildcard_dimension: "Tensor<[_, 3], f32>" => "(Tensor [_ 3] f32)";
-    tensor_named_dimensions: "Tensor<[batch=\"B\", heads=12], f32>" => "(Tensor [batch=\"B\" heads=12] f32)";
+    tensor_named_dimensions: "Tensor<[B, heads=12], f32>" => "(Tensor [B heads=12] f32)";
     tensor_bounded_dimension: "Tensor<[SeqLen < 4096], f32>" => "(Tensor [SeqLen<4096] f32)";
-    param_type: "Param<[768, 768], f32>" => "(Param [768 768] f32)";
-    buffer_type: "Buffer<[10], i32>" => "(Buffer [10] i32)";
+}
+
+#[test]
+fn legacy_param_buffer_and_string_dim_emit_structured_errors() {
+    for (src, code, rule) in [
+        ("let x: Param<[4], f32> = z", "E0202", "syntax.removed_param_buffer_type"),
+        ("let x: Buffer<[4], f32> = z", "E0202", "syntax.removed_param_buffer_type"),
+        ("let x: Tensor<[batch=\"B\"], f32> = z", "E0201", "syntax.legacy_string_dim"),
+    ] {
+        let mut interner = nsl_lexer::Interner::new();
+        let (tokens, _) = nsl_lexer::tokenize(src, nsl_errors::FileId(0), &mut interner);
+        let parsed = nsl_parser::parse(&tokens, &mut interner);
+        assert!(
+            parsed.diagnostics.iter().any(|d| d.code == Some(code) && d.rule == rule && d.suggestion.is_some()),
+            "expected ({code}, {rule}) with suggestion for `{src}`, got: {:?}",
+            parsed.diagnostics
+        );
+    }
 }

@@ -5,13 +5,13 @@
 from nsl.nn.losses import mse_loss
 
 model Blk:
-    w: Tensor = randn([4, 4]) * 0.3
+    param w: Tensor = randn([4, 4]) * 0.3
 
     fn forward(self, x: Tensor) -> Tensor:
         return x @ self.w
 
 model Net:
-    blocks: [Blk; 2] = Blk()
+    param blocks: [Blk; 2] = Blk()
 
     fn forward(self, x: Tensor) -> Tensor:
         let h = x

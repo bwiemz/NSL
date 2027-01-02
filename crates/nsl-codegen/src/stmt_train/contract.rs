@@ -30,7 +30,7 @@ use crate::stmt::is_data_section_config_pair;
 /// What section 2 resolves: the optimizer's scalars, the scheduler, the
 /// step body and callbacks, the pass-scheduler handle and the FASE plan.
 /// Field names are the driver's binding names.
-pub(crate) struct TrainContract<'ast> {
+pub(crate) struct TrainContract {
     pub(crate) optimizer_name: String,
     pub(crate) lr_value: f64,
     pub(crate) momentum_value: f64,
@@ -46,9 +46,9 @@ pub(crate) struct TrainContract<'ast> {
     pub(crate) scheduler: Option<nsl_semantic::optim_config::ResolvedScheduler>,
     /// The `step(param):` body and its parameter symbol (a train block
     /// without a step section is refused inside).
-    pub(crate) step_body: &'ast nsl_ast::stmt::Block,
+    pub(crate) step_body: nsl_ast::stmt::Block,
     pub(crate) step_param_sym: nsl_ast::Symbol,
-    pub(crate) callbacks: Vec<&'ast nsl_ast::block::CallbackDef>,
+    pub(crate) callbacks: Vec<nsl_ast::block::CallbackDef>,
     pub(crate) fase_plan: crate::fase::FasePlan,
     pub(crate) fase_deferred: bool,
     /// `first_moment_dtype="bf16"`: Adam/AdamW keep `m` in bf16.
@@ -62,11 +62,15 @@ pub(crate) struct TrainContract<'ast> {
 /// refuses a block that asks for it when this scan did not see it. A
 /// syntactic scan: the resolver validates the value when the block compiles.
 pub(crate) fn program_requests_bf16_first_moment(
-    stmts: &[nsl_ast::stmt::Stmt],
+    arena: &nsl_ast::arena::AstArena,
+    stmts: &[nsl_ast::StmtId],
     resolve_sym: &dyn Fn(nsl_ast::Symbol) -> String,
 ) -> bool {
+    use nsl_ast::arena::AstArena;
+    use nsl_ast::TrainSectionSlice;
     use nsl_ast::expr::ExprKind;
-    use nsl_ast::stmt::{Stmt, StmtKind};
+    use nsl_ast::stmt::StmtKind;
+use nsl_ast::StmtId;
     use nsl_ast::visitor::{walk_stmt, Visitor};
 
     struct Scan<'a> {
@@ -74,53 +78,62 @@ pub(crate) fn program_requests_bf16_first_moment(
         found: bool,
     }
     impl Scan<'_> {
-        fn asks(&self, sections: &[TrainSection]) -> bool {
-            sections.iter().any(|section| {
-                let TrainSection::Optimizer(expr) = section else {
-                    return false;
-                };
-                let ExprKind::Call { args, .. } = &expr.kind else {
-                    return false;
-                };
-                args.iter().any(|a| {
-                    a.name.is_some_and(|n| (self.resolve_sym)(n) == "first_moment_dtype")
-                        && matches!(&a.value.kind, ExprKind::StringLiteral(v) if v == "bf16")
-                })
+        fn expr_asks_bf16(&self, arena: &AstArena, expr: nsl_ast::ExprId) -> bool {
+            let ExprKind::Call { args, .. } = arena.expr_kind(expr) else {
+                return false;
+            };
+            arena.args(*args).iter().any(|a| {
+                a.name.is_some_and(|n| (self.resolve_sym)(n) == "first_moment_dtype")
+                    && matches!(arena.expr_kind(a.value), ExprKind::StringLiteral(s) if arena.str(*s) == "bf16")
             })
+        }
+
+        fn asks(&self, arena: &AstArena, config: nsl_ast::ArgSlice, sections: TrainSectionSlice) -> bool {
+            let in_config = arena.args(config).iter().any(|arg| {
+                arg.name.is_some_and(|n| (self.resolve_sym)(n) == "optimizer")
+                    && self.expr_asks_bf16(arena, arg.value)
+            });
+            in_config
+                || arena.train_sections(sections).iter().any(|section| {
+                    let TrainSection::Optimizer(expr) = section else {
+                        return false;
+                    };
+                    self.expr_asks_bf16(arena, *expr)
+                })
         }
     }
     impl Visitor for Scan<'_> {
-        fn visit_stmt(&mut self, stmt: &Stmt) {
+        fn visit_stmt(&mut self, arena: &AstArena, stmt_id: StmtId) {
             if self.found {
                 return;
             }
-            self.found = match &stmt.kind {
-                StmtKind::TrainBlock(train) => self.asks(&train.sections),
-                StmtKind::DistillBlock(distill) => self.asks(&distill.sections),
+            self.found = match arena.stmt_kind(stmt_id) {
+                StmtKind::TrainBlock(train) => self.asks(arena, train.config, train.sections),
+                StmtKind::DistillBlock(distill) => self.asks(arena, distill.config, distill.sections),
                 _ => false,
             };
-            walk_stmt(self, stmt);
+            walk_stmt(self, arena, stmt_id);
         }
     }
 
     let mut scan = Scan { resolve_sym, found: false };
-    for stmt in stmts {
-        scan.visit_stmt(stmt);
+    for &stmt in stmts {
+        scan.visit_stmt(arena, stmt);
     }
     scan.found
 }
 
 impl Compiler<'_> {
     /// Resolve the train block's contract (see the module header).
-    pub(crate) fn resolve_train_contract<'ast>(
+    pub(crate) fn resolve_train_contract(
         &mut self,
         builder: &mut FunctionBuilder,
         state: &mut FuncState,
-        train: &'ast nsl_ast::block::TrainBlock,
+        train: &nsl_ast::block::TrainBlock,
         grad_accumulation_steps: i64,
         grad_clip: f64,
         purpose: TrainConfigPurpose,
-    ) -> Result<TrainContract<'ast>, CodegenError> {
+    ) -> Result<TrainContract, CodegenError> {
         // Same ONE-resolver pattern as the header above: nsl-semantic owns
         // the closed per-optimizer kwarg tables, the scheduler name/kwarg
         // tables WITH their defaults (per optimizer and per scheduler), and
@@ -130,8 +143,16 @@ impl Compiler<'_> {
         // match (`momentum=1` — an int — kept 0.0), skipped positional
         // args, resolved duplicates last-wins, and let an unknown
         // scheduler name fall through to "no change" (constant lr).
-        let optim_cfg = nsl_semantic::optim_config::resolve_optim_config(
-            &train.sections,
+        let header_optimizer = self
+            .arena
+            .args(train.config)
+            .iter()
+            .find(|a| a.name.is_some_and(|n| self.resolve_sym(n) == "optimizer"))
+            .map(|a| a.value);
+        let optim_cfg = nsl_semantic::optim_config::resolve_optim_config_with_header(
+            &self.arena,
+            header_optimizer,
+            train.sections,
             train.span,
             &|sym| self.resolve_sym(sym).to_string(),
             purpose,
@@ -170,11 +191,12 @@ impl Compiler<'_> {
         // max_lr = 10x lr) — the lowering at 7g2 just emits constants.
         let scheduler: Option<nsl_semantic::optim_config::ResolvedScheduler> =
             optim_cfg.scheduler;
-        let mut step_body: Option<(&nsl_ast::stmt::Block, nsl_ast::Symbol)> = None;
-        let mut callbacks: Vec<&nsl_ast::block::CallbackDef> = Vec::new();
+        let mut step_body: Option<(nsl_ast::stmt::Block, nsl_ast::Symbol)> = None;
+        let mut callbacks: Vec<nsl_ast::block::CallbackDef> = Vec::new();
         let loaders_before = state.cleanup.dataloader_vars.len();
 
-        for section in &train.sections {
+        let sections: Vec<_> = self.arena.train_sections(train.sections).to_vec();
+        for section in &sections {
             match section {
                 TrainSection::Optimizer(_) => {
                     // Fully consumed by resolve_optim_config above —
@@ -183,10 +205,10 @@ impl Compiler<'_> {
                     // per-optimizer defaults all live in the resolver.
                 }
                 TrainSection::Step { param, body } => {
-                    step_body = Some((body, *param));
+                    step_body = Some((*body, *param));
                 }
                 TrainSection::Callbacks(cbs) => {
-                    callbacks.extend(cbs.iter());
+                    callbacks.extend_from_slice(self.arena.callbacks(*cbs));
                 }
                 TrainSection::Scheduler(_) => {
                     // Fully consumed by resolve_optim_config above — name
@@ -204,8 +226,9 @@ impl Compiler<'_> {
                     // through the standard compile path. Keep this list in
                     // sync with `nsl-semantic/src/checker/block.rs`
                     // (`DATA_SECTION_KEYS`).
+                    let stmts: Vec<_> = self.arena.stmts(*stmts).to_vec();
                     for stmt in stmts {
-                        if is_data_section_config_pair(stmt, self.interner) {
+                        if is_data_section_config_pair(&self.arena, stmt, self.interner) {
                             continue;
                         }
                         self.compile_stmt(builder, state, stmt)?;
@@ -216,7 +239,7 @@ impl Compiler<'_> {
                 // statements (the semantic checker already declared their
                 // symbols). These were previously silently dropped.
                 TrainSection::Stmt(s) => {
-                    self.compile_stmt(builder, state, s)?;
+                    self.compile_stmt(builder, state, *s)?;
                 }
                 // Deferral-must-refuse: these sections parse and type-check but
                 // are not executed — silently dropping them meant documented
@@ -398,7 +421,7 @@ impl Compiler<'_> {
         // pass's self-report which the driver overwrites just below
         // (Declined flipped to Applied on the muon arm), leaving the trace
         // line disagreeing with the report. tape=None: TapeAccess::None, and
-        // no WengertList exists yet (the extractor is built ~1,900 lines
+        // no WengertTape exists yet (the extractor is built ~1,900 lines
         // down). finish() is vacuous (FASE publishes no channel) but keeps
         // the template uniform. FASE's real staleness guard is value-level —
         // the fase_fused divergence refusal at the WGGO replan site — and
@@ -605,12 +628,54 @@ impl Compiler<'_> {
         .map_err(CodegenError::new)??;
         let fase_deferred = fase_plan.mode == crate::fase::FaseMode::Deferred;
 
+        // Single-step GPU BF16 FASE unification: when targeting CUDA with
+        // `precision="bf16"` and `grad_accumulation=1`, promote Adam/AdamW into
+        // the Deferred FASE hook + multi-tensor fused optimizer path (without
+        // altering `fase::plan` unit semantics or refusing `first_moment_dtype="bf16"`
+        // on single-step GPU BF16).
+        let first_moment_bf16 = optim_cfg.optimizer.first_moment_dtype
+            == nsl_semantic::optim_config::MomentDtype::Bf16;
+        let (fase_plan, fase_deferred) = if grad_accumulation_steps == 1
+            && self.cuda_sm().is_some()
+            && self.activation_bf16
+            && matches!(optimizer_name.as_str(), "adamw" | "adam")
+            && !self.compile_options.diagnostics.training_reference
+            && !self.compile_options.diagnostics.grad_integrity
+            && !self.compile_options.train.layerwise_accum
+            && !self.compile_options.train.optim_state_offload
+            && self.features.zero_stage.is_none()
+            && !self.bus.has_wggo_overrides()
+            && !matches!(
+                fase_forced_mode,
+                Some(crate::fase::FaseForce::Off | crate::fase::FaseForce::FullBuffer)
+            )
+            && std::env::var("NSL_GPU_SINGLE_STEP_FASE").ok().as_deref() != Some("0")
+        {
+            let mut p = fase_plan;
+            p.mode = crate::fase::FaseMode::Deferred;
+            p.two_phase_clip = grad_clip < f64::MAX;
+            #[cfg(feature = "experimental-fase")]
+            {
+                p.backward_phases = vec![if p.two_phase_clip {
+                    crate::fase::BackwardPhase::FinalTwoPhase
+                } else {
+                    crate::fase::BackwardPhase::FinalFused
+                }];
+            }
+            #[cfg(not(feature = "experimental-fase"))]
+            {
+                p.backward_phases = vec![crate::fase::BackwardPhase];
+            }
+            p.rationale = format!("{optimizer_name} (single-step GPU bf16 FASE fused path)");
+            (p, true)
+        } else {
+            (fase_plan, fase_deferred)
+        };
+
         // `first_moment_dtype="bf16"` lives in the fused AdamW kernels (the
         // multi-tensor step and its per-parameter twin read and write a bf16
         // `m`) and in the state allocation. Every path that would hand the
         // bf16 buffer to arithmetic written for f32 refuses here.
-        let first_moment_bf16 = optim_cfg.optimizer.first_moment_dtype
-            == nsl_semantic::optim_config::MomentDtype::Bf16;
         if first_moment_bf16 {
             let refuse = |why: &str| {
                 Err(CodegenError::new(format!(

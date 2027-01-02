@@ -1,8 +1,9 @@
 //! `nsl check --deterministic`: reports calls whose result can differ between
 //! two runs of the same program.
 
-use nsl_ast::expr::{Expr, ExprKind};
+use nsl_ast::expr::ExprKind;
 use nsl_ast::stmt::{Block, StmtKind};
+use nsl_ast::{AstArena, ExprId, StmtId};
 use nsl_errors::Diagnostic;
 use nsl_lexer::Interner;
 
@@ -10,8 +11,8 @@ use nsl_lexer::Interner;
 /// up floats in an order that varies (a warning: `nsl run --deterministic`
 /// picks a kernel with a fixed order).
 pub fn scan_module(module: &nsl_ast::Module, interner: &Interner) -> Vec<Diagnostic> {
-    let mut scan = Scan { diagnostics: Vec::new() };
-    for stmt in &module.stmts {
+    let mut scan = Scan { diagnostics: Vec::new(), arena: &module.arena };
+    for &stmt in module.stmts() {
         scan.scan_stmt(stmt, interner);
     }
     scan.diagnostics
@@ -35,19 +36,20 @@ fn check_call(name: &str, span: nsl_errors::Span) -> Option<Diagnostic> {
     }
 }
 
-struct Scan {
+struct Scan<'a> {
     diagnostics: Vec<Diagnostic>,
+    arena: &'a AstArena,
 }
 
-impl Scan {
-    fn scan_stmt(&mut self, stmt: &nsl_ast::stmt::Stmt, interner: &Interner) {
-        match &stmt.kind {
-            StmtKind::FnDef(fndef) => {
+impl<'a> Scan<'a> {
+    fn scan_stmt(&mut self, stmt: StmtId, interner: &Interner) {
+        match *self.arena.stmt_kind(stmt) {
+            StmtKind::FnDef(ref fndef) => {
                 self.scan_block(&fndef.body, interner);
             }
-            StmtKind::ModelDef(modeldef) => {
-                for member in &modeldef.members {
-                    if let nsl_ast::decl::ModelMember::Method(fndef, _) = member {
+            StmtKind::ModelDef(ref modeldef) => {
+                for member in self.arena.model_members(modeldef.members) {
+                    if let nsl_ast::decl::ModelMember::Method(ref fndef, _) = *member {
                         self.scan_block(&fndef.body, interner);
                     }
                 }
@@ -57,22 +59,22 @@ impl Scan {
             | StmtKind::Expr(expr) => {
                 self.scan_expr(expr, interner);
             }
-            StmtKind::If { condition, then_block, elif_clauses, else_block } => {
+            StmtKind::If { condition, ref then_block, elif_clauses, ref else_block } => {
                 self.scan_expr(condition, interner);
                 self.scan_block(then_block, interner);
-                for (cond, block) in elif_clauses {
+                for &(cond, ref body) in self.arena.elifs(elif_clauses) {
                     self.scan_expr(cond, interner);
-                    self.scan_block(block, interner);
+                    self.scan_block(body, interner);
                 }
                 if let Some(eb) = else_block {
                     self.scan_block(eb, interner);
                 }
             }
-            StmtKind::For { iterable, body, .. } => {
+            StmtKind::For { iterable, ref body, .. } => {
                 self.scan_expr(iterable, interner);
                 self.scan_block(body, interner);
             }
-            StmtKind::While { condition, body } => {
+            StmtKind::While { condition, ref body } => {
                 self.scan_expr(condition, interner);
                 self.scan_block(body, interner);
             }
@@ -81,21 +83,21 @@ impl Scan {
     }
 
     fn scan_block(&mut self, block: &Block, interner: &Interner) {
-        for stmt in &block.stmts {
+        for &stmt in self.arena.stmts(block.stmts) {
             self.scan_stmt(stmt, interner);
         }
     }
 
-    fn scan_expr(&mut self, expr: &Expr, interner: &Interner) {
-        match &expr.kind {
+    fn scan_expr(&mut self, expr: ExprId, interner: &Interner) {
+        match *self.arena.expr_kind(expr) {
             ExprKind::Call { callee, args, .. } => {
-                if let ExprKind::Ident(sym) = &callee.kind
+                if let ExprKind::Ident(sym) = *self.arena.expr_kind(callee)
                     && let Some(name) = interner.resolve(sym.0)
                 {
-                    self.diagnostics.extend(check_call(name, expr.span));
+                    self.diagnostics.extend(check_call(name, self.arena.expr_span(expr)));
                 }
-                for arg in args {
-                    self.scan_expr(&arg.value, interner);
+                for arg in self.arena.args(args) {
+                    self.scan_expr(arg.value, interner);
                 }
             }
             ExprKind::BinaryOp { left, right, .. } => {
@@ -113,14 +115,14 @@ impl Scan {
                 self.scan_expr(object, interner);
             }
             ExprKind::ListLiteral(exprs) | ExprKind::TupleLiteral(exprs) => {
-                for e in exprs {
+                for &e in self.arena.exprs(exprs) {
                     self.scan_expr(e, interner);
                 }
             }
             ExprKind::Subscript { object, .. } => {
                 self.scan_expr(object, interner);
             }
-            ExprKind::BlockExpr(block) => {
+            ExprKind::BlockExpr(ref block) => {
                 self.scan_block(block, interner);
             }
             ExprKind::IfExpr { condition, then_expr, else_expr } => {

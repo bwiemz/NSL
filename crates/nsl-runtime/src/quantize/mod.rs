@@ -309,7 +309,6 @@ impl QuantizedTensor {
         qt
     }
 
-    #[cfg(feature = "interop")]
     pub(crate) fn shape_slice(&self) -> &[i64] {
         if self.ndim <= 0 {
             &[]
@@ -496,7 +495,6 @@ pub(crate) fn channel_scales_len_error(shape: &[i64], len: usize) -> Option<Stri
 
 /// Build a CPU `QuantizedTensor` directly from deserialized raw payload slices
 /// (used by `safetensors_io::nsl_load_quantized_safetensors`).
-#[cfg(feature = "interop")]
 #[allow(clippy::too_many_arguments)]
 pub(crate) fn from_raw_parts_cpu(
     shape: &[i64],
@@ -1546,7 +1544,7 @@ pub(crate) fn matmul_mixed_with_flags(x_ptr: i64, qw_ptr: i64, flags: u8) -> i64
         }
     };
 
-    #[cfg(feature = "interop")]
+    #[cfg(feature = "interop-onnx")]
     if crate::trace::is_tracing() {
         crate::trace::record_qdq_matmul(x_ptr, qw_ptr, result_ptr);
     }

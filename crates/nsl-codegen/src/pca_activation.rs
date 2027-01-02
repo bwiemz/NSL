@@ -14,9 +14,11 @@
 
 use std::collections::HashMap;
 
+use nsl_ast::arena::AstArena;
 use nsl_ast::block::{DatasetDef, TrainBlock, TrainSection};
 use nsl_ast::expr::ExprKind;
-use nsl_ast::stmt::{Stmt, StmtKind};
+use nsl_ast::stmt::StmtKind;
+use nsl_ast::{StmtId, TrainSectionSlice};
 use nsl_lexer::Interner;
 
 use crate::pca_detect::{self, DatasetPackingConfig, PcaDetectConfig, PcaStrategy};
@@ -34,19 +36,23 @@ use crate::pca_detect::{self, DatasetPackingConfig, PcaDetectConfig, PcaStrategy
 /// about whether a distill block trains: the synthesis ran, and it emitted
 /// UNMASKED training kernels for a packed corpus — cross-document attention
 /// on a program that explicitly asked for packing, with nothing on stderr.
-pub fn detect_packing_for_stmts(stmts: &[Stmt], interner: &Interner) -> bool {
-    let datasets = collect_dataset_configs(stmts, interner);
-    for stmt in stmts {
-        let inner = match &stmt.kind {
-            StmtKind::Decorated { stmt: inner, .. } => &inner.kind,
+pub fn detect_packing_for_stmts(
+    arena: &AstArena,
+    stmts: &[StmtId],
+    interner: &Interner,
+) -> bool {
+    let datasets = collect_dataset_configs(arena, stmts, interner);
+    for &stmt_id in stmts {
+        let inner = match arena.stmt_kind(stmt_id) {
+            StmtKind::Decorated { stmt: inner, .. } => arena.stmt_kind(*inner),
             other => other,
         };
         let sections = match inner {
-            StmtKind::TrainBlock(train) => &train.sections,
-            StmtKind::DistillBlock(distill) => &distill.sections,
+            StmtKind::TrainBlock(train) => train.sections,
+            StmtKind::DistillBlock(distill) => distill.sections,
             _ => continue,
         };
-        if check_sections_pack(sections, &datasets, interner) {
+        if check_sections_pack(arena, sections, &datasets, interner) {
             return true;
         }
     }
@@ -62,21 +68,22 @@ pub fn detect_packing_for_stmts(stmts: &[Stmt], interner: &Interner) -> bool {
 /// blocks — but returns the concrete config so the planner site can pass
 /// it to `pca_per_doc::admit`.
 pub fn resolve_packing_config_for_stmts(
-    stmts: &[Stmt],
+    arena: &AstArena,
+    stmts: &[StmtId],
     interner: &Interner,
 ) -> Option<DatasetPackingConfig> {
-    let datasets = collect_dataset_configs(stmts, interner);
-    for stmt in stmts {
-        let inner = match &stmt.kind {
-            StmtKind::Decorated { stmt: inner, .. } => &inner.kind,
+    let datasets = collect_dataset_configs(arena, stmts, interner);
+    for &stmt_id in stmts {
+        let inner = match arena.stmt_kind(stmt_id) {
+            StmtKind::Decorated { stmt: inner, .. } => arena.stmt_kind(*inner),
             other => other,
         };
         let sections = match inner {
-            StmtKind::TrainBlock(train) => &train.sections,
-            StmtKind::DistillBlock(distill) => &distill.sections,
+            StmtKind::TrainBlock(train) => train.sections,
+            StmtKind::DistillBlock(distill) => distill.sections,
             _ => continue,
         };
-        if let Some(ds_name) = extract_dataset_ref_in(sections, interner)
+        if let Some(ds_name) = extract_dataset_ref_in(arena, sections, interner)
             && let Some(cfg) = datasets.get(&ds_name)
             && cfg.enabled
         {
@@ -87,11 +94,12 @@ pub fn resolve_packing_config_for_stmts(
 }
 
 fn check_sections_pack(
-    sections: &[TrainSection],
+    arena: &AstArena,
+    sections: TrainSectionSlice,
     datasets: &std::collections::HashMap<String, DatasetPackingConfig>,
     interner: &Interner,
 ) -> bool {
-    if let Some(ds_name) = extract_dataset_ref_in(sections, interner)
+    if let Some(ds_name) = extract_dataset_ref_in(arena, sections, interner)
         && let Some(cfg) = datasets.get(&ds_name)
     {
         let det = pca_detect::detect(cfg, &PcaDetectConfig::default(), 2);
@@ -103,14 +111,15 @@ fn check_sections_pack(
 /// Walk top-level items for `dataset <Name>(...)` blocks and build a
 /// packing-config map keyed by dataset name.
 pub(crate) fn collect_dataset_configs(
-    stmts: &[Stmt],
+    arena: &AstArena,
+    stmts: &[StmtId],
     interner: &Interner,
 ) -> HashMap<String, DatasetPackingConfig> {
     let mut map = HashMap::new();
-    for stmt in stmts {
-        if let StmtKind::DatasetDef(def) = &stmt.kind {
+    for &stmt_id in stmts {
+        if let StmtKind::DatasetDef(def) = arena.stmt_kind(stmt_id) {
             let name = resolve(interner, def.name).to_string();
-            let cfg = extract_dataset_packing(def, interner);
+            let cfg = extract_dataset_packing(arena, def, interner);
             map.insert(name, cfg);
         }
     }
@@ -119,26 +128,35 @@ pub(crate) fn collect_dataset_configs(
 
 /// Look inside `data:` sections for an assignment like `source = <ident>`.
 ///
-/// In the AST a data section is `TrainSection::Data(Vec<Stmt>)`. The parser
+/// In the AST a data section is `TrainSection::Data(StmtSlice)`. The parser
 /// renders `source = ds_name` as a `StmtKind::Assign` with a plain-ident
 /// target and plain-ident value, or alternatively as a `StmtKind::VarDecl`.
-pub(crate) fn extract_dataset_ref(train: &TrainBlock, interner: &Interner) -> Option<String> {
-    extract_dataset_ref_in(&train.sections, interner)
+#[allow(dead_code)]
+pub(crate) fn extract_dataset_ref(
+    arena: &AstArena,
+    train: &TrainBlock,
+    interner: &Interner,
+) -> Option<String> {
+    extract_dataset_ref_in(arena, train.sections, interner)
 }
 
 /// Sections-only form. A `distill(...)` block's sections ARE train sections
 /// (`TrainSection` is the shared type), so the distill arms of the walkers
 /// above read `distill.sections` directly rather than cloning a whole step
 /// body into a synthetic `TrainBlock` just to answer a boolean.
-fn extract_dataset_ref_in(sections: &[TrainSection], interner: &Interner) -> Option<String> {
-    for section in sections {
+pub(crate) fn extract_dataset_ref_in(
+    arena: &AstArena,
+    sections: TrainSectionSlice,
+    interner: &Interner,
+) -> Option<String> {
+    for section in arena.train_sections(sections) {
         if let TrainSection::Data(stmts) = section {
-            for stmt in stmts {
+            for &stmt_id in arena.stmts(*stmts) {
                 // Pattern: `source = <ident>` → StmtKind::Assign
-                if let StmtKind::Assign { target, value, .. } = &stmt.kind
-                    && let ExprKind::Ident(target_sym) = &target.kind
+                if let StmtKind::Assign { target, value, .. } = arena.stmt_kind(stmt_id)
+                    && let ExprKind::Ident(target_sym) = arena.expr_kind(*target)
                     && resolve(interner, *target_sym) == "source"
-                    && let ExprKind::Ident(val_sym) = &value.kind
+                    && let ExprKind::Ident(val_sym) = arena.expr_kind(*value)
                 {
                     return Some(resolve(interner, *val_sym).to_string());
                 }
@@ -147,10 +165,10 @@ fn extract_dataset_ref_in(sections: &[TrainSection], interner: &Interner) -> Opt
                     pattern,
                     value: Some(val),
                     ..
-                } = &stmt.kind
-                    && let nsl_ast::pattern::PatternKind::Ident(name) = &pattern.kind
+                } = arena.stmt_kind(stmt_id)
+                    && let nsl_ast::pattern::PatternKind::Ident(name) = arena.pattern_kind(*pattern)
                     && resolve(interner, *name) == "source"
-                    && let ExprKind::Ident(val_sym) = &val.kind
+                    && let ExprKind::Ident(val_sym) = arena.expr_kind(*val)
                 {
                     return Some(resolve(interner, *val_sym).to_string());
                 }
@@ -162,6 +180,7 @@ fn extract_dataset_ref_in(sections: &[TrainSection], interner: &Interner) -> Opt
 
 /// Extract packing configuration from a `dataset` definition block.
 pub(crate) fn extract_dataset_packing(
+    arena: &AstArena,
     def: &DatasetDef,
     interner: &Interner,
 ) -> DatasetPackingConfig {
@@ -170,16 +189,16 @@ pub(crate) fn extract_dataset_packing(
     let mut mean_doc_length: Option<u32> = None;
     let mut doc_length_stddev: Option<u32> = None;
 
-    for entry in &def.body {
+    for entry in arena.kvs(def.body) {
         let key = resolve(interner, entry.key);
         match key {
             "packing" => {
-                if let ExprKind::BoolLiteral(b) = &entry.value.kind {
+                if let ExprKind::BoolLiteral(b) = arena.expr_kind(entry.value) {
                     enabled = *b;
                 }
             }
             "max_sequence_length" | "max_seq_len" => {
-                if let ExprKind::IntLiteral(n) = &entry.value.kind {
+                if let ExprKind::IntLiteral(n) = arena.expr_kind(entry.value) {
                     max_sequence_length = (*n).max(0) as u32;
                 }
             }
@@ -196,12 +215,12 @@ pub(crate) fn extract_dataset_packing(
             // float rounded down would otherwise wrap to a huge u32 and
             // silently misroute PCA planning.
             "mean_doc_length" => {
-                if let Some(v) = int_or_float_as_u32(&entry.value.kind) {
+                if let Some(v) = int_or_float_as_u32(arena.expr_kind(entry.value)) {
                     mean_doc_length = Some(v);
                 }
             }
             "doc_length_stddev" => {
-                if let Some(v) = int_or_float_as_u32(&entry.value.kind) {
+                if let Some(v) = int_or_float_as_u32(arena.expr_kind(entry.value)) {
                     doc_length_stddev = Some(v);
                 }
             }

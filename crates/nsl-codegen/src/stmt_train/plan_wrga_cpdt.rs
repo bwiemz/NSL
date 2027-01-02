@@ -92,6 +92,28 @@ impl Compiler<'_> {
         // allocated; their dtypes cannot be re-derived), and a plan
         // that arrives too late to lower says so instead of
         // silently training with FP32 moments.
+        #[cfg(not(feature = "experimental-cpdt"))]
+        {
+            let _ = (
+                cpdt_moment_lists_consumed,
+                fase_deferred,
+                param_paths,
+                train,
+                wggo_applied,
+                wggo_preplan_offered,
+                wggo_preplan_was_rejected,
+            );
+            if self.cpdt_mode != crate::cpdt::CpdtMode::Off
+                && self.cpdt_cluster.is_some()
+            {
+                nsl_log::nsl_log!(INFO, "cpdt", 
+                    "[cpdt] requested, but this build omits the \
+                     experimental-cpdt feature — no planning ran. \
+                     No CPDT decisions apply to this block."
+                );
+            }
+        }
+        #[cfg(feature = "experimental-cpdt")]
         if let Some(applied) = wggo_applied {
             if !wggo_preplan_offered || wggo_preplan_was_rejected {
                 // Milestone C: SCHEDULED, inside the existing guard —

@@ -98,7 +98,7 @@
 
 use crate::pass_bus::{Channel, PassBus};
 use crate::pass_registry::CompilePhase;
-use crate::wengert::WengertList;
+use crate::wengert::WengertTape;
 
 /// Test-only knob, same convention as `NSL_WGGO_FORCE_STALE_TABLE` /
 /// `NSL_CPDT_FORCE_STALE_PLAN`: force the refusal arm so the enforcement is
@@ -265,34 +265,22 @@ impl<H: std::hash::Hasher> std::fmt::Write for HashWriter<'_, H> {
 }
 
 impl TapeDigest {
-    fn of(list: &WengertList) -> Self {
+    fn of(list: &WengertTape) -> Self {
         use std::fmt::Write as _;
         use std::hash::{Hash, Hasher};
         let mut h = std::collections::hash_map::DefaultHasher::new();
-        list.ops.len().hash(&mut h);
-        for op in &list.ops {
+        list.len().hash(&mut h);
+        for op in list.iter() {
             op.id.hash(&mut h);
             op.result.hash(&mut h);
             op.inputs.hash(&mut h);
             op.saved_for_backward.hash(&mut h);
             op.checkpointed.hash(&mut h);
-            // `PrimalOp` is not `Hash` (it carries an f64 in `Constant`), so
-            // its `Debug` stands in, streamed through `HashWriter` so no
-            // per-op String is built. That distinguishes every variant and
-            // every payload that can affect POSITIONS — in particular a
-            // rewritten `Passthrough` name, which is a real in-place rewrite
-            // (`fuse_swiglu_gate_backward` does exactly it) that a
-            // discriminant-only digest would miss.
-            //
-            // It is not a total injection and is not claimed to be:
-            // `Constant(NaN)` and `Constant(-NaN)` format identically. A
-            // constant's sign cannot move an op's position, which is the only
-            // property the positional-reference rule depends on.
             let _ = write!(HashWriter(&mut h), "{:?}", op.op);
         }
         list.output.hash(&mut h);
         Self {
-            len: list.ops.len(),
+            len: list.len(),
             hash: h.finish(),
         }
     }
@@ -323,7 +311,7 @@ impl PassScheduler {
     pub fn schedule<R>(
         self,
         pass: &'static str,
-        tape: Option<&WengertList>,
+        tape: Option<&WengertTape>,
         body: impl FnOnce() -> R,
     ) -> Result<Scheduled<R>, String> {
         let desc = crate::pass_registry::pass(pass).ok_or_else(|| {
@@ -488,7 +476,7 @@ impl PassScheduler {
     /// Refuse if the tape `pass` scanned is no longer the state its plan's
     /// positional references were captured against.
     ///
-    /// `WengertList`'s header states the rule: a positional index is valid
+    /// `WengertTape`'s header states the rule: a positional index is valid
     /// only against the list state it was captured from, and "a position that
     /// must OUTLIVE the scan must be converted to the op's id at the
     /// boundary". WRGA's plan holds `TapeRef::PositionalIndex` and IS consumed
@@ -501,7 +489,7 @@ impl PassScheduler {
     pub fn assert_tape_unchanged_since(
         self,
         pass: &'static str,
-        tape: &WengertList,
+        tape: &WengertTape,
     ) -> Result<(), String> {
         let recorded = SCANNED_TAPES.with(|m| {
             m.borrow()
@@ -555,7 +543,7 @@ impl<R> Scheduled<R> {
     ///
     /// On `Scheduled` rather than the scheduler handle so a re-digest cannot
     /// exist without the scheduled invocation it re-describes.
-    pub fn rescan_tape(&self, tape: &WengertList) {
+    pub fn rescan_tape(&self, tape: &WengertTape) {
         SCANNED_TAPES.with(|m| {
             let mut m = m.borrow_mut();
             let key = (self.epoch, self.pass);

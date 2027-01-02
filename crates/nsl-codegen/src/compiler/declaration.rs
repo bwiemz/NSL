@@ -7,20 +7,22 @@ use cranelift_codegen::Context;
 use cranelift_frontend::{FunctionBuilder, FunctionBuilderContext};
 use cranelift_module::{Linkage, Module};
 
+use nsl_ast::arena::AstArena;
 use nsl_ast::block::DatatypeMethodKind;
 use nsl_ast::decl::ModelMember;
-use nsl_ast::stmt::{Stmt, StmtKind};
+use nsl_ast::stmt::StmtKind;
+use nsl_ast::StmtId;
 use nsl_ast::types::TypeExprKind;
 
 use super::{mangle_name, Compiler};
 use crate::error::CodegenError;
 use crate::types::pointer_type;
 
-fn model_def_from_stmt(stmt: &Stmt) -> Option<&nsl_ast::decl::ModelDef> {
-    match &stmt.kind {
-        StmtKind::ModelDef(md) => Some(md),
-        StmtKind::Decorated { stmt: inner, .. } => match &inner.kind {
-            StmtKind::ModelDef(md) => Some(md),
+fn model_def_from_stmt(arena: &AstArena, stmt: StmtId) -> Option<nsl_ast::decl::ModelDef> {
+    match arena.stmt_kind(stmt) {
+        StmtKind::ModelDef(md) => Some(md.clone()),
+        StmtKind::Decorated { stmt: inner, .. } => match arena.stmt_kind(*inner) {
+            StmtKind::ModelDef(md) => Some(md.clone()),
             _ => None,
         },
         _ => None,
@@ -36,21 +38,36 @@ impl Compiler<'_> {
         Ok(())
     }
 
-    pub fn declare_user_functions(&mut self, stmts: &[Stmt]) -> Result<(), CodegenError> {
+    pub fn declare_user_functions(&mut self, stmts: &[StmtId]) -> Result<(), CodegenError> {
         self.declare_user_functions_with_linkage(stmts, Linkage::Local)
     }
 
     pub fn declare_user_functions_with_linkage(
         &mut self,
-        stmts: &[Stmt],
+        stmts: &[StmtId],
         linkage: Linkage,
     ) -> Result<(), CodegenError> {
-        for stmt in stmts {
-            let (fn_def, decorators) = match &stmt.kind {
-                StmtKind::FnDef(fd) => (fd, None),
+        self.declare_user_functions_selective(stmts, linkage, None, None)
+    }
+
+    /// Declare user functions, structs, and models, allowing individual
+    /// top-level non-`@export` functions to override their linkage:
+    /// - functions in `export_only` get `Linkage::Export`
+    /// - functions in `import_fns` get `Linkage::Import`
+    /// - all other functions, structs, and models use `linkage`
+    pub fn declare_user_functions_selective(
+        &mut self,
+        stmts: &[StmtId],
+        linkage: Linkage,
+        export_only: Option<&std::collections::HashSet<String>>,
+        import_fns: Option<&std::collections::HashSet<String>>,
+    ) -> Result<(), CodegenError> {
+        for &stmt in stmts {
+            let (fn_def, decorators) = match *self.arena.stmt_kind(stmt) {
+                StmtKind::FnDef(ref fd) => (fd.clone(), None),
                 StmtKind::Decorated { decorators, stmt } => {
-                    if let StmtKind::FnDef(fd) = &stmt.kind {
-                        (fd, Some(decorators))
+                    if let StmtKind::FnDef(ref fd) = *self.arena.stmt_kind(stmt) {
+                        (fd.clone(), Some(decorators))
                     } else {
                         continue;
                     }
@@ -59,12 +76,12 @@ impl Compiler<'_> {
             };
             let raw_name = self.resolve_sym(fn_def.name).to_string();
             let cranelift_name = mangle_name(&self.module_prefix, &raw_name);
-            let sig = self.build_fn_signature(fn_def);
+            let sig = self.build_fn_signature(&fn_def);
 
             // M62: @export override — if decorated, use Export linkage and an
             // unmangled (or user-named) symbol so C consumers see a clean ABI.
             let (is_export, override_name) = match decorators {
-                Some(decos) => extract_export_decorator(decos, self.interner),
+                Some(decos) => extract_export_decorator(&self.arena, decos, self.interner),
                 None => (false, None),
             };
             if is_export {
@@ -84,7 +101,8 @@ impl Compiler<'_> {
                 let wrapper_symbol = override_name
                     .unwrap_or_else(|| raw_name.clone());
                 let info = crate::c_header::ExportInfo::from_fn_def(
-                    fn_def,
+                    &self.arena,
+                    &fn_def,
                     &raw_name,
                     &wrapper_symbol,
                     self.interner,
@@ -128,9 +146,16 @@ impl Compiler<'_> {
                     });
                 self.features.export_functions.push(info);
             } else {
+                let fn_linkage = if import_fns.is_some_and(|s| s.contains(&raw_name)) {
+                    Linkage::Import
+                } else if export_only.is_some_and(|s| s.contains(&raw_name)) {
+                    Linkage::Export
+                } else {
+                    linkage
+                };
                 let func_id = self
                     .module
-                    .declare_function(&cranelift_name, linkage, &sig)
+                    .declare_function(&cranelift_name, fn_linkage, &sig)
                     .map_err(|e| {
                         CodegenError::new(format!("failed to declare fn '{raw_name}': {e}"))
                     })?;
@@ -141,9 +166,10 @@ impl Compiler<'_> {
 
             // Track decorated functions
             if let Some(decos) = decorators {
-                for d in decos {
-                    if d.name.len() == 1 {
-                        let dname = self.resolve_sym(d.name[0]);
+                for d in self.arena.decorators(decos) {
+                    let syms = self.arena.symbols(d.name);
+                    if syms.len() == 1 {
+                        let dname = self.resolve_sym(syms[0]);
                         if dname == "no_grad" {
                             self.registry.no_grad_defs.insert(fn_def.span);
                         } else if dname == "test" {
@@ -154,9 +180,11 @@ impl Compiler<'_> {
                     }
                 }
                 // M39: Extract @vmap from function decorators
-                if let Some(vmap_config) =
-                    crate::vmap::extract_vmap_decorator(decos, &|sym| self.resolve_sym(sym))
-                {
+                if let Some(vmap_config) = crate::vmap::extract_vmap_decorator(
+                    &self.arena,
+                    self.arena.decorators(decos),
+                    &|sym| self.resolve_sym(sym),
+                ) {
                     self.features
                         .vmap_configs
                         .insert(raw_name.clone(), vmap_config);
@@ -167,7 +195,7 @@ impl Compiler<'_> {
         // Collect model names so we skip them in the struct constructor loop
         let model_name_set: std::collections::HashSet<String> = stmts
             .iter()
-            .filter_map(|s| model_def_from_stmt(s))
+            .filter_map(|&s| model_def_from_stmt(&self.arena, s))
             .map(|md| self.resolve_sym(md.name).to_string())
             .collect();
 
@@ -175,15 +203,15 @@ impl Compiler<'_> {
         // the module declaring the struct exports one.
         let own_structs: std::collections::HashSet<String> = stmts
             .iter()
-            .filter_map(|s| match &s.kind {
-                StmtKind::StructDef(sd) => Some(sd),
-                StmtKind::Decorated { stmt, .. } => match &stmt.kind {
-                    StmtKind::StructDef(sd) => Some(sd),
+            .filter_map(|&s| match *self.arena.stmt_kind(s) {
+                StmtKind::StructDef(ref sd) => Some(sd.name),
+                StmtKind::Decorated { stmt, .. } => match *self.arena.stmt_kind(stmt) {
+                    StmtKind::StructDef(ref sd) => Some(sd.name),
                     _ => None,
                 },
                 _ => None,
             })
-            .map(|sd| self.resolve_sym(sd.name).to_string())
+            .map(|name| self.resolve_sym(name).to_string())
             .collect();
         let model_linkage = if self.compile_options.export.model_symbols { Linkage::Export } else { linkage };
 
@@ -217,7 +245,7 @@ impl Compiler<'_> {
         // Declare model constructors and methods
         let model_defs: Vec<_> = stmts
             .iter()
-            .filter_map(|s| model_def_from_stmt(s).cloned())
+            .filter_map(|&s| model_def_from_stmt(&self.arena, s))
             .collect();
 
         for md in &model_defs {
@@ -226,10 +254,10 @@ impl Compiler<'_> {
             // Constructor: takes constructor params, returns pointer
             let mut ctor_sig = self.module.make_signature();
             ctor_sig.call_conv = self.call_conv;
-            for param in &md.params {
-                let cl_type = if let Some(ref type_ann) = param.type_ann {
-                    match &type_ann.kind {
-                        TypeExprKind::Named(sym) => self.resolve_type_name_to_cl(*sym),
+            for param in self.arena.params(md.params) {
+                let cl_type = if let Some(type_ann) = param.type_ann {
+                    match *self.arena.type_kind(type_ann) {
+                        TypeExprKind::Named(sym) => self.resolve_type_name_to_cl(sym),
                         _ => cl_types::I64,
                     }
                 } else {
@@ -251,7 +279,8 @@ impl Compiler<'_> {
 
             // Methods
             let mut method_map = HashMap::new();
-            for member in &md.members {
+            let members = self.arena.model_members(md.members).to_vec();
+            for member in members {
                 if let ModelMember::Method(fn_def, decos) = member {
                     let method_name = self.resolve_sym(fn_def.name).to_string();
                     let mangled = format!("__nsl_model_{model_name}_{method_name}");
@@ -261,14 +290,14 @@ impl Compiler<'_> {
                     // First param: self pointer
                     method_sig.params.push(AbiParam::new(pointer_type()));
                     // Remaining params (skip "self" in AST)
-                    for param in &fn_def.params {
-                        let pname = self.resolve_sym(param.name).to_string();
+                    for param in self.arena.params(fn_def.params) {
+                        let pname = self.resolve_sym(param.name);
                         if pname == "self" {
                             continue;
                         }
-                        let cl_type = if let Some(ref type_ann) = param.type_ann {
-                            match &type_ann.kind {
-                                TypeExprKind::Named(sym) => self.resolve_type_name_to_cl(*sym),
+                        let cl_type = if let Some(type_ann) = param.type_ann {
+                            match *self.arena.type_kind(type_ann) {
+                                TypeExprKind::Named(sym) => self.resolve_type_name_to_cl(sym),
                                 _ => cl_types::I64,
                             }
                         } else {
@@ -277,14 +306,14 @@ impl Compiler<'_> {
                         method_sig.params.push(AbiParam::new(cl_type));
                     }
                     // Return type
-                    if let Some(ref ret_type) = fn_def.return_type {
-                        match &ret_type.kind {
+                    if let Some(ret_type) = fn_def.return_type {
+                        match *self.arena.type_kind(ret_type) {
                             TypeExprKind::Named(sym) => {
-                                let name = self.resolve_sym(*sym);
+                                let name = self.resolve_sym(sym);
                                 if name != "void" {
                                     method_sig
                                         .returns
-                                        .push(AbiParam::new(self.resolve_type_name_to_cl(*sym)));
+                                        .push(AbiParam::new(self.resolve_type_name_to_cl(sym)));
                                 }
                             }
                             _ => {
@@ -313,7 +342,7 @@ impl Compiler<'_> {
                         //      `(weight_ptrs: i64, num_weights: i64, ...tensor_inputs) -> i64`
                         //   2. A C-ABI wrapper under the exported symbol name.
                         let (is_export, override_name) =
-                            extract_export_decorator(decos, self.interner);
+                            extract_export_decorator(&self.arena, decos, self.interner);
                         if is_export {
                             // Build impl signature: leading weight_ptrs + num_weights,
                             // then tensor/scalar inputs (skip "self"), same return as method.
@@ -328,15 +357,15 @@ impl Compiler<'_> {
                                 .params
                                 .push(AbiParam::new(cl_types::I64));
                             // Remaining non-self params
-                            for param in &fn_def.params {
-                                let pname = self.resolve_sym(param.name).to_string();
+                            for param in self.arena.params(fn_def.params) {
+                                let pname = self.resolve_sym(param.name);
                                 if pname == "self" {
                                     continue;
                                 }
-                                let cl_type = if let Some(ref type_ann) = param.type_ann {
-                                    match &type_ann.kind {
+                                let cl_type = if let Some(type_ann) = param.type_ann {
+                                    match *self.arena.type_kind(type_ann) {
                                         TypeExprKind::Named(sym) => {
-                                            self.resolve_type_name_to_cl(*sym)
+                                            self.resolve_type_name_to_cl(sym)
                                         }
                                         _ => cl_types::I64,
                                     }
@@ -346,13 +375,13 @@ impl Compiler<'_> {
                                 impl_sig.params.push(AbiParam::new(cl_type));
                             }
                             // Return type mirrors the normal method return
-                            if let Some(ref ret_type) = fn_def.return_type {
-                                match &ret_type.kind {
+                            if let Some(ret_type) = fn_def.return_type {
+                                match *self.arena.type_kind(ret_type) {
                                     TypeExprKind::Named(sym) => {
-                                        let rname = self.resolve_sym(*sym);
+                                        let rname = self.resolve_sym(sym);
                                         if rname != "void" {
                                             impl_sig.returns.push(AbiParam::new(
-                                                self.resolve_type_name_to_cl(*sym),
+                                                self.resolve_type_name_to_cl(sym),
                                             ));
                                         }
                                     }
@@ -386,7 +415,8 @@ impl Compiler<'_> {
                                 .clone()
                                 .unwrap_or_else(|| method_name.clone());
                             let info = crate::c_header::ExportInfo::from_fn_def(
-                                fn_def,
+                                &self.arena,
+                                &fn_def,
                                 &method_name,
                                 &wrapper_symbol,
                                 self.interner,
@@ -459,29 +489,26 @@ impl Compiler<'_> {
         for md in &model_defs {
             let model_name = self.resolve_sym(md.name).to_string();
             let mut body_map = HashMap::new();
-            for member in &md.members {
+            let members = self.arena.model_members(md.members).to_vec();
+            for member in members {
                 if let ModelMember::Method(fn_def, decos) = member {
                     let method_name = self.resolve_sym(fn_def.name).to_string();
-                    // Item 9 phase 2: record `@fp8_compute` on model methods.
-                    // `compiler/functions.rs` reads this decorator straight off
-                    // `decos` when it compiles the standalone method, so the
-                    // source-AD extractor — which inlines the method body into a
-                    // Wengert list instead of calling that function — otherwise
-                    // has no way to know the decorator was ever there.
-                    for d in decos {
-                        if d.name.len() == 1 && self.resolve_sym(d.name[0]) == "fp8_compute" {
+                    for d in self.arena.decorators(decos) {
+                        let syms = self.arena.symbols(d.name);
+                        if syms.len() == 1 && self.resolve_sym(syms[0]) == "fp8_compute" {
                             self.features
                                 .fp8_compute_methods
                                 .insert(format!("{model_name}::{method_name}"));
                         }
-                        if d.name.len() == 1 && self.resolve_sym(d.name[0]) == "no_grad" {
+                        if syms.len() == 1 && self.resolve_sym(syms[0]) == "no_grad" {
                             self.registry.no_grad_defs.insert(fn_def.span);
                         }
                     }
-                    body_map.insert(method_name, fn_def.clone());
+                    body_map.insert(method_name, fn_def);
                 }
             }
             if !body_map.is_empty() {
+                self.models.model_arenas.remove(&model_name);
                 self.models.model_method_bodies.insert(model_name, body_map);
             }
         }
@@ -516,10 +543,10 @@ impl Compiler<'_> {
         let mut sig = self.module.make_signature();
         sig.call_conv = self.call_conv;
 
-        for param in &fn_def.params {
-            let cl_type = if let Some(ref type_ann) = param.type_ann {
-                match &type_ann.kind {
-                    TypeExprKind::Named(sym) => self.resolve_type_name_to_cl(*sym),
+        for param in self.arena.params(fn_def.params) {
+            let cl_type = if let Some(type_ann) = param.type_ann {
+                match *self.arena.type_kind(type_ann) {
+                    TypeExprKind::Named(sym) => self.resolve_type_name_to_cl(sym),
                     _ => cl_types::I64,
                 }
             } else {
@@ -528,13 +555,13 @@ impl Compiler<'_> {
             sig.params.push(AbiParam::new(cl_type));
         }
 
-        if let Some(ref ret_type) = fn_def.return_type {
-            match &ret_type.kind {
+        if let Some(ret_type) = fn_def.return_type {
+            match *self.arena.type_kind(ret_type) {
                 TypeExprKind::Named(sym) => {
-                    let name = self.resolve_sym(*sym);
+                    let name = self.resolve_sym(sym);
                     if name != "void" {
                         sig.returns
-                            .push(AbiParam::new(self.resolve_type_name_to_cl(*sym)));
+                            .push(AbiParam::new(self.resolve_type_name_to_cl(sym)));
                     }
                 }
                 _ => {
@@ -547,20 +574,20 @@ impl Compiler<'_> {
 
     /// Build signatures for all model ctors and methods in a module's AST.
     /// Returns (raw_name, mangled_name, signature) tuples for use as imported_fns.
-    pub fn build_model_signatures(&mut self, stmts: &[Stmt]) -> Vec<(String, String, Signature)> {
+    pub fn build_model_signatures(&mut self, stmts: &[StmtId]) -> Vec<(String, String, Signature)> {
         let mut result = Vec::new();
 
-        for stmt in stmts {
-            if let Some(md) = model_def_from_stmt(stmt) {
+        for &stmt in stmts {
+            if let Some(md) = model_def_from_stmt(&self.arena, stmt) {
                 let model_name = self.resolve_sym(md.name).to_string();
 
                 // Constructor signature: (params...) -> ptr
                 let mut ctor_sig = self.module.make_signature();
                 ctor_sig.call_conv = self.call_conv;
-                for param in &md.params {
-                    let cl_type = if let Some(ref type_ann) = param.type_ann {
-                        match &type_ann.kind {
-                            TypeExprKind::Named(sym) => self.resolve_type_name_to_cl(*sym),
+                for param in self.arena.params(md.params) {
+                    let cl_type = if let Some(type_ann) = param.type_ann {
+                        match *self.arena.type_kind(type_ann) {
+                            TypeExprKind::Named(sym) => self.resolve_type_name_to_cl(sym),
                             _ => cl_types::I64,
                         }
                     } else {
@@ -573,7 +600,7 @@ impl Compiler<'_> {
                 result.push((model_name.clone(), ctor_mangled, ctor_sig));
 
                 // Method signatures
-                for member in &md.members {
+                for member in self.arena.model_members(md.members) {
                     if let nsl_ast::decl::ModelMember::Method(fn_def, _decos) = member {
                         let method_name = self.resolve_sym(fn_def.name).to_string();
                         let mangled = format!("__nsl_model_{model_name}_{method_name}");
@@ -583,14 +610,14 @@ impl Compiler<'_> {
                         // First param: self pointer
                         method_sig.params.push(AbiParam::new(pointer_type()));
                         // Remaining params (skip "self")
-                        for param in &fn_def.params {
-                            let pname = self.resolve_sym(param.name).to_string();
+                        for param in self.arena.params(fn_def.params) {
+                            let pname = self.resolve_sym(param.name);
                             if pname == "self" {
                                 continue;
                             }
-                            let cl_type = if let Some(ref type_ann) = param.type_ann {
-                                match &type_ann.kind {
-                                    TypeExprKind::Named(sym) => self.resolve_type_name_to_cl(*sym),
+                            let cl_type = if let Some(type_ann) = param.type_ann {
+                                match *self.arena.type_kind(type_ann) {
+                                    TypeExprKind::Named(sym) => self.resolve_type_name_to_cl(sym),
                                     _ => cl_types::I64,
                                 }
                             } else {
@@ -599,13 +626,13 @@ impl Compiler<'_> {
                             method_sig.params.push(AbiParam::new(cl_type));
                         }
                         // Return type
-                        if let Some(ref ret_type) = fn_def.return_type {
-                            match &ret_type.kind {
+                        if let Some(ret_type) = fn_def.return_type {
+                            match *self.arena.type_kind(ret_type) {
                                 TypeExprKind::Named(sym) => {
-                                    let name = self.resolve_sym(*sym);
+                                    let name = self.resolve_sym(sym);
                                     if name != "void" {
                                         method_sig.returns.push(AbiParam::new(
-                                            self.resolve_type_name_to_cl(*sym),
+                                            self.resolve_type_name_to_cl(sym),
                                         ));
                                     }
                                 }
@@ -628,15 +655,20 @@ impl Compiler<'_> {
 
     // ── Compile custom datatype definitions (before kernels) ──
 
-    pub fn compile_datatype_defs(&mut self, stmts: &[Stmt]) -> Result<(), CodegenError> {
-        for stmt in stmts {
-            if let StmtKind::DatatypeDef(def) = &stmt.kind {
+    pub fn compile_datatype_defs(&mut self, stmts: &[StmtId]) -> Result<(), CodegenError> {
+        for &stmt in stmts {
+            let def = match *self.arena.stmt_kind(stmt) {
+                StmtKind::DatatypeDef(ref d) => d.clone(),
+                _ => continue,
+            };
+            {
                 let dtype_name = self.resolve_sym(def.name).to_string();
                 let id = 256u16 + self.types.custom_dtype_ids.len() as u16;
                 self.types.custom_dtype_ids.insert(dtype_name.clone(), id);
 
                 // Compile each method as a standalone Cranelift function
-                for method in &def.methods {
+                let methods = self.arena.datatype_methods(def.methods).to_vec();
+                for method in methods {
                     let fn_suffix = match method.kind {
                         DatatypeMethodKind::Pack => "pack",
                         DatatypeMethodKind::Unpack => "unpack",
@@ -720,7 +752,8 @@ impl Compiler<'_> {
                         // For block-wise: all params are i64 pointers/sizes. Direct bind.
                         let is_elem_pack =
                             !is_block_mode && method.kind == DatatypeMethodKind::Pack;
-                        for (i, param) in method.params.iter().enumerate() {
+                        let method_params = self.arena.params(method.params).to_vec();
+                        for (i, param) in method_params.iter().enumerate() {
                             if i >= sig.params.len() {
                                 break;
                             }
@@ -751,7 +784,8 @@ impl Compiler<'_> {
                         state.flags.dtype_unpack_ret_bitcast = is_elem_unpack;
 
                         // Compile body statements
-                        for body_stmt in &method.body {
+                        let body_stmts = self.arena.stmts(method.body).to_vec();
+                        for body_stmt in body_stmts {
                             self.compile_stmt(&mut builder, &mut state, body_stmt)?;
                         }
 
@@ -801,10 +835,10 @@ impl Compiler<'_> {
     pub fn emit_dtype_registration(
         &mut self,
         builder: &mut FunctionBuilder,
-        stmts: &[Stmt],
+        stmts: &[StmtId],
     ) -> Result<(), CodegenError> {
-        for stmt in stmts {
-            if let StmtKind::DatatypeDef(def) = &stmt.kind {
+        for &stmt in stmts {
+            if let StmtKind::DatatypeDef(ref def) = *self.arena.stmt_kind(stmt) {
                 let dtype_name = self.resolve_sym(def.name).to_string();
                 let id = match self.types.custom_dtype_ids.get(&dtype_name) {
                     Some(&id) => id,
@@ -884,29 +918,32 @@ impl Compiler<'_> {
 /// `(is_export, Option<override_name>)`. `Interner` is passed by
 /// reference so this can be unit-tested without a full `Compiler`.
 fn extract_export_decorator(
-    decorators: &[nsl_ast::decl::Decorator],
+    arena: &AstArena,
+    decorators: nsl_ast::DecoratorSlice,
     interner: &nsl_lexer::Interner,
 ) -> (bool, Option<String>) {
     let mut is_export = false;
     let mut override_name: Option<String> = None;
 
-    for d in decorators {
-        if d.name.len() != 1 {
+    for d in arena.decorators(decorators) {
+        let syms = arena.symbols(d.name);
+        if syms.len() != 1 {
             continue;
         }
-        let dname = interner.resolve(d.name[0].0).unwrap_or("");
+        let dname = interner.resolve(syms[0].0).unwrap_or("");
         if dname != "export" {
             continue;
         }
         is_export = true;
-        if let Some(ref args) = d.args {
-            for arg in args {
+        if let Some(args) = d.args {
+            for arg in arena.args(args) {
                 if let Some(name_sym) = arg.name {
                     let arg_name = interner.resolve(name_sym.0).unwrap_or("");
                     if arg_name == "name"
-                        && let nsl_ast::expr::ExprKind::StringLiteral(s) = &arg.value.kind
+                        && let nsl_ast::expr::ExprKind::StringLiteral(s) =
+                            *arena.expr_kind(arg.value)
                     {
-                        override_name = Some(s.clone());
+                        override_name = Some(arena.str(s).to_string());
                     }
                 }
             }
@@ -919,75 +956,90 @@ fn extract_export_decorator(
 #[cfg(test)]
 mod export_tests {
     use super::*;
+    use nsl_ast::decl::Decorator;
+use nsl_ast::DecoratorSlice;
     use string_interner::StringInterner;
 
     fn decorator_no_args(
+        arena: &mut AstArena,
         name: &str,
         interner: &mut nsl_lexer::Interner,
-    ) -> nsl_ast::decl::Decorator {
+    ) -> Decorator {
         let sym = nsl_ast::Symbol(interner.get_or_intern(name));
-        nsl_ast::decl::Decorator {
-            name: vec![sym],
+        let syms = arena.alloc_symbols([sym]);
+        Decorator {
+            name: syms,
             args: None,
             span: nsl_ast::Span::dummy(),
         }
     }
 
     fn decorator_with_name_arg(
+        arena: &mut AstArena,
         decorator_name: &str,
         kwarg_name: &str,
         kwarg_val: &str,
         interner: &mut nsl_lexer::Interner,
-    ) -> nsl_ast::decl::Decorator {
+    ) -> Decorator {
         let dname_sym = nsl_ast::Symbol(interner.get_or_intern(decorator_name));
         let kname_sym = nsl_ast::Symbol(interner.get_or_intern(kwarg_name));
-        nsl_ast::decl::Decorator {
-            name: vec![dname_sym],
-            args: Some(vec![nsl_ast::expr::Arg {
-                name: Some(kname_sym),
-                value: nsl_ast::expr::Expr {
-                    kind: nsl_ast::expr::ExprKind::StringLiteral(kwarg_val.into()),
-                    span: nsl_ast::Span::dummy(),
-                    id: nsl_ast::NodeId::dummy(),
-                },
-                span: nsl_ast::Span::dummy(),
-            }]),
+        let dsyms = arena.alloc_symbols([dname_sym]);
+        let str_id = arena.intern_str(kwarg_val);
+        let val_expr = arena.alloc_expr(
+            nsl_ast::expr::ExprKind::StringLiteral(str_id),
+            nsl_ast::Span::dummy(),
+        );
+        let args = arena.alloc_args([nsl_ast::expr::Arg {
+            name: Some(kname_sym),
+            value: val_expr,
+            span: nsl_ast::Span::dummy(),
+        }]);
+        Decorator {
+            name: dsyms,
+            args: Some(args),
             span: nsl_ast::Span::dummy(),
         }
     }
 
     #[test]
     fn extract_export_from_decorators_no_decorator() {
+        let arena = AstArena::new();
         let interner: nsl_lexer::Interner = StringInterner::new();
-        let decos: Vec<nsl_ast::decl::Decorator> = vec![];
-        let (is_export, override_name) = extract_export_decorator(&decos, &interner);
+        let (is_export, override_name) =
+            extract_export_decorator(&arena, DecoratorSlice::EMPTY, &interner);
         assert!(!is_export);
         assert_eq!(override_name, None);
     }
 
     #[test]
     fn extract_export_from_decorators_bare_export() {
+        let mut arena = AstArena::new();
         let mut interner: nsl_lexer::Interner = StringInterner::new();
-        let decos = vec![decorator_no_args("export", &mut interner)];
-        let (is_export, override_name) = extract_export_decorator(&decos, &interner);
+        let d = decorator_no_args(&mut arena, "export", &mut interner);
+        let decos = arena.alloc_decorators([d]);
+        let (is_export, override_name) = extract_export_decorator(&arena, decos, &interner);
         assert!(is_export);
         assert_eq!(override_name, None);
     }
 
     #[test]
     fn extract_export_from_decorators_with_name() {
+        let mut arena = AstArena::new();
         let mut interner: nsl_lexer::Interner = StringInterner::new();
-        let decos = vec![decorator_with_name_arg("export", "name", "predict", &mut interner)];
-        let (is_export, override_name) = extract_export_decorator(&decos, &interner);
+        let d = decorator_with_name_arg(&mut arena, "export", "name", "predict", &mut interner);
+        let decos = arena.alloc_decorators([d]);
+        let (is_export, override_name) = extract_export_decorator(&arena, decos, &interner);
         assert!(is_export);
         assert_eq!(override_name, Some("predict".to_string()));
     }
 
     #[test]
     fn extract_export_from_decorators_ignores_non_export() {
+        let mut arena = AstArena::new();
         let mut interner: nsl_lexer::Interner = StringInterner::new();
-        let decos = vec![decorator_no_args("no_grad", &mut interner)];
-        let (is_export, override_name) = extract_export_decorator(&decos, &interner);
+        let d = decorator_no_args(&mut arena, "no_grad", &mut interner);
+        let decos = arena.alloc_decorators([d]);
+        let (is_export, override_name) = extract_export_decorator(&arena, decos, &interner);
         assert!(!is_export);
         assert_eq!(override_name, None);
     }

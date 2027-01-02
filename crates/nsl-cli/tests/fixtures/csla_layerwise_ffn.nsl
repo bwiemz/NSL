@@ -33,18 +33,18 @@
 from nsl.nn.losses import cross_entropy
 
 model Blk:
-    norm_f: Tensor = ones([64])
-    w_up: Tensor = randn([64, 128]) * 0.15
-    w_down: Tensor = randn([128, 64]) * 0.15
+    param norm_f: Tensor = ones([64])
+    param w_up: Tensor = randn([64, 128]) * 0.15
+    param w_down: Tensor = randn([128, 64]) * 0.15
 
     fn forward(self, h: Tensor) -> Tensor:
         let f = (rmsnorm(h, self.norm_f, 0.00001) @ self.w_up) @ self.w_down
         return h + f
 
 model TinyLM:
-    embed: Tensor = randn([64, 64]) * 0.1
-    blocks: [Blk; 2] = Blk()
-    norm_out: Tensor = ones([64])
+    param embed: Tensor = randn([64, 64]) * 0.1
+    param blocks: [Blk; 2] = Blk()
+    param norm_out: Tensor = ones([64])
 
     fn forward_train(self, input_ids: Tensor) -> Tensor:
         let ids_shape = input_ids.shape

@@ -35,6 +35,21 @@
 
 #[cfg(feature = "cuda")]
 use std::collections::HashMap;
+
+#[cfg(feature = "experimental-cpdt")]
+use crate::zero as zero_compat;
+#[cfg(not(feature = "experimental-cpdt"))]
+#[cfg_attr(not(feature = "cuda"), allow(dead_code))]
+mod zero_compat {
+    pub fn zero3_active() -> bool { false }
+    pub fn zero3_register(_: i64) {}
+    pub fn zero3_gather(_: i64) {}
+    pub fn zero3_release(_: i64) {}
+    pub fn zero3_gather_all() {}
+    pub fn zero3_release_all() {}
+    pub fn zero3_is_registered(_: i64) -> bool { false }
+    pub fn nsl_zero3_teardown() -> i64 { 0 }
+}
 #[cfg(feature = "cuda")]
 use std::os::raw::c_void;
 #[cfg(feature = "cuda")]
@@ -376,8 +391,8 @@ pub extern "C" fn nsl_weight_stream_register(tensor_ptr: i64) {
         // P3 ZeRO-3: under --zero-stage 3 the residency backend is the
         // collective broadcast, not host mirrors — the zero3 table owns all
         // bookkeeping (owner keeps data; non-owners hold nothing at rest).
-        if crate::zero::zero3_active() {
-            crate::zero::zero3_register(tensor_ptr);
+        if zero_compat::zero3_active() {
+            zero_compat::zero3_register(tensor_ptr);
             return;
         }
         // P4 item 17: bf16-sr authoritative mirrors own residency instead.
@@ -474,8 +489,8 @@ pub extern "C" fn nsl_weight_stream_upload(tensor_ptr: i64) {
     if tensor_ptr == 0 {
         return;
     }
-    if crate::zero::zero3_active() {
-        crate::zero::zero3_gather(tensor_ptr);
+    if zero_compat::zero3_active() {
+        zero_compat::zero3_gather(tensor_ptr);
         return;
     }
     if crate::sr_bf16::srbf16_active() {
@@ -548,11 +563,11 @@ pub extern "C" fn nsl_weight_stream_evict(tensor_ptr: i64, writeback: i64) {
     if tensor_ptr == 0 {
         return;
     }
-    if crate::zero::zero3_active() {
+    if zero_compat::zero3_active() {
         // ZeRO-3 has no mirror: writeback is meaningless (the owner's
         // replica IS the source of truth); non-owners just free.
         let _ = writeback;
-        crate::zero::zero3_release(tensor_ptr);
+        zero_compat::zero3_release(tensor_ptr);
         return;
     }
     if crate::sr_bf16::srbf16_active() {
@@ -624,8 +639,8 @@ pub extern "C" fn nsl_weight_stream_evict(tensor_ptr: i64, writeback: i64) {
 /// "make everything resident now" escape hatch.
 #[unsafe(no_mangle)]
 pub extern "C" fn nsl_weight_stream_upload_all() {
-    if crate::zero::zero3_active() {
-        crate::zero::zero3_gather_all();
+    if zero_compat::zero3_active() {
+        zero_compat::zero3_gather_all();
         return;
     }
     if crate::sr_bf16::srbf16_active() {
@@ -879,9 +894,9 @@ fn zero3_pack_each(pw_list_ptr: i64, gather: bool) {
             continue;
         }
         if gather {
-            crate::zero::zero3_gather(ptr);
+            zero_compat::zero3_gather(ptr);
         } else {
-            crate::zero::zero3_release(ptr);
+            zero_compat::zero3_release(ptr);
         }
     }
 }
@@ -909,7 +924,7 @@ fn srbf16_pack_each(pw_list_ptr: i64, upload: bool) {
 
 #[unsafe(no_mangle)]
 pub extern "C" fn nsl_weight_stream_upload_pack(pw_list_ptr: i64) {
-    if crate::zero::zero3_active() {
+    if zero_compat::zero3_active() {
         zero3_pack_each(pw_list_ptr, true);
         return;
     }
@@ -941,7 +956,7 @@ pub extern "C" fn nsl_weight_stream_prefetch_pack(pw_list_ptr: i64) {
     // non-owners are GatheredTemporary after this — see zero3_gather).
     // Synchronous under the sim backends; NCCL-stream async is the
     // documented follow-up.
-    if crate::zero::zero3_active() {
+    if zero_compat::zero3_active() {
         zero3_pack_each(pw_list_ptr, true);
         return;
     }
@@ -1086,7 +1101,7 @@ fn upload_pack_inner(pw_list_ptr: i64, prefetch: bool) {
 /// arena-resident. The pack's members share one slot; the event lives on it.
 #[unsafe(no_mangle)]
 pub extern "C" fn nsl_weight_stream_await_pack(pw_list_ptr: i64) {
-    if crate::zero::zero3_active() {
+    if zero_compat::zero3_active() {
         return; // zero3 gathers are synchronous — nothing to await
     }
     if crate::sr_bf16::srbf16_active() {
@@ -1187,7 +1202,7 @@ fn arena_take_pending_event(slot: usize) -> u64 {
 /// uploaded together).
 #[unsafe(no_mangle)]
 pub extern "C" fn nsl_weight_stream_evict_pack(pw_list_ptr: i64, writeback: i64) {
-    if crate::zero::zero3_active() {
+    if zero_compat::zero3_active() {
         let _ = writeback;
         zero3_pack_each(pw_list_ptr, false);
         return;
@@ -1393,7 +1408,7 @@ fn drain_all_writebacks() {
 /// timing differs, which the bit-exact gate proves.
 #[unsafe(no_mangle)]
 pub extern "C" fn nsl_weight_stream_evict_pack_async(pw_list_ptr: i64) {
-    if crate::zero::zero3_active() {
+    if zero_compat::zero3_active() {
         zero3_pack_each(pw_list_ptr, false);
         return;
     }
@@ -1553,8 +1568,8 @@ pub extern "C" fn nsl_weight_stream_is_registered(tensor_ptr: i64) -> i64 {
     if tensor_ptr == 0 {
         return 0;
     }
-    if crate::zero::zero3_active() {
-        return crate::zero::zero3_is_registered(tensor_ptr) as i64;
+    if zero_compat::zero3_active() {
+        return zero_compat::zero3_is_registered(tensor_ptr) as i64;
     }
     if crate::sr_bf16::srbf16_active() {
         return crate::sr_bf16::srbf16_is_registered(tensor_ptr) as i64;
@@ -1587,9 +1602,9 @@ pub extern "C" fn nsl_weight_stream_is_registered(tensor_ptr: i64) -> i64 {
 /// transfer arithmetic the gates assert is untouched.
 #[unsafe(no_mangle)]
 pub extern "C" fn nsl_weight_stream_reevict_all(writeback: i64) {
-    if crate::zero::zero3_active() {
+    if zero_compat::zero3_active() {
         let _ = writeback;
-        crate::zero::zero3_release_all();
+        zero_compat::zero3_release_all();
         return;
     }
     if crate::sr_bf16::srbf16_active() {
@@ -1631,11 +1646,11 @@ pub extern "C" fn nsl_weight_stream_teardown() {
     // call, and silently discarded every NSL_SR_HIST sample the composed
     // step recorded. Each armed backend gets its teardown, zero3 first so
     // full residency is restored before SR reports.
-    let z3 = crate::zero::zero3_active();
+    let z3 = zero_compat::zero3_active();
     if z3 {
         // Restore full residency everywhere (model_save/eval end state),
         // then drop the zero3 mode.
-        crate::zero::nsl_zero3_teardown();
+        zero_compat::nsl_zero3_teardown();
     }
     if crate::sr_bf16::srbf16_active() {
         // Re-materialize plain f32 tensors, free mirrors, drop the mode.

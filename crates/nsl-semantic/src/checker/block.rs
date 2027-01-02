@@ -45,7 +45,7 @@ impl<'a> TypeChecker<'a> {
     /// A block builds its parameter list from the class of the model it is
     /// given, which a parameter without a type does not say.
     fn refuse_untyped_model(&mut self, arg: &nsl_ast::expr::Arg) {
-        let nsl_ast::expr::ExprKind::Ident(sym) = arg.value.kind else {
+        let nsl_ast::expr::ExprKind::Ident(sym) = *self.arena.expr_kind(arg.value) else {
             return;
         };
         let key = arg.name.map(|s| self.resolve_name(s)).unwrap_or_default();
@@ -67,19 +67,13 @@ impl<'a> TypeChecker<'a> {
 
     pub(crate) fn check_train_block(&mut self, train: &TrainBlock) {
         // Check config expressions (model=, epochs=, etc.)
-        for arg in &train.config {
-            self.check_expr(&arg.value);
+        for arg in self.arena.args(train.config) {
+            self.check_expr(arg.value);
             self.refuse_untyped_model(arg);
         }
 
-        // The Training Configuration Contract: keys validated against the
-        // closed set, duplicates/positional args refused, values
-        // literal- and range-checked — at CHECK time, with spans. Codegen
-        // calls the same resolver again as its backstop, so the two layers
-        // cannot disagree (the pre-contract asymmetry — `nsl check` green
-        // on headers `nsl build` refused, and vice versa — was the bug;
-        // see crate::train_config's module doc).
         let train_cfg = match crate::train_config::resolve_train_config(
+            self.arena,
             train,
             &|sym| self.resolve_name(sym),
             crate::train_config::TrainConfigPurpose::UserTrainBlock,
@@ -91,13 +85,11 @@ impl<'a> TypeChecker<'a> {
             }
         };
 
-        // Same contract for the optimizer:/scheduler:/callbacks: sections
-        // (crate::optim_config's module doc records the pre-contract holes:
-        // typo'd kwargs silently defaulted, unknown scheduler names
-        // silently trained at constant lr, unknown callback names were
-        // never emitted).
-        let optim_cfg = match crate::optim_config::resolve_optim_config(
-            &train.sections,
+        let header_optimizer = train_cfg.as_ref().and_then(|c| c.optimizer);
+        let optim_cfg = match crate::optim_config::resolve_optim_config_with_header(
+            self.arena,
+            header_optimizer,
+            train.sections,
             train.span,
             &|sym| self.resolve_name(sym),
             crate::train_config::TrainConfigPurpose::UserTrainBlock,
@@ -109,10 +101,6 @@ impl<'a> TypeChecker<'a> {
             }
         };
 
-        // Under accumulation the schedule's step arguments are counted in
-        // optimizer steps unless the header says otherwise; older toolchains
-        // counted micro-batches. That is a unit nobody can read off the
-        // source, so say it once, at compile time.
         if let (Some(train_cfg), Some(optim_cfg)) = (&train_cfg, &optim_cfg) {
             let stepped = optim_cfg.scheduler.as_ref().is_some_and(|s| {
                 !matches!(s, crate::optim_config::ResolvedScheduler::ConstantLr)
@@ -122,10 +110,9 @@ impl<'a> TypeChecker<'a> {
                 train_cfg.schedule_unit,
                 stepped,
             ) {
-                // On the `grad_accumulation` argument: the block's own span
-                // runs to its last line and would quote all of it.
-                let at = train
-                    .config
+                let at = self
+                    .arena
+                    .args(train.config)
                     .iter()
                     .find(|arg| {
                         arg.name.is_some_and(|n| self.resolve_name(n) == "grad_accumulation")
@@ -140,25 +127,17 @@ impl<'a> TypeChecker<'a> {
 
         let mut has_step = false;
 
-        for section in &train.sections {
+        for &section in self.arena.train_sections(train.sections) {
             match section {
                 TrainSection::Data(stmts) => {
-                    // Data section entries are configuration pairs of the form
-                    // `key = expr` (e.g. `source = PretrainCorpus`) — `key` is
-                    // a config identifier, NOT a variable lookup. Each allowed
-                    // key is checked against `DATA_SECTION_KEYS`; the RHS is
-                    // type-checked but the LHS lookup is skipped. Unknown keys
-                    // are refused (mirrors the dataset-field whitelist below).
-                    // Compound-assignment ops (`+=`, etc.) and non-Ident
-                    // targets (e.g. `obj.field = X`) fall through to the
-                    // standard checker.
-                    for stmt in stmts {
+                    for &stmt in self.arena.stmts(stmts) {
                         if let StmtKind::Assign {
                             target,
                             value,
                             op: nsl_ast::operator::AssignOp::Assign,
-                        } = &stmt.kind
-                            && let nsl_ast::expr::ExprKind::Ident(name_sym) = target.kind
+                        } = *self.arena.stmt_kind(stmt)
+                            && let nsl_ast::expr::ExprKind::Ident(name_sym) =
+                                *self.arena.expr_kind(target)
                         {
                             let name = self.resolve_name(name_sym);
                             if DATA_SECTION_KEYS.contains(&name.as_str()) {
@@ -168,7 +147,10 @@ impl<'a> TypeChecker<'a> {
                                     Diagnostic::error(format!(
                                         "unknown data-section key '{name}'"
                                     ))
-                                    .with_label(target.span, "unknown data-section key"),
+                                    .with_label(
+                                        self.arena.expr_span(target),
+                                        "unknown data-section key",
+                                    ),
                                 );
                             }
                             continue;
@@ -176,25 +158,9 @@ impl<'a> TypeChecker<'a> {
                         self.check_stmt(stmt);
                     }
                 }
-                TrainSection::Optimizer(_expr) => {
-                    // Validated by resolve_optim_config above: constructor
-                    // name against the closed set, kwargs against the
-                    // per-optimizer table, values as literals with range
-                    // rules. Generic check_expr would add nothing (every
-                    // legal value is a literal) and the constructors are
-                    // variadic builtins that disable arity checking anyway.
-                }
-                TrainSection::Scheduler(_expr) => {
-                    // Validated by resolve_optim_config above. Generic
-                    // expression checking stays off: codegen auto-injects
-                    // base_lr and step as the first two arguments, so the
-                    // user-facing arg count is intentionally less than the
-                    // stdlib signature.
-                }
+                TrainSection::Optimizer(_expr) | TrainSection::Scheduler(_expr) => {}
                 TrainSection::Step { param, body } => {
                     has_step = true;
-                    // DataLoader yields Dict<Str, Tensor> batches. Type the step
-                    // parameter concretely so field access (batch.input_ids) is validated.
                     use crate::types::{Shape, DType, Device};
                     let batch_type = Type::Dict(
                         Box::new(Type::Str),
@@ -208,10 +174,18 @@ impl<'a> TypeChecker<'a> {
                     self.repeating_scopes.insert(scope);
                     let prev = self.current_scope;
                     self.current_scope = scope;
-                    self.declare_symbol(*param, batch_type, body.span, false, true);
+                    self.declare_symbol(param, batch_type, body.span, false, true);
                     self.note_own_bindings();
                     self.tape_scopes.push((scope, "train step"));
-                    for s in &body.stmts {
+                    let step_stmts = self.arena.stmts(body.stmts);
+                    let last_idx = step_stmts.len().saturating_sub(1);
+                    for (idx, &s) in step_stmts.iter().enumerate() {
+                        if idx == last_idx
+                            && let StmtKind::Return(Some(loss_expr)) = *self.arena.stmt_kind(s)
+                        {
+                            self.check_expr(loss_expr);
+                            continue;
+                        }
                         self.check_stmt(s);
                     }
                     self.current_scope = prev;
@@ -229,32 +203,27 @@ impl<'a> TypeChecker<'a> {
                     self.repeating_scopes.insert(scope);
                     let prev = self.current_scope;
                     self.current_scope = scope;
-                    self.declare_symbol(*param, eval_type, body.span, false, true);
+                    self.declare_symbol(param, eval_type, body.span, false, true);
                     self.note_own_bindings();
-                    for s in &body.stmts {
+                    for &s in self.arena.stmts(body.stmts) {
                         self.check_stmt(s);
                     }
                     self.current_scope = prev;
                 }
                 TrainSection::Callbacks(callbacks) => {
-                    for cb in callbacks {
-                        // Create a new scope and declare callback params
+                    for cb in self.arena.callbacks(callbacks) {
                         let scope = self.scopes.push_scope(self.current_scope, ScopeKind::Block);
                         self.repeating_scopes.insert(scope);
                         let prev = self.current_scope;
                         self.current_scope = scope;
 
-                        for param in &cb.params {
-                            let param_ty = if let Some(type_ann) = &param.type_ann {
+                        for param in self.arena.params(cb.params) {
+                            let param_ty = if let Some(type_ann) = param.type_ann {
                                 self.resolve_type(type_ann)
                             } else {
-                                // Infer types for well-known callback params
                                 let pname = self.resolve_name(param.name);
                                 match pname.as_str() {
                                     "step" | "epoch" => Type::Int,
-                                    // The loss has the model's dtype (f32 by
-                                    // default, f64 in an f64 program) and
-                                    // lives on the model's device.
                                     "loss" => Type::Tensor {
                                         shape: Shape::unknown(),
                                         dtype: DType::Unknown,
@@ -267,7 +236,7 @@ impl<'a> TypeChecker<'a> {
                         }
                         self.note_own_bindings();
 
-                        for s in &cb.body.stmts {
+                        for &s in self.arena.stmts(cb.body.stmts) {
                             self.check_stmt(s);
                         }
 
@@ -291,14 +260,6 @@ impl<'a> TypeChecker<'a> {
         }
     }
 
-    /// CPKD distill block (`distill(teacher=t, student=s, epochs=N):`).
-    ///
-    /// Mirrors `check_train_block` for the shared sections; adds:
-    /// - config validation: `teacher`/`student` are required Idents bound to
-    ///   model-typed variables (I-11: the teacher is structurally frozen at
-    ///   codegen, so it must be a distinct, resolvable model instance);
-    /// - `loss:` key validation (literal-only in v1);
-    /// - loud refusals for deferred features (attn_transfer, distribute).
     pub(crate) fn check_distill_block(&mut self, distill: &nsl_ast::block::DistillBlock) {
         use nsl_ast::expr::ExprKind;
 
@@ -307,18 +268,12 @@ impl<'a> TypeChecker<'a> {
         let mut teacher_sym: Option<Symbol> = None;
         let mut student_sym: Option<Symbol> = None;
 
-        // Duplicate config keys, same contract as train's resolver: without
-        // this, a duplicated `grad_accumulation=` passed `nsl check` and only
-        // refused at build time (via the synthesized TrainBlock hitting the
-        // train resolver's duplicate rule — with a message naming a construct
-        // the program does not contain).
         let mut seen_config: std::collections::HashSet<String> =
             std::collections::HashSet::new();
-        // For the schedule-unit warning below, as on a train block.
         let mut accumulation: (i64, Option<nsl_errors::Span>) = (1, None);
         let mut schedule_unit: Option<crate::train_config::ScheduleUnit> = None;
 
-        for arg in &distill.config {
+        for arg in self.arena.args(distill.config) {
             let key = arg
                 .name
                 .map(|s| self.resolve_name(s))
@@ -333,7 +288,7 @@ impl<'a> TypeChecker<'a> {
             self.refuse_untyped_model(arg);
             match key.as_str() {
                 "teacher" | "student" => {
-                    if let ExprKind::Ident(sym) = arg.value.kind {
+                    if let ExprKind::Ident(sym) = *self.arena.expr_kind(arg.value) {
                         if key == "teacher" {
                             has_teacher = true;
                             teacher_sym = Some(sym);
@@ -341,7 +296,7 @@ impl<'a> TypeChecker<'a> {
                             has_student = true;
                             student_sym = Some(sym);
                         }
-                        self.check_expr(&arg.value);
+                        self.check_expr(arg.value);
                     } else {
                         self.diagnostics.push(
                             Diagnostic::error(format!(
@@ -353,26 +308,7 @@ impl<'a> TypeChecker<'a> {
                     }
                 }
                 "epochs" => {
-                    // Same contract as `grad_accumulation` below, and for the
-                    // same reason: codegen reads the epoch count as a
-                    // compile-time constant. It used to accept any expression
-                    // here and then LEAVE THE COUNT AT 1 in
-                    // `compile_distill_block` — so `let n = 8` followed by
-                    // `distill(..., epochs = n)` compiled clean, reported
-                    // "Epochs: 1", and trained the student on an eighth of
-                    // the requested work. The asymmetry was the bug, not the
-                    // strictness — and the Training Configuration Contract
-                    // (`crate::train_config`, called from `check_train_block`)
-                    // has since lifted train's refusals into this layer too:
-                    // both blocks now refuse at `nsl check` time with spans.
-                    //
-                    // `>= 1` because distill epochs never travel through the
-                    // train resolver (they ride the typed `DistillAsTrain`
-                    // field and OVERWRITE the resolved value after it ran) —
-                    // without this arm, `epochs = 0` silently trained the
-                    // student zero epochs while the identical train header
-                    // refuses (review finding on 7e3aa7fa).
-                    match arg.value.kind {
+                    match *self.arena.expr_kind(arg.value) {
                         ExprKind::IntLiteral(n) if n >= 1 => {}
                         ExprKind::IntLiteral(n) => {
                             self.diagnostics.push(
@@ -393,17 +329,10 @@ impl<'a> TypeChecker<'a> {
                             );
                         }
                     }
-                    self.check_expr(&arg.value);
+                    self.check_expr(arg.value);
                 }
                 "grad_accumulation" => {
-                    // Distillation IS a training loop over the student, so the
-                    // accumulation window means exactly what it means on a train
-                    // block. It is refused by VALUE here rather than clamped:
-                    // codegen reads the window as a compile-time constant, and a
-                    // silent clamp to 1 reproduces the pre-fix shape (FASE
-                    // Passthrough, hence no CPDT optimizer-moment precision) with
-                    // no diagnostic to explain why the envelope never engaged.
-                    match arg.value.kind {
+                    match *self.arena.expr_kind(arg.value) {
                         ExprKind::IntLiteral(n) if n >= 1 => accumulation = (n, Some(arg.span)),
                         _ => {
                             self.diagnostics.push(
@@ -415,15 +344,15 @@ impl<'a> TypeChecker<'a> {
                             );
                         }
                     }
-                    self.check_expr(&arg.value);
+                    self.check_expr(arg.value);
                 }
                 "schedule_unit" => {
                     use crate::train_config::ScheduleUnit;
-                    match &arg.value.kind {
-                        ExprKind::StringLiteral(s) if s == "micro_batch" => {
+                    match *self.arena.expr_kind(arg.value) {
+                        ExprKind::StringLiteral(s) if self.arena.str(s) == "micro_batch" => {
                             schedule_unit = Some(ScheduleUnit::MicroBatch);
                         }
-                        ExprKind::StringLiteral(s) if s == "optimizer_step" => {
+                        ExprKind::StringLiteral(s) if self.arena.str(s) == "optimizer_step" => {
                             schedule_unit = Some(ScheduleUnit::OptimizerStep);
                         }
                         _ => {
@@ -462,7 +391,6 @@ impl<'a> TypeChecker<'a> {
             );
         }
 
-        // Both endpoints must be model-typed variables.
         for (label, sym) in [("teacher", teacher_sym), ("student", student_sym)] {
             let Some(sym) = sym else { continue };
             let ty = self
@@ -497,7 +425,6 @@ impl<'a> TypeChecker<'a> {
             );
         }
 
-        // loss: section — literal-only key=value entries in v1.
         const LOSS_KEYS: &[&str] = &[
             "alpha",
             "temperature",
@@ -506,7 +433,7 @@ impl<'a> TypeChecker<'a> {
             "attn_transfer",
         ];
         let mut seen_loss_keys: HashSet<String> = HashSet::new();
-        for entry in &distill.loss {
+        for entry in self.arena.args(distill.loss) {
             let key = entry
                 .name
                 .map(|s| self.resolve_name(s))
@@ -525,32 +452,28 @@ impl<'a> TypeChecker<'a> {
                 );
                 continue;
             }
+            let val_span = self.arena.expr_span(entry.value);
             match key.as_str() {
-                "alpha" => match entry.value.kind {
+                "alpha" => match *self.arena.expr_kind(entry.value) {
                     ExprKind::FloatLiteral(v) if (0.0..=1.0).contains(&v) => {}
                     ExprKind::IntLiteral(v) if v == 0 || v == 1 => {}
                     _ => self.diagnostics.push(
                         Diagnostic::error(
                             "distill loss alpha must be a literal in [0.0, 1.0] in v1",
                         )
-                        .with_label(entry.value.span, "expected float literal in [0, 1]"),
+                        .with_label(val_span, "expected float literal in [0, 1]"),
                     ),
                 },
-                "temperature" => match entry.value.kind {
+                "temperature" => match *self.arena.expr_kind(entry.value) {
                     ExprKind::FloatLiteral(v) if v > 0.0 => {}
                     ExprKind::IntLiteral(v) if v > 0 => {}
                     _ => self.diagnostics.push(
                         Diagnostic::error(
                             "distill loss temperature must be a positive literal in v1",
                         )
-                        .with_label(entry.value.span, "expected positive numeric literal"),
+                        .with_label(val_span, "expected positive numeric literal"),
                     ),
                 },
-                // Feature matching does not exist: nothing lowers a
-                // feature loss, picks layers for one, or weights it. These
-                // two keys used to be range-checked, echoed in the build
-                // report and otherwise ignored. A user who wants a feature
-                // loss writes it in the step body, with its own weight.
                 "feature_weight" | "feature_layers" => self.diagnostics.push(
                     Diagnostic::error(format!(
                         "distill loss key `{key}` is not supported: feature matching is \
@@ -559,7 +482,7 @@ impl<'a> TypeChecker<'a> {
                     ))
                     .with_label(entry.span, "unsupported loss config key"),
                 ),
-                "attn_transfer" => match entry.value.kind {
+                "attn_transfer" => match *self.arena.expr_kind(entry.value) {
                     ExprKind::BoolLiteral(false) => {}
                     ExprKind::BoolLiteral(true) => self.diagnostics.push(
                         Diagnostic::error(
@@ -567,37 +490,27 @@ impl<'a> TypeChecker<'a> {
                              fused attention kernels never materialize post-softmax \
                              attention weights in HBM (set attn_transfer = false)",
                         )
-                        .with_label(entry.value.span, "deferred feature"),
+                        .with_label(val_span, "deferred feature"),
                     ),
                     _ => self.diagnostics.push(
                         Diagnostic::error(
                             "distill loss attn_transfer must be a bool literal",
                         )
-                        .with_label(entry.value.span, "expected true or false"),
+                        .with_label(val_span, "expected true or false"),
                     ),
                 },
                 _ => unreachable!("key membership checked above"),
             }
         }
 
-        // Shared sections — identical semantics to train, including the
-        // `distribute:` refusal, which `train` makes too.
-        //
-        // The optimizer/scheduler/callbacks contract runs here as well:
-        // distill sections travel VERBATIM into the synthesized TrainBlock
-        // (cpkd.rs documents the guarantee), so without this call a typo'd
-        // optimizer kwarg passed `nsl check` and refused only at build —
-        // with a message naming `train`, a construct the program does not
-        // contain.
         match crate::optim_config::resolve_optim_config(
-            &distill.sections,
+            self.arena,
+            distill.sections,
             distill.span,
             &|sym| self.resolve_name(sym),
             crate::train_config::TrainConfigPurpose::DistillLowering,
         ) {
             Err(diags) => self.diagnostics.extend(diags),
-            // The same unit question as on a train block, and the same
-            // warning: a distill block runs the train loop.
             Ok(optim_cfg) => {
                 let stepped = optim_cfg.scheduler.as_ref().is_some_and(|s| {
                     !matches!(s, crate::optim_config::ResolvedScheduler::ConstantLr)
@@ -618,16 +531,17 @@ impl<'a> TypeChecker<'a> {
         }
 
         let mut has_step = false;
-        for section in &distill.sections {
+        for &section in self.arena.train_sections(distill.sections) {
             match section {
                 TrainSection::Data(stmts) => {
-                    for stmt in stmts {
+                    for &stmt in self.arena.stmts(stmts) {
                         if let StmtKind::Assign {
                             target,
                             value,
                             op: nsl_ast::operator::AssignOp::Assign,
-                        } = &stmt.kind
-                            && let nsl_ast::expr::ExprKind::Ident(name_sym) = target.kind
+                        } = *self.arena.stmt_kind(stmt)
+                            && let nsl_ast::expr::ExprKind::Ident(name_sym) =
+                                *self.arena.expr_kind(target)
                         {
                             let name = self.resolve_name(name_sym);
                             if DATA_SECTION_KEYS.contains(&name.as_str()) {
@@ -637,7 +551,10 @@ impl<'a> TypeChecker<'a> {
                                     Diagnostic::error(format!(
                                         "unknown data-section key '{name}'"
                                     ))
-                                    .with_label(target.span, "unknown data-section key"),
+                                    .with_label(
+                                        self.arena.expr_span(target),
+                                        "unknown data-section key",
+                                    ),
                                 );
                             }
                             continue;
@@ -645,16 +562,7 @@ impl<'a> TypeChecker<'a> {
                         self.check_stmt(stmt);
                     }
                 }
-                TrainSection::Optimizer(_expr) => {
-                    // Validated by resolve_optim_config above (same
-                    // contract as train — the sections are the same
-                    // sections).
-                }
-                TrainSection::Scheduler(_expr) => {
-                    // Validated by resolve_optim_config above. Generic
-                    // checking stays off: codegen auto-injects base_lr/step
-                    // args.
-                }
+                TrainSection::Optimizer(_expr) | TrainSection::Scheduler(_expr) => {}
                 TrainSection::Step { param, body } | TrainSection::Eval { param, body } => {
                     if matches!(section, TrainSection::Step { .. }) {
                         has_step = true;
@@ -672,30 +580,29 @@ impl<'a> TypeChecker<'a> {
                     self.repeating_scopes.insert(scope);
                     let prev = self.current_scope;
                     self.current_scope = scope;
-                    self.declare_symbol(*param, batch_type, body.span, false, true);
+                    self.declare_symbol(param, batch_type, body.span, false, true);
                     self.note_own_bindings();
                     if matches!(section, TrainSection::Step { .. }) {
                         self.tape_scopes.push((scope, "train step"));
                     }
-                    for s in &body.stmts {
+                    for &s in self.arena.stmts(body.stmts) {
                         self.check_stmt(s);
                     }
                     self.current_scope = prev;
                 }
                 TrainSection::Callbacks(callbacks) => {
-                    for cb in callbacks {
+                    for cb in self.arena.callbacks(callbacks) {
                         let scope = self.scopes.push_scope(self.current_scope, ScopeKind::Block);
                         self.repeating_scopes.insert(scope);
                         let prev = self.current_scope;
                         self.current_scope = scope;
-                        for param in &cb.params {
-                            let param_ty = if let Some(type_ann) = &param.type_ann {
+                        for param in self.arena.params(cb.params) {
+                            let param_ty = if let Some(type_ann) = param.type_ann {
                                 self.resolve_type(type_ann)
                             } else {
                                 let pname = self.resolve_name(param.name);
                                 match pname.as_str() {
                                     "step" | "epoch" => Type::Int,
-                                    // The model's dtype and device (see above).
                                     "loss" => Type::Tensor {
                                         shape: crate::types::Shape::unknown(),
                                         dtype: crate::types::DType::Unknown,
@@ -707,38 +614,13 @@ impl<'a> TypeChecker<'a> {
                             self.declare_symbol(param.name, param_ty, param.span, false, true);
                         }
                         self.note_own_bindings();
-                        for s in &cb.body.stmts {
+                        for &s in self.arena.stmts(cb.body.stmts) {
                             self.check_stmt(s);
                         }
                         self.current_scope = prev;
                     }
                 }
                 TrainSection::Distribute(_) => {
-                    // UNREACHABLE TODAY, and kept deliberately:
-                    // `parse_distill_block_stmt` has no `distribute:` arm (the
-                    // train parser does), so the section becomes a
-                    // `TrainSection::Stmt` and the user gets an undefined-
-                    // variable error instead. Closing that parser gap is a
-                    // separate change; this arm is what will say the right
-                    // thing when it lands, and deleting it now would lose the
-                    // correction below.
-                    //
-                    // This used to read "(CPDT + distillation composition is
-                    // deferred)". Both halves were false and the wording sent
-                    // readers at the wrong artifact. `distribute:` is not how
-                    // CPDT is configured on ANY block — `compiler.cpdt_mode`
-                    // and `cpdt_cluster` come from `--cpdt` / `--cpdt-num-gpus`
-                    // — and codegen refuses the section on a plain `train`
-                    // block in exactly the same way. Meanwhile CPDT × distill
-                    // is NOT deferred: `--cpdt full --cpdt-num-gpus N` on a
-                    // distill block plans weights-only and lowers the student's
-                    // optimizer-moment precision today, gated by
-                    // `cpdt_moment_precision_gate::a_distill_block_activates_weights_only_under_the_accumulation_window`.
-                    //
-                    // The remedy deliberately does NOT name `@pipeline` the way
-                    // train's does: `compile_distill_block` refuses pipeline
-                    // configuration outright in CPKD v1, so pointing a distill
-                    // author at it would trade one refusal for another.
                     self.diagnostics.push(
                         Diagnostic::error(
                             "distill block `distribute:` sections are not supported; \
@@ -764,45 +646,35 @@ impl<'a> TypeChecker<'a> {
     }
 
     pub(crate) fn check_serve_block(&mut self, serve: &nsl_ast::block::ServeBlock) {
-        for entry in &serve.config {
-            if let Some(ref type_ann) = entry.type_ann {
+        for entry in self.arena.serve_configs(serve.config) {
+            if let Some(type_ann) = entry.type_ann {
                 self.resolve_type(type_ann);
             }
-            self.check_expr(&entry.value);
+            self.check_expr(entry.value);
         }
-        // CFIE sections (`sampling:` / `speculative:` / `grammar:`): the
-        // entries are literal configuration values validated by
-        // `cfie::validate_serve_config` below — deliberately NOT
-        // `check_expr`'d so enum-like values stay plain literals.
-        for sub in &serve.sub_blocks {
-            for entry in &sub.entries {
-                if let Some(ref type_ann) = entry.type_ann {
+        for sub in self.arena.serve_sub_blocks(serve.sub_blocks) {
+            for entry in self.arena.serve_configs(sub.entries) {
+                if let Some(type_ann) = entry.type_ann {
                     self.resolve_type(type_ann);
                 }
             }
         }
+        #[cfg(feature = "experimental-cfie")]
         {
             let resolve = |s: nsl_ast::Symbol| -> String {
                 self.interner.resolve(s.0).unwrap_or("").to_string()
             };
-            crate::cfie::validate_serve_config(serve, &resolve, &mut self.diagnostics);
+            crate::cfie::validate_serve_config(self.arena, serve, &resolve, &mut self.diagnostics);
         }
-        for endpoint in &serve.endpoints {
-            if let Some(ref ret_type) = endpoint.return_type {
+        for endpoint in self.arena.endpoints(serve.endpoints) {
+            if let Some(ret_type) = endpoint.return_type {
                 self.resolve_type(ret_type);
             }
-            // CFIE Cycle 11: an endpoint body may reference its params
-            // (e.g. `generate(target_model, prompt, params)`), so declare
-            // them as in-scope locals before checking the body — mirrors
-            // the train-block callback-param handling above.  Without
-            // this the body would fail with `undefined variable` on the
-            // first param reference.  Params are declared in a scope that
-            // wraps the body's own block scope so they stay visible.
             let scope = self.scopes.push_scope(self.current_scope, ScopeKind::Block);
             let prev = self.current_scope;
             self.current_scope = scope;
-            for param in &endpoint.params {
-                let param_ty = if let Some(ref type_ann) = param.type_ann {
+            for param in self.arena.params(endpoint.params) {
+                let param_ty = if let Some(type_ann) = param.type_ann {
                     self.resolve_type(type_ann)
                 } else {
                     Type::Unknown
@@ -819,131 +691,101 @@ impl<'a> TypeChecker<'a> {
             );
         }
 
-        // M41: Validate disaggregated inference config if present
         self.check_disaggregated_serve(serve);
     }
 
-    /// M41: Validate disaggregated inference configuration in a serve block.
-    ///
-    /// Checks that `prefill_workers >= 1`, `decode_workers >= 1`,
-    /// `kv_transfer` is a recognized backend, and `drain_timeout_ms >= 0`.
     pub(crate) fn check_disaggregated_serve(&mut self, serve: &nsl_ast::block::ServeBlock) {
         let mut _prefill_workers = 1i64;
         let mut _decode_workers = 1i64;
         let mut _kv_transfer: Option<String> = None;
 
-        for entry in &serve.config {
+        for entry in self.arena.serve_configs(serve.config) {
             let key = self.resolve_name(entry.key);
+            let val_span = self.arena.expr_span(entry.value);
             match key.as_str() {
                 "prefill_workers" => {
-                    if let ExprKind::IntLiteral(v) = &entry.value.kind {
-                        _prefill_workers = *v;
-                        if *v < 1 {
+                    if let ExprKind::IntLiteral(v) = *self.arena.expr_kind(entry.value) {
+                        _prefill_workers = v;
+                        if v < 1 {
                             self.diagnostics.push(
                                 Diagnostic::error("prefill_workers must be >= 1")
-                                    .with_label(entry.value.span, "invalid worker count"),
+                                    .with_label(val_span, "invalid worker count"),
                             );
                         }
                     }
                 }
                 "decode_workers" => {
-                    if let ExprKind::IntLiteral(v) = &entry.value.kind {
-                        _decode_workers = *v;
-                        if *v < 1 {
+                    if let ExprKind::IntLiteral(v) = *self.arena.expr_kind(entry.value) {
+                        _decode_workers = v;
+                        if v < 1 {
                             self.diagnostics.push(
                                 Diagnostic::error("decode_workers must be >= 1")
-                                    .with_label(entry.value.span, "invalid worker count"),
+                                    .with_label(val_span, "invalid worker count"),
                             );
                         }
                     }
                 }
                 "kv_transfer" => {
-                    if let ExprKind::StringLiteral(s) = &entry.value.kind {
+                    if let ExprKind::StringLiteral(s) = *self.arena.expr_kind(entry.value) {
+                        let s = self.arena.str(s);
                         let valid = ["rdma", "nvlink", "tcp", "shared_mem", "auto"];
-                        if !valid.contains(&s.as_str()) {
+                        if !valid.contains(&s) {
                             self.diagnostics.push(
                                 Diagnostic::error(format!(
                                     "unknown kv_transfer backend '{}', expected one of: {}",
                                     s,
                                     valid.join(", ")
                                 ))
-                                .with_label(entry.value.span, "invalid backend"),
+                                .with_label(val_span, "invalid backend"),
                             );
                         }
-                        _kv_transfer = Some(s.clone());
+                        _kv_transfer = Some(s.to_owned());
                     }
                 }
                 "drain_timeout_ms" => {
-                    if let ExprKind::IntLiteral(v) = &entry.value.kind
-                        && *v < 0
+                    if let ExprKind::IntLiteral(v) = *self.arena.expr_kind(entry.value)
+                        && v < 0
                     {
                         self.diagnostics.push(
                             Diagnostic::error("drain_timeout_ms must be >= 0")
-                                .with_label(entry.value.span, "negative timeout"),
+                                .with_label(val_span, "negative timeout"),
                         );
                     }
                 }
-                _ => {} // other config entries validated elsewhere
+                _ => {}
             }
         }
     }
 
-    /// A `dataset` block declares the packing statistics of a corpus for
-    /// attention planning, and nothing else: code generation reads
-    /// `packing`, `max_sequence_length` (`max_seq_len`), `mean_doc_length`
-    /// and `doc_length_stddev` (`nsl-codegen`'s
-    /// `pca_activation::extract_dataset_packing`) and skips the block
-    /// otherwise. It opens no file and builds no loader.
-    ///
-    /// The checker used to accept eleven more fields that read as
-    /// instructions to a data pipeline (`source`, `format`, `transform`,
-    /// `filter`, `shuffle`, `max_samples`, `shuffle_buffer`,
-    /// `sequence_length`, `pack_separator`, `separator_token_id`,
-    /// `resume_from`) and even required `source`. Nothing consumed any of
-    /// them: a block naming a file that does not exist, with a filter that
-    /// rejects every sample, compiled and ran with no effect. Each is now
-    /// refused by name ([`unsupported_dataset_field`]).
     pub(crate) fn check_dataset_def(&mut self, ds: &DatasetDef) {
         self.declare_symbol(ds.name, Type::Unknown, ds.span, true, false);
 
-        self.check_assignable_expr(&ds.source, &Type::Str, "dataset name");
+        self.check_assignable_expr(ds.source, &Type::Str, "dataset name");
 
         let mut seen_fields = HashSet::new();
-        for entry in &ds.body {
+        for entry in self.arena.kvs(ds.body) {
             self.check_duplicate_key(&mut seen_fields, entry, "dataset field");
             let key = self.resolve_name(entry.key);
             match key.as_str() {
                 "packing" => {
-                    self.check_assignable_expr(&entry.value, &Type::Bool, &format!("dataset {key}"));
-                    self.check_dataset_literal(&entry.value, key.as_str(), "`true` or `false`");
+                    self.check_assignable_expr(entry.value, &Type::Bool, &format!("dataset {key}"));
+                    self.check_dataset_literal(entry.value, key.as_str(), "`true` or `false`");
                 }
-                // v9 M4: `mean_doc_length` / `doc_length_stddev` accept
-                // BOTH Int and Float literals. Real-corpus calibration
-                // tools naturally emit fractional averages (e.g. `384.7`);
-                // forcing users to hand-round was a papercut.
-                // pca_activation.rs::extract_dataset_packing rounds Float
-                // to u32 (nearest-even) — the storage stays u32.
-                //
-                // v9 L4: the length fields refuse a negative literal at
-                // semantic time. Negatives would silently wrap to a huge
-                // u32 downstream and misroute PCA planning.
                 "mean_doc_length" | "doc_length_stddev" => {
-                    self.check_int_or_float_expr(&entry.value, &format!("dataset {key}"));
-                    self.check_non_negative_literal(&entry.value, key.as_str());
-                    self.check_dataset_literal(&entry.value, key.as_str(), "a number");
+                    self.check_int_or_float_expr(entry.value, &format!("dataset {key}"));
+                    self.check_non_negative_literal(entry.value, key.as_str());
+                    self.check_dataset_literal(entry.value, key.as_str(), "a number");
                 }
                 "max_sequence_length" | "max_seq_len" => {
-                    self.check_assignable_expr(&entry.value, &Type::Int, &format!("dataset {key}"));
-                    self.check_non_negative_literal(&entry.value, key.as_str());
-                    self.check_dataset_literal(&entry.value, key.as_str(), "an integer");
+                    self.check_assignable_expr(entry.value, &Type::Int, &format!("dataset {key}"));
+                    self.check_non_negative_literal(entry.value, key.as_str());
+                    self.check_dataset_literal(entry.value, key.as_str(), "an integer");
                 }
                 other => {
-                    // Still type-check the value, so an undefined name in a
-                    // refused field is reported as well.
-                    match (&entry.value.kind, other) {
+                    match (*self.arena.expr_kind(entry.value), other) {
                         (ExprKind::Ident(_), "format") => {}
                         _ => {
-                            self.check_expr(&entry.value);
+                            self.check_expr(entry.value);
                         }
                     }
                     let message = match unsupported_dataset_field(other) {
@@ -967,24 +809,18 @@ impl<'a> TypeChecker<'a> {
         }
     }
 
-    /// The accepted `dataset` fields are read at compile time, and only as
-    /// literals (`pca_activation::extract_dataset_packing`). A name or an
-    /// expression type-checked and was then read as "not given":
-    /// `packing = use_packing` left packing off whatever the constant held.
-    /// A literal behind a unary minus is left to
-    /// `check_non_negative_literal`, which has already reported it.
-    fn check_dataset_literal(&mut self, expr: &Expr, field: &str, wanted: &str) {
+    fn check_dataset_literal(&mut self, expr: ExprId, field: &str, wanted: &str) {
         let literal = |kind: &ExprKind| {
             matches!(
                 kind,
                 ExprKind::BoolLiteral(_) | ExprKind::IntLiteral(_) | ExprKind::FloatLiteral(_)
             )
         };
-        let ok = match &expr.kind {
+        let ok = match *self.arena.expr_kind(expr) {
             ExprKind::UnaryOp { op: nsl_ast::operator::UnaryOp::Neg, operand } => {
-                literal(&operand.kind)
+                literal(self.arena.expr_kind(operand))
             }
-            kind => literal(kind),
+            ref kind => literal(kind),
         };
         if !ok {
             self.diagnostics.push(
@@ -992,7 +828,7 @@ impl<'a> TypeChecker<'a> {
                     "dataset {field} must be a literal ({wanted}): the block is read at \
                      compile time, and a name or an expression here would be ignored"
                 ))
-                .with_label(expr.span, "not a literal"),
+                .with_label(self.arena.expr_span(expr), "not a literal"),
             );
         }
     }
@@ -1012,7 +848,7 @@ impl<'a> TypeChecker<'a> {
         }
     }
 
-    fn check_assignable_expr(&mut self, expr: &Expr, expected: &Type, context: &str) {
+    fn check_assignable_expr(&mut self, expr: ExprId, expected: &Type, context: &str) {
         let ty = self.check_expr(expr);
         if !is_assignable(&ty, expected) {
             self.diagnostics.push(
@@ -1021,57 +857,37 @@ impl<'a> TypeChecker<'a> {
                     display_type(expected),
                     display_type(&ty)
                 ))
-                .with_label(expr.span, "wrong type"),
+                .with_label(self.arena.expr_span(expr), "wrong type"),
             );
         }
     }
 
-    /// v9 M4: type-check an expression that accepts BOTH Int and Float.
-    /// Used by PCA length-stat fields (`mean_doc_length`, `doc_length_stddev`)
-    /// where calibration tools may emit `384.7` instead of `385`.
-    /// The Int|Float union stays a semantic-time contract — codegen's
-    /// `pca_activation::extract_dataset_packing` rounds Float to u32.
-    fn check_int_or_float_expr(&mut self, expr: &Expr, context: &str) {
+    fn check_int_or_float_expr(&mut self, expr: ExprId, context: &str) {
         let ty = self.check_expr(expr);
-        // Accept either Int or Float. Int is `is_assignable(_, &Type::Int)`
-        // and Float is `is_assignable(_, &Type::Float)`; anything else fails.
         if !is_assignable(&ty, &Type::Int) && !is_assignable(&ty, &Type::Float) {
             self.diagnostics.push(
                 Diagnostic::error(format!(
                     "{context} must be int or float, got {}",
                     display_type(&ty)
                 ))
-                .with_label(expr.span, "wrong type"),
+                .with_label(self.arena.expr_span(expr), "wrong type"),
             );
         }
     }
 
-    /// v9 L4: refuse a negative literal at semantic time for fields that
-    /// must be non-negative (`sequence_length`, `max_sequence_length`,
-    /// `max_seq_len`, `mean_doc_length`, `doc_length_stddev`). Wraps to
-    /// a huge u32 downstream in `pca_activation::extract_dataset_packing`
-    /// without this check, silently misrouting PCA planning.
-    ///
-    /// Only pins syntactic negative literals — expression-derived negatives
-    /// (`sequence_length = -x`, `sequence_length = 0 - 5`) fall through
-    /// since expression-level constant folding is out of scope for a
-    /// semantic-checker level pin. Users writing `-100` get the error.
-    fn check_non_negative_literal(&mut self, expr: &Expr, field: &str) {
-        // Two shapes to catch: `IntLiteral(-N)` (lexer emits negative int)
-        // and `Unary(-, IntLiteral(N))` / `Unary(-, FloatLiteral(N))`
-        // (unary-minus over a positive literal — most common source form).
-        let negative = match &expr.kind {
-            ExprKind::IntLiteral(n) => *n < 0,
-            ExprKind::FloatLiteral(f) => f.is_sign_negative() && *f != 0.0,
+    fn check_non_negative_literal(&mut self, expr: ExprId, field: &str) {
+        let negative = match *self.arena.expr_kind(expr) {
+            ExprKind::IntLiteral(n) => n < 0,
+            ExprKind::FloatLiteral(f) => f.is_sign_negative() && f != 0.0,
             ExprKind::UnaryOp {
                 op: nsl_ast::operator::UnaryOp::Neg,
                 operand,
             } => matches!(
-                operand.kind,
+                *self.arena.expr_kind(operand),
                 ExprKind::IntLiteral(n) if n > 0
             ) || matches!(
-                &operand.kind,
-                ExprKind::FloatLiteral(f) if *f > 0.0
+                *self.arena.expr_kind(operand),
+                ExprKind::FloatLiteral(f) if f > 0.0
             ),
             _ => false,
         };
@@ -1080,7 +896,7 @@ impl<'a> TypeChecker<'a> {
                 Diagnostic::error(format!(
                     "dataset {field} must be non-negative"
                 ))
-                .with_label(expr.span, "negative value"),
+                .with_label(self.arena.expr_span(expr), "negative value"),
             );
         }
     }

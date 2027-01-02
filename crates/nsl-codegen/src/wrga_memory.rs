@@ -13,7 +13,7 @@
 
 use std::collections::{BTreeMap, BTreeSet, HashMap};
 
-use crate::wengert::{VarId, WengertList};
+use crate::wengert::{VarId, WengertTape};
 
 /// Physical slot index assigned to an activation.
 pub type SlotId = u32;
@@ -64,20 +64,20 @@ pub struct MemoryPlan {
 /// `extra_live_at_end` (e.g. loss, gradient outputs) are kept alive to the
 /// end so they aren't prematurely reused.
 fn compute_var_ranges(
-    list: &WengertList,
+    list: &WengertTape,
     interesting: &BTreeSet<VarId>,
     extra_live_at_end: &BTreeSet<VarId>,
 ) -> BTreeMap<VarId, (u32, u32)> {
     let last_pp = list.ops.len().saturating_sub(1) as u32;
     let mut births: HashMap<VarId, u32> = HashMap::new();
     let mut deaths: HashMap<VarId, u32> = HashMap::new();
-    for (pp, op) in list.ops.iter().enumerate() {
-        let pp = pp as u32;
+    for op in list.iter() {
+        let pp = op.idx as u32;
         if interesting.contains(&op.result) {
             births.entry(op.result).or_insert(pp);
             deaths.entry(op.result).or_insert(pp);
         }
-        for &inp in &op.inputs {
+        for &inp in op.inputs {
             if interesting.contains(&inp) {
                 let d = deaths.entry(inp).or_insert(pp);
                 if pp > *d {
@@ -116,7 +116,7 @@ pub type SizeHints = HashMap<VarId, u64>;
 /// For interval graphs (which a Wengert straight-line liveness graph is) this
 /// greedy policy is optimal: it produces the minimum number of slots.
 pub fn plan_memory(
-    list: &WengertList,
+    list: &WengertTape,
     activation_live: &BTreeSet<VarId>,
     sizes: &SizeHints,
     extra_live_at_end: &BTreeSet<VarId>,
@@ -205,7 +205,7 @@ pub fn plan_memory(
 /// reflects the underlying planner's estimate. Memory enforcement does not use
 /// this stat; it is reporting-only.
 pub fn plan_memory_with_pin(
-    list: &WengertList,
+    list: &WengertTape,
     activation_live: &BTreeSet<VarId>,
     sizes: &SizeHints,
     extra_live_at_end: &BTreeSet<VarId>,
@@ -255,18 +255,16 @@ mod tests {
     /// should share a single slot.
     #[test]
     fn chain_graph_shares_slot() {
-        let list = WengertList {
-            ops: vec![
+        let list = WengertTape::from_ops(
+            vec![
                 op(0, 0, PrimalOp::Input("x".into()), vec![]),
                 op(1, 1, PrimalOp::Relu, vec![0]),
                 op(2, 2, PrimalOp::Relu, vec![1]),
                 op(3, 3, PrimalOp::Relu, vec![2]),
                 op(4, 4, PrimalOp::Relu, vec![3]),
             ],
-            output: 4,
-            var_names: HashMap::new(),
-            var_types: HashMap::new(),
-        };
+            4,
+        );
         let live: BTreeSet<_> = [1u32, 2, 3, 4].iter().copied().collect();
         let plan = plan_memory(&list, &live, &HashMap::new(), &BTreeSet::new());
         // Classic interval-graph colouring: producer reads its input at the
@@ -282,17 +280,15 @@ mod tests {
     /// Two simultaneously-live intervals → two slots.
     #[test]
     fn branch_graph_needs_two_slots() {
-        let list = WengertList {
-            ops: vec![
+        let list = WengertTape::from_ops(
+            vec![
                 op(0, 0, PrimalOp::Input("x".into()), vec![]),
                 op(1, 1, PrimalOp::Relu, vec![0]),
                 op(2, 2, PrimalOp::Sigmoid, vec![0]),
                 op(3, 3, PrimalOp::Add, vec![1, 2]),
             ],
-            output: 3,
-            var_names: HashMap::new(),
-            var_types: HashMap::new(),
-        };
+            3,
+        );
         let live: BTreeSet<_> = [1u32, 2].iter().copied().collect();
         let plan = plan_memory(&list, &live, &HashMap::new(), &BTreeSet::new());
         assert_eq!(plan.stats.slots_used, 2);
@@ -300,16 +296,14 @@ mod tests {
 
     #[test]
     fn size_hints_set_peak_bytes() {
-        let list = WengertList {
-            ops: vec![
+        let list = WengertTape::from_ops(
+            vec![
                 op(0, 0, PrimalOp::Input("x".into()), vec![]),
                 op(1, 1, PrimalOp::Relu, vec![0]),
                 op(2, 2, PrimalOp::Relu, vec![1]),
             ],
-            output: 2,
-            var_names: HashMap::new(),
-            var_types: HashMap::new(),
-        };
+            2,
+        );
         let live: BTreeSet<_> = [1u32].iter().copied().collect();
         let mut sizes = HashMap::new();
         sizes.insert(1u32, 1024);
@@ -320,12 +314,10 @@ mod tests {
 
     #[test]
     fn empty_live_set_yields_empty_plan() {
-        let list = WengertList {
-            ops: vec![op(0, 0, PrimalOp::Input("x".into()), vec![])],
-            output: 0,
-            var_names: HashMap::new(),
-            var_types: HashMap::new(),
-        };
+        let list = WengertTape::from_ops(
+            vec![op(0, 0, PrimalOp::Input("x".into()), vec![])],
+            0,
+        );
         let plan = plan_memory(&list, &BTreeSet::new(), &HashMap::new(), &BTreeSet::new());
         assert_eq!(plan.stats.live_activations, 0);
         assert_eq!(plan.stats.slots_used, 0);

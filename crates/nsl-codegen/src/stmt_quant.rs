@@ -137,12 +137,18 @@ impl Compiler<'_> {
         };
 
         // 4. Build the quantized copy, descending into sub-models.
+        let exclude: Vec<String> = self
+            .arena
+            .strs(quant.exclude)
+            .iter()
+            .map(|&s| self.arena.str(s).to_string())
+            .collect();
         let new_ptr = self.emit_quantized_model_copy(
             builder,
             &model_type_name,
             source_val,
             "",
-            &quant.exclude,
+            &exclude,
             &codes,
             0,
         )?;

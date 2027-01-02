@@ -8,19 +8,26 @@
 //! visibility (`pub(crate)`) and `use` paths adjusted.
 
 pub(crate) mod autotune;
+pub(crate) mod bench;
 pub(crate) mod build;
+#[cfg(feature = "experimental-cep")]
 pub(crate) mod cep;
 pub(crate) mod check;
 pub(crate) mod convert;
+#[cfg(feature = "experimental-cpkd")]
 pub(crate) mod cpkd_design;
 pub(crate) mod env;
 pub(crate) mod fmt;
+pub(crate) mod guide;
 pub(crate) mod init;
 pub(crate) mod export;
+pub(crate) mod map;
 pub(crate) mod profile_merge;
 pub(crate) mod ptx_metadata;
 pub(crate) mod run;
+pub(crate) mod show;
 pub(crate) mod test;
+#[cfg(feature = "tokenizer-onig")]
 pub(crate) mod tokenize;
 
 /// Parse and validate `--wggo-prune-layers` and `--wggo-layer-prune-fraction`,

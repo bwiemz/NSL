@@ -18,9 +18,9 @@
 from nsl.nn.losses import cross_entropy
 
 model Blk:
-    norm_f: Tensor<[32], f32> = ones([32])
-    w_up: Tensor<[32, 64], f32> = randn([32, 64]) * 0.15
-    w_down: Tensor<[64, 32], f32> = randn([64, 32]) * 0.15
+    param norm_f: Tensor<[32], f32> = ones([32])
+    param w_up: Tensor<[32, 64], f32> = randn([32, 64]) * 0.15
+    param w_down: Tensor<[64, 32], f32> = randn([64, 32]) * 0.15
 
     fn forward(self, h: Tensor<[2, 64, 32], f32>) -> Tensor<[2, 64, 32], f32>:
         let n: Tensor<[2, 64, 32], f32> = rmsnorm(h, self.norm_f, 0.00001)
@@ -29,9 +29,9 @@ model Blk:
         return h + f
 
 model TinyLM:
-    embed: Tensor<[48, 32], f32> = randn([48, 32]) * 0.1
-    blocks: [Blk; 8] = Blk()
-    norm_out: Tensor<[32], f32> = ones([32])
+    param embed: Tensor<[48, 32], f32> = randn([48, 32]) * 0.1
+    param blocks: [Blk; 8] = Blk()
+    param norm_out: Tensor<[32], f32> = ones([32])
 
     fn forward_train(self, input_ids: Tensor) -> Tensor:
         let flat_ids = input_ids.reshape([128])

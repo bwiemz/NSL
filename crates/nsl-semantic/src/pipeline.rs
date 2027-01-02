@@ -2,7 +2,7 @@
 
 use nsl_ast::decl::Decorator;
 use nsl_ast::expr::ExprKind;
-use nsl_ast::Symbol;
+use nsl_ast::{AstArena, Symbol};
 use nsl_errors::Diagnostic;
 
 /// Configuration extracted from a validated `@pipeline` decorator.
@@ -18,6 +18,7 @@ pub struct PipelineDecoratorConfig {
 /// - `schedule` defaults to `"1f1b"`, valid values: `"1f1b"`, `"gpipe"`.
 /// - `checkpoint_stages` defaults to `true`.
 pub fn validate_pipeline_decorator(
+    arena: &AstArena,
     deco: &Decorator,
     resolve_sym: &dyn Fn(Symbol) -> String,
     diagnostics: &mut Vec<Diagnostic>,
@@ -26,14 +27,14 @@ pub fn validate_pipeline_decorator(
     let mut schedule = "1f1b".to_string();
     let mut checkpoint_stages = true;
 
-    if let Some(ref args) = deco.args {
-        for arg in args {
-            if let Some(ref name_sym) = arg.name {
-                let aname = resolve_sym(*name_sym);
+    if let Some(args) = deco.args {
+        for arg in arena.args(args) {
+            if let Some(name_sym) = arg.name {
+                let aname = resolve_sym(name_sym);
                 match aname.as_str() {
                     "stages" => {
-                        if let ExprKind::IntLiteral(n) = &arg.value.kind {
-                            if *n < 2 {
+                        if let ExprKind::IntLiteral(n) = *arena.expr_kind(arg.value) {
+                            if n < 2 {
                                 diagnostics.push(
                                     Diagnostic::error(
                                         "@pipeline: stages must be >= 2".to_string(),
@@ -41,7 +42,7 @@ pub fn validate_pipeline_decorator(
                                     .with_label(arg.span, "must be >= 2"),
                                 );
                             } else {
-                                num_stages = Some(*n as usize);
+                                num_stages = Some(n as usize);
                             }
                         } else {
                             diagnostics.push(
@@ -53,10 +54,11 @@ pub fn validate_pipeline_decorator(
                         }
                     }
                     "schedule" => {
-                        if let ExprKind::StringLiteral(s) = &arg.value.kind {
-                            match s.as_str() {
+                        if let ExprKind::StringLiteral(sid) = *arena.expr_kind(arg.value) {
+                            let s = arena.str(sid);
+                            match s {
                                 "1f1b" | "gpipe" => {
-                                    schedule = s.clone();
+                                    schedule = s.to_owned();
                                 }
                                 _ => {
                                     diagnostics.push(
@@ -78,8 +80,8 @@ pub fn validate_pipeline_decorator(
                         }
                     }
                     "checkpoint_stages" => {
-                        if let ExprKind::BoolLiteral(b) = &arg.value.kind {
-                            checkpoint_stages = *b;
+                        if let ExprKind::BoolLiteral(b) = *arena.expr_kind(arg.value) {
+                            checkpoint_stages = b;
                         } else {
                             diagnostics.push(
                                 Diagnostic::error(

@@ -6,18 +6,19 @@ impl<'a> TypeChecker<'a> {
     /// A `grad` target is one stored tensor. The backward finds its gradient
     /// by identity, so a computed tensor, which the block cannot name, got
     /// zeros; a list, tuple, model or number is no tensor and aborted.
-    fn check_grad_target(&mut self, target: &Expr, ty: &Type) {
+    fn check_grad_target(&mut self, target: ExprId, ty: &Type) {
         let mut expr = target;
-        while let ExprKind::Paren(inner) = &expr.kind {
+        while let ExprKind::Paren(inner) = *self.arena.expr_kind(expr) {
             expr = inner;
         }
-        let stored = match &expr.kind {
+        let stored = match *self.arena.expr_kind(expr) {
             ExprKind::Ident(_) | ExprKind::SelfRef => true,
             // A field or a dict entry. A tensor's attributes are not stored.
             ExprKind::MemberAccess { object, .. } => !self.is_tensor_node(object),
             // An element of a list, tuple or dict. Indexing a tensor copies.
             ExprKind::Subscript { object, index } => {
-                matches!(**index, SubscriptKind::Index(_)) && !self.is_tensor_node(object)
+                matches!(*self.arena.subscript(index), SubscriptKind::Index(_))
+                    && !self.is_tensor_node(object)
             }
             _ => false,
         };
@@ -37,26 +38,30 @@ impl<'a> TypeChecker<'a> {
             return;
         };
         self.diagnostics.push(
-            Diagnostic::error(problem).with_label(target.span, "not a tensor the block reads"),
+            Diagnostic::error(problem)
+                .with_label(self.arena.expr_span(target), "not a tensor the block reads"),
         );
     }
 
-    fn is_tensor_node(&self, expr: &Expr) -> bool {
-        self.type_map.get(&expr.id).is_some_and(Type::is_tensor)
+    fn is_tensor_node(&self, expr: ExprId) -> bool {
+        self.type_map
+            .get(&self.arena.expr_id(expr))
+            .is_some_and(Type::is_tensor)
     }
 
-    pub(crate) fn check_stmt(&mut self, stmt: &Stmt) {
-        match &stmt.kind {
+    pub(crate) fn check_stmt(&mut self, stmt: StmtId) {
+        let stmt_span = self.arena.stmt_span(stmt);
+        match *self.arena.stmt_kind(stmt) {
             StmtKind::VarDecl {
                 is_const,
                 pattern,
                 type_ann,
                 value,
-            } => self.check_var_decl(*is_const, pattern, type_ann.as_ref(), value.as_ref(), stmt.span),
-            StmtKind::FnDef(fn_def) => self.check_fn_def(fn_def),
-            StmtKind::ModelDef(model_def) => self.check_model_def(model_def),
-            StmtKind::StructDef(struct_def) => self.check_struct_def(struct_def),
-            StmtKind::EnumDef(enum_def) => self.check_enum_def(enum_def),
+            } => self.check_var_decl(is_const, pattern, type_ann, value, stmt_span),
+            StmtKind::FnDef(fn_def) => self.check_fn_def(&fn_def),
+            StmtKind::ModelDef(model_def) => self.check_model_def(&model_def),
+            StmtKind::StructDef(struct_def) => self.check_struct_def(&struct_def),
+            StmtKind::EnumDef(enum_def) => self.check_enum_def(&enum_def),
             StmtKind::If {
                 condition,
                 then_block,
@@ -64,13 +69,13 @@ impl<'a> TypeChecker<'a> {
                 else_block,
             } => {
                 self.check_expr(condition);
-                self.check_block(then_block, ScopeKind::Block);
-                for (cond, block) in elif_clauses {
+                self.check_block(&then_block, ScopeKind::Block);
+                for &(cond, block) in self.arena.elifs(elif_clauses).to_vec().iter() {
                     self.check_expr(cond);
-                    self.check_block(block, ScopeKind::Block);
+                    self.check_block(&block, ScopeKind::Block);
                 }
                 if let Some(else_block) = else_block {
-                    self.check_block(else_block, ScopeKind::Block);
+                    self.check_block(&else_block, ScopeKind::Block);
                 }
             }
             StmtKind::For {
@@ -79,21 +84,21 @@ impl<'a> TypeChecker<'a> {
                 body,
             } => {
                 let iter_ty = self.check_expr(iterable);
-                let elem_ty = self.iterated_type(&iter_ty, iterable.span);
+                let elem_ty = self.iterated_type(&iter_ty, self.arena.expr_span(iterable));
                 let scope = self.scopes.push_scope(self.current_scope, ScopeKind::Loop);
                 let prev = self.current_scope;
                 self.current_scope = scope;
                 self.declare_pattern(pattern, &elem_ty);
                 self.note_own_bindings();
                 self.note_retyping_by_loop(pattern);
-                for s in &body.stmts {
+                for &s in self.arena.stmts(body.stmts) {
                     self.check_stmt(s);
                 }
                 self.current_scope = prev;
             }
             StmtKind::While { condition, body } => {
                 self.check_expr(condition);
-                self.check_block(body, ScopeKind::Loop);
+                self.check_block(&body, ScopeKind::Loop);
             }
             StmtKind::WhileLet {
                 pattern,
@@ -111,40 +116,39 @@ impl<'a> TypeChecker<'a> {
                 self.declare_pattern(pattern, &inner_ty);
                 self.note_own_bindings();
                 self.note_retyping_by_loop(pattern);
-                for s in &body.stmts {
+                for &s in self.arena.stmts(body.stmts) {
                     self.check_stmt(s);
                 }
                 self.current_scope = prev;
             }
             StmtKind::Match { subject, arms } => {
                 let subject_ty = self.check_expr(subject);
-                for arm in arms {
+                let arms_raw: Vec<MatchArm> = self.arena.match_arms(arms).to_vec();
+                for arm in arms_raw {
                     let scope = self.scopes.push_scope(self.current_scope, ScopeKind::Block);
                     let prev = self.current_scope;
                     self.current_scope = scope;
-                    self.check_match_pattern(&arm.pattern, &subject_ty, false);
+                    self.check_match_pattern(arm.pattern, &subject_ty, false);
                     self.note_own_bindings();
-                    if let Some(guard) = &arm.guard {
+                    if let Some(guard) = arm.guard {
                         self.check_expr(guard);
                     }
-                    for s in &arm.body.stmts {
+                    for &s in self.arena.stmts(arm.body.stmts) {
                         self.check_stmt(s);
                     }
                     self.current_scope = prev;
                 }
             }
             StmtKind::Return(expr) => {
-                self.refuse_leaving_tape("return", false, stmt.span);
+                self.refuse_leaving_tape("return", false, stmt_span);
                 if self.leaves_train_block(false) {
-                    self.refuse_leaving_train_block("return", stmt.span);
+                    self.refuse_leaving_train_block("return", stmt_span);
                 } else if self.scopes.enclosing_function(self.current_scope).is_none() {
                     self.diagnostics.push(
                         Diagnostic::error("`return` outside of function")
-                            .with_label(stmt.span, "not inside a function"),
+                            .with_label(stmt_span, "not inside a function"),
                     );
                 }
-                // A bare `return` where a value is declared was a compiler
-                // crash.
                 if expr.is_none()
                     && let Some(declared) = &self.current_return_type
                     && !matches!(declared, Type::Void | Type::Optional(_) | Type::NoneType)
@@ -155,9 +159,10 @@ impl<'a> TypeChecker<'a> {
                         display_type(declared)
                     );
                     self.diagnostics
-                        .push(Diagnostic::error(message).with_label(stmt.span, "add the value"));
+                        .push(Diagnostic::error(message).with_label(stmt_span, "add the value"));
                 }
                 if let Some(expr) = expr {
+                    let expr_span = self.arena.expr_span(expr);
                     let mut ty = self.check_expr(expr);
                     let expected = self.current_return_type.clone();
                     if let Some(expected) = &expected {
@@ -171,17 +176,13 @@ impl<'a> TypeChecker<'a> {
                                 "return type mismatch: expected {}, got {}",
                                 display_type(expected), display_type(&ty)
                             ))
-                            .with_label(expr.span, "wrong type"),
+                            .with_label(expr_span, "wrong type"),
                         );
                     } else if matches!(expected, Some(Type::Void))
                         && ty != Type::Error
                         && let Some(function) =
                             self.scopes.enclosing_function(self.current_scope)
                     {
-                        // A method's caller reads the value by the declared
-                        // type too: with none, a tensor it returned was
-                        // printed as its address. `return self.reset()`
-                        // hands nothing back.
                         let what = match self.scopes.kind(function) {
                             ScopeKind::Function => Some("function"),
                             ScopeKind::Method if ty != Type::Void => Some("method"),
@@ -193,7 +194,7 @@ impl<'a> TypeChecker<'a> {
                                     "this {what} returns a value but declares no return type"
                                 ))
                                 .with_label(
-                                    expr.span,
+                                    expr_span,
                                     "add one to the signature, such as `-> Tensor`",
                                 ),
                             );
@@ -202,54 +203,88 @@ impl<'a> TypeChecker<'a> {
                 }
             }
             StmtKind::Break => {
-                self.refuse_leaving_tape("break", true, stmt.span);
+                self.refuse_leaving_tape("break", true, stmt_span);
                 if self.leaves_train_block(true) {
-                    self.refuse_leaving_train_block("break", stmt.span);
+                    self.refuse_leaving_train_block("break", stmt_span);
                 } else if !self.scopes.is_in_loop(self.current_scope) {
                     self.diagnostics.push(
                         Diagnostic::error("`break` outside of loop")
-                            .with_label(stmt.span, "not inside a loop"),
+                            .with_label(stmt_span, "not inside a loop"),
                     );
                 }
             }
             StmtKind::Continue => {
-                self.refuse_leaving_tape("continue", true, stmt.span);
+                self.refuse_leaving_tape("continue", true, stmt_span);
                 if self.leaves_train_block(true) {
-                    self.refuse_leaving_train_block("continue", stmt.span);
+                    self.refuse_leaving_train_block("continue", stmt_span);
                 } else if !self.scopes.is_in_loop(self.current_scope) {
                     self.diagnostics.push(
                         Diagnostic::error("`continue` outside of loop")
-                            .with_label(stmt.span, "not inside a loop"),
+                            .with_label(stmt_span, "not inside a loop"),
                     );
                 }
             }
             StmtKind::Assign { target, op, value } => {
                 let target_ty = self.check_expr(target);
                 let target_ty = self.tensor_element_target(target).unwrap_or(target_ty);
-                if let ExprKind::MemberAccess { object, member } = &target.kind
-                    && matches!(self.type_map.get(&object.id), Some(Type::Dict(..)))
+                let target_id = self.arena.expr_id(target);
+                let target_span = self.arena.expr_span(target);
+                let value_span = self.arena.expr_span(value);
+                if let ExprKind::MemberAccess { object, member } = *self.arena.expr_kind(target)
+                    && matches!(self.type_map.get(&self.arena.expr_id(object)), Some(Type::Dict(..)))
                 {
-                    self.rewrites.insert(target.id, crate::Rewrite::DictKey(*member));
+                    self.rewrites.insert(target_id, crate::Rewrite::DictKey(member));
                 }
                 let value_ty = self.check_expr(value);
 
-                // Check const violation
-                if let ExprKind::Ident(sym) = &target.kind
-                    && let Some((_sid, info)) = self.scopes.lookup(self.current_scope, *sym)
-                    && info.is_const
+                // Check const violation & immutable borrow mutation protection
+                if let ExprKind::Ident(sym) = *self.arena.expr_kind(target)
+                    && let Some((_sid, info)) = self.scopes.lookup(self.current_scope, sym)
                 {
-                    let name = self.resolve_name(*sym);
+                    if matches!(info.ty, Type::Borrow(_)) {
+                        let name = self.resolve_name(sym);
+                        self.diagnostics.push(
+                            Diagnostic::error(format!(
+                                "cannot mutate borrowed value `{name}` (`{}`)",
+                                display_type(&info.ty)
+                            ))
+                            .with_code("E0420")
+                            .with_rule("borrow.mutate_borrowed")
+                            .with_label(target_span, "borrowed `&T` is read-only")
+                            .with_suggestion(nsl_errors::Suggestion::new(
+                                target_span,
+                                format!("let {name}_owned = {name}.clone()"),
+                                "clone before mutating or take an owned parameter",
+                            )),
+                        );
+                    }
+                    if info.is_const {
+                        let name = self.resolve_name(sym);
+                        self.diagnostics.push(
+                            Diagnostic::error(format!(
+                                "cannot assign to `{name}`: declared as const"
+                            ))
+                            .with_label(target_span, "const binding")
+                            .with_label(info.def_span, "declared here"),
+                        );
+                    }
+                } else if let ExprKind::MemberAccess { object, .. } = *self.arena.expr_kind(target)
+                    && let Some(obj_ty) = self.type_map.get(&self.arena.expr_id(object))
+                    && matches!(obj_ty, Type::Borrow(_))
+                {
                     self.diagnostics.push(
                         Diagnostic::error(format!(
-                            "cannot assign to `{name}`: declared as const"
+                            "cannot mutate field through borrowed `{}`",
+                            display_type(obj_ty)
                         ))
-                        .with_label(target.span, "const binding")
-                        .with_label(info.def_span, "declared here"),
+                        .with_code("E0420")
+                        .with_rule("borrow.mutate_borrowed")
+                        .with_label(target_span, "borrowed `&T` is read-only"),
                     );
                 }
 
                 // Check type compatibility
-                if *op == AssignOp::Assign {
+                if op == AssignOp::Assign {
                     self.learn_element_type(target, &value_ty);
                     let value_ty = self.adapt_literal(value, value_ty, &target_ty);
                     if !is_assignable(&value_ty, &target_ty) && !target_ty.is_indeterminate() {
@@ -258,35 +293,33 @@ impl<'a> TypeChecker<'a> {
                                 "type mismatch in assignment: expected {}, got {}",
                                 display_type(&target_ty), display_type(&value_ty)
                             ))
-                            .with_label(value.span, "wrong type"),
+                            .with_label(value_span, "wrong type"),
                         );
                     }
                 } else {
-                    self.check_compound_assign(&target_ty, *op, &value_ty, value.span);
+                    self.check_compound_assign(&target_ty, op, &value_ty, value_span);
                 }
             }
-            StmtKind::Import(_) | StmtKind::FromImport(_) => {
-                // Already processed in collect_top_level_decls
-            }
+            StmtKind::Import(_) | StmtKind::FromImport(_) => {}
             StmtKind::Expr(expr) => {
                 self.check_expr(expr);
             }
-            StmtKind::Decorated { decorators, stmt } => {
-                // Validate @test decorator constraints
-                for deco in decorators {
-                    if deco.name.len() == 1 {
-                        let dname = self.interner.resolve(deco.name[0].0).unwrap_or("").to_string();
+            StmtKind::Decorated { decorators, stmt: inner_stmt } => {
+                let decos_raw: Vec<Decorator> = self.arena.decorators(decorators).to_vec();
+                let inner_id = self.arena.stmt_id(inner_stmt);
+                let inner_kind = *self.arena.stmt_kind(inner_stmt);
+                for deco in &decos_raw {
+                    let deco_syms = self.arena.symbols(deco.name);
+                    if deco_syms.len() == 1 {
+                        let dname = self.interner.resolve(deco_syms[0].0).unwrap_or("").to_string();
                         if dname == "test" {
-                            // @test must decorate a function
-                            if let StmtKind::FnDef(fn_def) = &stmt.kind {
-                                // @test functions must have no parameters
+                            if let StmtKind::FnDef(fn_def) = inner_kind {
                                 if !fn_def.params.is_empty() {
                                     self.diagnostics.push(
                                         Diagnostic::error("@test function must have no parameters")
                                             .with_label(fn_def.span, "has parameters"),
                                     );
                                 }
-                                // @test functions must have no return type
                                 if fn_def.return_type.is_some() {
                                     self.diagnostics.push(
                                         Diagnostic::error("@test function must not have a return type")
@@ -306,6 +339,7 @@ impl<'a> TypeChecker<'a> {
                                 self.interner.resolve(s.0).unwrap_or("").to_string()
                             };
                             crate::quant_requests::validate_quantize_decorator(
+                                self.arena,
                                 deco,
                                 &resolve,
                                 &mut self.diagnostics,
@@ -317,6 +351,7 @@ impl<'a> TypeChecker<'a> {
                                 self.interner.resolve(s.0).unwrap_or("").to_string()
                             };
                             crate::fp8::validate_fp8_compute_decorator(
+                                self.arena,
                                 deco,
                                 &resolve,
                                 &mut self.diagnostics,
@@ -324,10 +359,8 @@ impl<'a> TypeChecker<'a> {
                         }
 
                         if dname == "fuse" {
-                            match &stmt.kind {
-                                StmtKind::FnDef(_) => {
-                                    // Valid target — further validation in codegen
-                                }
+                            match inner_kind {
+                                StmtKind::FnDef(_) => {}
                                 StmtKind::KernelDef(_) => {
                                     self.diagnostics.push(
                                         Diagnostic::error("@fuse cannot be applied to kernel blocks (kernel blocks are already single PTX kernels)")
@@ -349,27 +382,26 @@ impl<'a> TypeChecker<'a> {
                             }
                         }
 
-                        // Dev Tools Phase 5: @inspect decorator validation
                         if dname == "inspect" {
                             let resolve = |s: nsl_ast::Symbol| -> String {
                                 self.interner.resolve(s.0).unwrap_or("").to_string()
                             };
                             crate::inspect::validate_inspect_decorator(
+                                self.arena,
                                 deco,
                                 &resolve,
                                 &mut self.diagnostics,
                             );
                         }
 
-                        // CFIE: @cfie decorator validation.  Only serve
-                        // blocks consume it (codegen gates on ServeBlock
-                        // too) — anywhere else it would be a silent no-op.
+                        #[cfg(feature = "experimental-cfie")]
                         if dname == "cfie" {
-                            if matches!(stmt.kind, StmtKind::ServeBlock(_)) {
+                            if matches!(inner_kind, StmtKind::ServeBlock(_)) {
                                 let resolve = |s: nsl_ast::Symbol| -> String {
                                     self.interner.resolve(s.0).unwrap_or("").to_string()
                                 };
                                 crate::cfie::validate_cfie_decorator(
+                                    self.arena,
                                     deco,
                                     &resolve,
                                     &mut self.diagnostics,
@@ -384,14 +416,7 @@ impl<'a> TypeChecker<'a> {
                             }
                         }
 
-                        // CPDT: @cpdt decorator validation. Phase 1 requires
-                        // exactly one @cpdt decorator per program; a second
-                        // occurrence emits a diagnostic error referencing
-                        // both spans. Only the FIRST decorator runs through
-                        // validate_cpdt_decorator — running it on the
-                        // duplicate would produce noise alongside the
-                        // single-instance error. See
-                        // docs/superpowers/specs/2026-04-20-cpdt-weight-aware-opt-out-design.md.
+                        #[cfg(feature = "experimental-cpdt")]
                         if dname == "cpdt" {
                             if let Some(prev_span) = self.cpdt_decorator_span {
                                 self.diagnostics.push(
@@ -407,6 +432,7 @@ impl<'a> TypeChecker<'a> {
                                     self.interner.resolve(s.0).unwrap_or("").to_string()
                                 };
                                 crate::cpdt::validate_cpdt_decorator(
+                                    self.arena,
                                     deco,
                                     &resolve,
                                     &mut self.diagnostics,
@@ -414,67 +440,43 @@ impl<'a> TypeChecker<'a> {
                             }
                         }
 
-                        // CEP: @cep_prune / @cep_search decorator validation
+                        #[cfg(feature = "experimental-cep")]
                         if dname == "cep_prune" {
                             let resolve = |s: nsl_ast::Symbol| -> String {
                                 self.interner.resolve(s.0).unwrap_or("").to_string()
                             };
                             crate::cep::validate_cep_prune_decorator(
+                                self.arena,
                                 deco,
                                 &resolve,
                                 &mut self.diagnostics,
                             );
                         }
+                        #[cfg(feature = "experimental-cep")]
                         if dname == "cep_search" {
                             let resolve = |s: nsl_ast::Symbol| -> String {
                                 self.interner.resolve(s.0).unwrap_or("").to_string()
                             };
                             crate::cep::validate_cep_search_decorator(
+                                self.arena,
                                 deco,
                                 &resolve,
                                 &mut self.diagnostics,
                             );
                         }
 
-                        // CSHA: @csha decorator validation.
-                        //
-                        // Sprint 2 (paper §6.2 binding fix): the validator
-                        // returns a `CshaConfig` describing the per-model
-                        // `level=`, `target=`, and `disable=` requests. Before
-                        // Sprint 2 the result was dropped on the floor, so
-                        // `@csha(disable=true)` parsed cleanly but had zero
-                        // codegen effect. Now we capture it keyed by the
-                        // decorated model's name (or the LHS binding name for
-                        // `@csha let m = SomeModel()`), and the CLI forwards
-                        // the side-table into `CompileOptions.csha_configs`
-                        // so the CSHA hook in `nsl-codegen/src/stmt.rs` can
-                        // look it up by `model_type_name` and:
-                        //   * `disabled=true`  -> skip the CSHA pipeline.
-                        //   * `level=Some(L)`  -> clamp the planner's mode.
-                        //   * `target=Some(T)` -> override the planner target.
+                        #[cfg(feature = "experimental-csha")]
                         if dname == "csha" {
                             let resolve = |s: nsl_ast::Symbol| -> String {
                                 self.interner.resolve(s.0).unwrap_or("").to_string()
                             };
                             if let Some(cfg) = crate::csha::validate_csha_decorator(
+                                self.arena,
                                 deco,
                                 &resolve,
                                 &mut self.diagnostics,
                             ) {
-                                // Resolve the model-or-binding name we want
-                                // to key the config by. Two shapes are
-                                // supported:
-                                //   1. `@csha(...) model Foo: ...`
-                                //   2. `@csha(...) let m = SomeModel()`
-                                // Case 2 keys by the LHS binding name (e.g.
-                                // "m") which is what the codegen hook will
-                                // see as `model_type_name` only when the
-                                // semantic type maps `m` back to its struct.
-                                // To keep this side-table useful in both
-                                // cases we record whichever name we can
-                                // recover here, and codegen does a HashMap
-                                // lookup either way.
-                                let model_name: Option<String> = match &stmt.kind {
+                                let model_name: Option<String> = match inner_kind {
                                     StmtKind::ModelDef(model_def) => Some(
                                         self.interner
                                             .resolve(model_def.name.0)
@@ -483,7 +485,7 @@ impl<'a> TypeChecker<'a> {
                                     ),
                                     StmtKind::VarDecl { pattern, .. } => {
                                         if let nsl_ast::pattern::PatternKind::Ident(sym)
-                                            = &pattern.kind
+                                            = *self.arena.pattern_kind(pattern)
                                         {
                                             Some(
                                                 self.interner
@@ -502,21 +504,15 @@ impl<'a> TypeChecker<'a> {
                                 {
                                     self.csha_configs.push((name, cfg));
                                 }
-                                // Silently drop on non-model / non-binding
-                                // targets: the validator already accepted the
-                                // decorator on a syntactically valid form,
-                                // and the existing per-target diagnostics
-                                // (e.g. "@csha can only be applied to a
-                                // model") would be a follow-up to add.
                             }
                         }
 
-                        // CFTP: @fase and @pca decorator validation
                         if dname == "fase" {
                             let resolve = |s: nsl_ast::Symbol| -> String {
                                 self.interner.resolve(s.0).unwrap_or("").to_string()
                             };
                             crate::cftp::validate_fase_decorator(
+                                self.arena,
                                 deco,
                                 &resolve,
                                 &mut self.diagnostics,
@@ -527,6 +523,7 @@ impl<'a> TypeChecker<'a> {
                                 self.interner.resolve(s.0).unwrap_or("").to_string()
                             };
                             if let Some(cfg) = crate::cftp::validate_pca_decorator(
+                                self.arena,
                                 deco,
                                 &resolve,
                                 &mut self.diagnostics,
@@ -534,23 +531,8 @@ impl<'a> TypeChecker<'a> {
                                 self.pca_configs.push(cfg);
                             }
                         }
-                        // CFTP §4.4 G3: @fused_lm_ce decorator validation.
-                        // Validated configs are captured so codegen can
-                        // later substitute composite cross_entropy with the
-                        // fused linear-CE kernel. Sprint 2 (PR #226 follow-on)
-                        // wires only the decorator collection + plumbing; the
-                        // lowering-site auto-substitution is deferred to
-                        // Sprint 2.5 (see docs/superpowers/specs/2026-04-20-cftp-v2-followon.md
-                        // and the deferral note in
-                        // crates/nsl-codegen/src/wengert_lower.rs near
-                        // PrimalOp::CrossEntropyLoss).
-                        //
-                        // Enforces the design rule that @fused_lm_ce attaches
-                        // only to a `train` block — applying it elsewhere
-                        // produces a noise-free single error (matches the
-                        // pattern used by @freeze / @adapter above).
                         if dname == "fused_lm_ce" {
-                            if !matches!(&stmt.kind, StmtKind::TrainBlock(_)) {
+                            if !matches!(inner_kind, StmtKind::TrainBlock(_)) {
                                 self.diagnostics.push(
                                     Diagnostic::error(
                                         "@fused_lm_ce may only be applied to a `train` block"
@@ -561,14 +543,8 @@ impl<'a> TypeChecker<'a> {
                             } else if self
                                 .fused_ce_configs
                                 .iter()
-                                .any(|c| c.train_block_stmt_id == stmt.id)
+                                .any(|c| c.train_block_stmt_id == inner_id)
                             {
-                                // CFTP v10 (item 3): multiple `@fused_lm_ce` decorators on
-                                // the SAME train block are still ambiguous — the two
-                                // decorators would fight over one dispatch slot with no
-                                // way to pick.  Reject only the same-block duplicate; a
-                                // second decorator on a DIFFERENT train block is now
-                                // legal because codegen keys dispatch by `stmt.id`.
                                 self.diagnostics.push(
                                     Diagnostic::error(
                                         "@fused_lm_ce: at most one decorator per `train` \
@@ -582,24 +558,20 @@ impl<'a> TypeChecker<'a> {
                                     self.interner.resolve(s.0).unwrap_or("").to_string()
                                 };
                                 if let Some(mut cfg) = crate::cftp::validate_fused_ce_decorator(
+                                    self.arena,
                                     deco,
                                     &resolve,
                                     &mut self.diagnostics,
                                 ) {
-                                    // CFTP v10 (item 3): tag with the enclosing train
-                                    // block's Stmt id.  The validator wrote NodeId::dummy();
-                                    // codegen dispatches by this id.
-                                    cfg.train_block_stmt_id = stmt.id;
+                                    cfg.train_block_stmt_id = inner_id;
                                     self.fused_ce_configs.push(cfg);
                                 }
                             }
                         }
 
-                        // CPKD: @fused_kl_ce attaches only to a `distill`
-                        // block (mirrors the @fused_lm_ce/train gating above,
-                        // including the same-block-duplicate refusal).
+                        #[cfg(feature = "experimental-cpkd")]
                         if dname == "fused_kl_ce" {
-                            if !matches!(&stmt.kind, StmtKind::DistillBlock(_)) {
+                            if !matches!(inner_kind, StmtKind::DistillBlock(_)) {
                                 self.diagnostics.push(
                                     Diagnostic::error(
                                         "@fused_kl_ce may only be applied to a `distill` block"
@@ -610,7 +582,7 @@ impl<'a> TypeChecker<'a> {
                             } else if self
                                 .fused_kl_ce_configs
                                 .iter()
-                                .any(|c| c.distill_block_stmt_id == stmt.id)
+                                .any(|c| c.distill_block_stmt_id == inner_id)
                             {
                                 self.diagnostics.push(
                                     Diagnostic::error(
@@ -621,30 +593,33 @@ impl<'a> TypeChecker<'a> {
                                     .with_label(deco.span, "duplicate @fused_kl_ce decorator"),
                                 );
                             } else {
-                                let resolve = |s: nsl_ast::Symbol| -> String {
-                                    self.interner.resolve(s.0).unwrap_or("").to_string()
-                                };
-                                if let Some(mut cfg) =
-                                    crate::cpkd::validate_fused_kl_ce_decorator(
-                                        deco,
-                                        &resolve,
-                                        &mut self.diagnostics,
-                                    )
+                                #[cfg(feature = "experimental-cpkd")]
                                 {
-                                    cfg.distill_block_stmt_id = stmt.id;
-                                    self.fused_kl_ce_configs.push(cfg);
+                                    let resolve = |s: nsl_ast::Symbol| -> String {
+                                        self.interner.resolve(s.0).unwrap_or("").to_string()
+                                    };
+                                    if let Some(mut cfg) =
+                                        crate::cpkd::validate_fused_kl_ce_decorator(
+                                            self.arena,
+                                            deco,
+                                            &resolve,
+                                            &mut self.diagnostics,
+                                        )
+                                    {
+                                        cfg.distill_block_stmt_id = inner_id;
+                                        self.fused_kl_ce_configs.push(cfg);
+                                    }
                                 }
                             }
                         }
 
-                        // WRGA: @wrga / @freeze / @adapter decorator validation.
-                        // Validated configs are captured so codegen's
-                        // `wrga::run` driver can consume them later.
+                        #[cfg(feature = "experimental-wrga")]
                         if dname == "wrga" {
                             let resolve = |s: nsl_ast::Symbol| -> String {
                                 self.interner.resolve(s.0).unwrap_or("").to_string()
                             };
                             if let Some(cfg) = crate::wrga::validate_wrga_decorator(
+                                self.arena,
                                 deco,
                                 &resolve,
                                 &mut self.diagnostics,
@@ -652,8 +627,9 @@ impl<'a> TypeChecker<'a> {
                                 self.wrga_configs.push(cfg);
                             }
                         }
+                        #[cfg(feature = "experimental-wrga")]
                         if dname == "freeze" {
-                            if !is_model_target(&stmt.kind) {
+                            if !is_model_target(self.arena, &inner_kind) {
                                 self.diagnostics.push(
                                     Diagnostic::error("@freeze can only be applied to a model (or a let-binding whose RHS is a model)")
                                         .with_label(deco.span, "invalid @freeze target"),
@@ -663,26 +639,26 @@ impl<'a> TypeChecker<'a> {
                                     self.interner.resolve(s.0).unwrap_or("").to_string()
                                 };
                                 let mut cfg = crate::wrga::validate_freeze_decorator(
+                                    self.arena,
                                     deco,
                                     &resolve,
                                     &mut self.diagnostics,
                                 );
-                                // Scope the patterns to what the decorator
-                                // sits on, so a freeze on one model cannot
-                                // reach another model's same-named weights.
-                                cfg.target = match &stmt.kind {
+                                cfg.target = match inner_kind {
                                     StmtKind::ModelDef(md) => {
                                         Some(crate::wrga::FreezeTarget::Model(resolve(md.name)))
                                     }
-                                    StmtKind::VarDecl { pattern, .. } => match &pattern.kind {
-                                        nsl_ast::pattern::PatternKind::Ident(sym) => {
-                                            Some(crate::wrga::FreezeTarget::Binding {
-                                                name: resolve(*sym),
-                                                stmt: stmt.id,
-                                            })
+                                    StmtKind::VarDecl { pattern, .. } => {
+                                        match *self.arena.pattern_kind(pattern) {
+                                            nsl_ast::pattern::PatternKind::Ident(sym) => {
+                                                Some(crate::wrga::FreezeTarget::Binding {
+                                                    name: resolve(sym),
+                                                    stmt: inner_id,
+                                                })
+                                            }
+                                            _ => None,
                                         }
-                                        _ => None,
-                                    },
+                                    }
                                     _ => None,
                                 };
                                 if cfg.target.is_none() {
@@ -697,8 +673,9 @@ impl<'a> TypeChecker<'a> {
                                 self.freeze_configs.push(cfg);
                             }
                         }
+                        #[cfg(feature = "experimental-wrga")]
                         if dname == "adapter" {
-                            if !is_model_target(&stmt.kind) {
+                            if !is_model_target(self.arena, &inner_kind) {
                                 self.diagnostics.push(
                                     Diagnostic::error("@adapter can only be applied to a model (or a let-binding whose RHS is a model)")
                                         .with_label(deco.span, "invalid @adapter target"),
@@ -708,6 +685,7 @@ impl<'a> TypeChecker<'a> {
                                     self.interner.resolve(s.0).unwrap_or("").to_string()
                                 };
                                 if let Some(cfg) = crate::wrga::validate_adapter_decorator(
+                                    self.arena,
                                     deco,
                                     &resolve,
                                     &mut self.diagnostics,
@@ -717,7 +695,6 @@ impl<'a> TypeChecker<'a> {
                             }
                         }
 
-                        // M39: @vmap decorator validation
                         if dname == "vmap" {
                             let resolve = |s: nsl_ast::Symbol| -> String {
                                 self.interner
@@ -726,60 +703,29 @@ impl<'a> TypeChecker<'a> {
                                     .to_string()
                             };
                             crate::vmap::validate_vmap_decorator(
+                                self.arena,
                                 deco,
                                 &resolve,
                                 &mut self.diagnostics,
                             );
                         }
 
-                        // M46: @deterministic — register with effect checker for validation
                         if dname == "deterministic"
-                            && let StmtKind::FnDef(fn_def) = &stmt.kind
+                            && let StmtKind::FnDef(fn_def) = inner_kind
                         {
                             let fn_name = self.interner.resolve(fn_def.name.0).unwrap_or("?").to_string();
                             self.effect_checker.mark_deterministic(&fn_name);
                         }
 
-                        // M51: @pure — register with effect checker for validation
                         if dname == "pure"
-                            && let StmtKind::FnDef(fn_def) = &stmt.kind
+                            && let StmtKind::FnDef(fn_def) = inner_kind
                         {
                             let fn_name = self.interner.resolve(fn_def.name.0).unwrap_or("?").to_string();
                             self.effect_checker.mark_pure(&fn_name);
                         }
 
-                        // M51 + cycle-10 §5.3 (Task 3): @checkpoint —
-                        // register with effect checker (requires @pure)
-                        // and parse the optional `policy=...` kwarg.
-                        //
-                        // - Bare `@checkpoint`            → R0 deprecation
-                        //                                   warning (Path B
-                        //                                   per T3); treated
-                        //                                   as policy="none"
-                        //                                   (M14 tape
-                        //                                   fallback).
-                        // - `policy="full"`               → semantic policy
-                        //                                   = Full + tape
-                        //                                   fallback marker.
-                        // - `policy="none"`               → tape fallback
-                        //                                   marker only.
-                        // - `policy="selective"`          → ERROR (the
-                        //                                   recompute policy
-                        //                                   of a train block
-                        //                                   is chosen with
-                        //                                   --checkpoint-
-                        //                                   selective).
-                        // - `policy="selective_postnorm"` → ERROR (reserved
-                        //   `policy="custom"`               for §5.3 v2/v3).
-                        // - any other value               → ERROR (valid-list
-                        //                                   diagnostic).
-                        //
-                        // Only a top-level function is a target. On a model
-                        // the decorator used to be accepted with any
-                        // arguments and do nothing (model methods are
-                        // refused in `checker/model.rs`).
                         if dname == "checkpoint"
-                            && matches!(&stmt.kind, StmtKind::ModelDef(_))
+                            && matches!(inner_kind, StmtKind::ModelDef(_))
                         {
                             self.diagnostics.push(
                                 Diagnostic::error(
@@ -789,18 +735,17 @@ impl<'a> TypeChecker<'a> {
                             );
                         }
                         if dname == "checkpoint"
-                            && let StmtKind::FnDef(fn_def) = &stmt.kind
+                            && let StmtKind::FnDef(fn_def) = inner_kind
                         {
                             let fn_name = self.interner.resolve(fn_def.name.0).unwrap_or("?").to_string();
 
-                            // Walk deco.args for the optional `policy=` kwarg.
                             let mut explicit_policy: Option<&str> = None;
                             let mut policy_arg_span: Option<nsl_ast::Span> = None;
                             let mut had_args = false;
-                            if let Some(ref args) = deco.args {
-                                for arg in args {
+                            if let Some(args) = deco.args {
+                                for arg in self.arena.args(args) {
                                     had_args = true;
-                                    let Some(ref name_sym) = arg.name else {
+                                    let Some(name_sym) = arg.name else {
                                         self.diagnostics.push(
                                             Diagnostic::error(
                                                 "@checkpoint: positional arguments are not allowed".to_string(),
@@ -819,9 +764,10 @@ impl<'a> TypeChecker<'a> {
                                         );
                                         continue;
                                     }
-                                    match &arg.value.kind {
+                                    match *self.arena.expr_kind(arg.value) {
                                         ExprKind::StringLiteral(s) => {
-                                            explicit_policy = Some(match s.as_str() {
+                                            let s = self.arena.str(s);
+                                            explicit_policy = Some(match s {
                                                 "full" => "full",
                                                 "none" => "none",
                                                 "selective" => "selective",
@@ -829,7 +775,6 @@ impl<'a> TypeChecker<'a> {
                                                 "custom" => "custom",
                                                 _ => "__invalid__",
                                             });
-                                            // Stash the originally-typed string for diagnostics.
                                             if explicit_policy == Some("__invalid__") {
                                                 self.diagnostics.push(
                                                     Diagnostic::error(format!(
@@ -861,18 +806,9 @@ impl<'a> TypeChecker<'a> {
                                     );
                                 }
                                 Some("none") => {
-                                    // M14 tape fallback continues; no codegen-side policy.
                                     self.effect_checker.mark_checkpointed(&fn_name);
                                 }
                                 Some("selective") => {
-                                    // Refused. The selective recompute
-                                    // policy belongs to a whole train
-                                    // block, and a decorator on one
-                                    // function cannot scope it: accepted
-                                    // here, it switched the policy on for
-                                    // every train block of the program,
-                                    // including when the step never called
-                                    // the decorated function.
                                     self.diagnostics.push(
                                         Diagnostic::error(
                                             "@checkpoint(policy=\"selective\") is not supported: the selective recompute policy applies to a whole train block and cannot be chosen per function. Pass --checkpoint-blocks --checkpoint-selective instead".to_string(),
@@ -896,15 +832,9 @@ impl<'a> TypeChecker<'a> {
                                         .with_label(policy_arg_span.unwrap_or(deco.span), "reserved policy")
                                     );
                                 }
-                                Some("__invalid__") => {
-                                    // Diagnostic already pushed above.
-                                }
+                                Some("__invalid__") => {}
                                 Some(_) => unreachable!(),
                                 None => {
-                                    // No `policy=` kwarg present (had_args may be true if
-                                    // other kwargs were tried — those already errored).
-                                    // Bare `@checkpoint` (no args at all) → R0 deprecation
-                                    // warning (once per source file) + treat as policy="none".
                                     if !had_args {
                                         let file_id = deco.span.file_id;
                                         if self.effect_checker.emitted_checkpoint_deprecation.insert(file_id) {
@@ -917,8 +847,6 @@ impl<'a> TypeChecker<'a> {
                                         }
                                         self.effect_checker.mark_checkpointed(&fn_name);
                                     } else {
-                                        // had_args true but no valid policy= seen — caller
-                                        // already got an error per-arg. Still mark for R4.
                                         self.effect_checker.mark_checkpointed(&fn_name);
                                     }
                                 }
@@ -926,15 +854,14 @@ impl<'a> TypeChecker<'a> {
                         }
 
                         if dname == "flash_attention" {
-                            match &stmt.kind {
+                            match inner_kind {
                                 StmtKind::FnDef(_) => {
-                                    // Valid target — validate optional args
-                                    if let Some(ref args) = deco.args {
-                                        for arg in args {
-                                            if let Some(ref name_sym) = arg.name {
+                                    if let Some(args) = deco.args {
+                                        for arg in self.arena.args(args) {
+                                            if let Some(name_sym) = arg.name {
                                                 let aname = self.interner.resolve(name_sym.0).unwrap_or("").to_string();
                                                 if aname == "causal" {
-                                                    if !matches!(arg.value.kind, ExprKind::BoolLiteral(_)) {
+                                                    if !matches!(*self.arena.expr_kind(arg.value), ExprKind::BoolLiteral(_)) {
                                                         self.diagnostics.push(
                                                             Diagnostic::error("@flash_attention 'causal' argument must be a bool literal")
                                                                 .with_label(arg.span, "expected bool")
@@ -959,27 +886,27 @@ impl<'a> TypeChecker<'a> {
                             }
                         }
 
+                        let has_flash_deco = decos_raw.iter().any(|d| {
+                            let syms = self.arena.symbols(d.name);
+                            syms.len() == 1 && self.interner.resolve(syms[0].0).unwrap_or("") == "flash_attention"
+                        });
+
                         if dname == "gqa" {
-                            // @gqa requires @flash_attention on the same function
-                            let has_flash = decorators.iter().any(|d| {
-                                d.name.len() == 1 && self.interner.resolve(d.name[0].0).unwrap_or("") == "flash_attention"
-                            });
-                            if !has_flash {
+                            if !has_flash_deco {
                                 self.diagnostics.push(
                                     Diagnostic::error("@gqa requires @flash_attention on the same function")
                                         .with_label(deco.span, "missing @flash_attention")
                                 );
                             }
-                            // Validate required 'groups' arg
-                            if let Some(ref args) = deco.args {
+                            if let Some(args) = deco.args {
                                 let mut found_groups = false;
-                                for arg in args {
-                                    if let Some(ref name_sym) = arg.name {
+                                for arg in self.arena.args(args) {
+                                    if let Some(name_sym) = arg.name {
                                         let aname = self.interner.resolve(name_sym.0).unwrap_or("").to_string();
                                         if aname == "groups" {
                                             found_groups = true;
-                                            if let ExprKind::IntLiteral(n) = &arg.value.kind {
-                                                if *n <= 0 {
+                                            if let ExprKind::IntLiteral(n) = *self.arena.expr_kind(arg.value) {
+                                                if n <= 0 {
                                                     self.diagnostics.push(
                                                         Diagnostic::error("@gqa 'groups' must be a positive integer")
                                                             .with_label(arg.span, "must be > 0")
@@ -1014,36 +941,19 @@ impl<'a> TypeChecker<'a> {
                         }
 
                         if dname == "attention_sink" {
-                            // Sprint 2 cycle-4 (paper §4.3 attention sinks):
-                            // companion decorator on an @flash_attention fn.
-                            // v0 API surface: extracts `tokens=N` (positive
-                            // integer literal) into `FlashAttentionConfig::
-                            // num_sink_tokens`. The SMEM-layout codegen that
-                            // actually pins the first N tokens is DEFERRED to
-                            // a future sprint — until then, the field is
-                            // wired through the pipeline but the kernel does
-                            // not emit any sink-specific PTX.
-                            //
-                            // Mirrors @paged_kv 'block_size' arg validation:
-                            //   - companion-required on @flash_attention,
-                            //   - unknown args rejected,
-                            //   - 'tokens' must be a positive integer literal.
-                            let has_flash = decorators.iter().any(|d| {
-                                d.name.len() == 1 && self.interner.resolve(d.name[0].0).unwrap_or("") == "flash_attention"
-                            });
-                            if !has_flash {
+                            if !has_flash_deco {
                                 self.diagnostics.push(
                                     Diagnostic::error("@attention_sink requires @flash_attention on the same function")
                                         .with_label(deco.span, "missing @flash_attention")
                                 );
                             }
-                            if let Some(ref args) = deco.args {
-                                for arg in args {
-                                    if let Some(ref name_sym) = arg.name {
+                            if let Some(args) = deco.args {
+                                for arg in self.arena.args(args) {
+                                    if let Some(name_sym) = arg.name {
                                         let aname = self.interner.resolve(name_sym.0).unwrap_or("").to_string();
                                         if aname == "tokens" {
-                                            if let ExprKind::IntLiteral(n) = &arg.value.kind {
-                                                if *n <= 0 {
+                                            if let ExprKind::IntLiteral(n) = *self.arena.expr_kind(arg.value) {
+                                                if n <= 0 {
                                                     self.diagnostics.push(
                                                         Diagnostic::error("@attention_sink 'tokens' must be a positive integer")
                                                             .with_label(arg.span, "must be > 0")
@@ -1067,33 +977,26 @@ impl<'a> TypeChecker<'a> {
                         }
 
                         if dname == "autotune" {
-                            match &stmt.kind {
+                            match inner_kind {
                                 StmtKind::KernelDef(_) => {
-                                    // Valid target — validate args are lists of integers
-                                    if let Some(ref args) = deco.args {
-                                        for arg in args {
-                                            if let Some(ref name_sym) = arg.name {
+                                    if let Some(args) = deco.args {
+                                        for arg in self.arena.args(args) {
+                                            if let Some(name_sym) = arg.name {
                                                 let _aname = self.interner.resolve(name_sym.0).unwrap_or("").to_string();
-                                                // Each arg value must be a list literal of integers
-                                                match &arg.value.kind {
+                                                match *self.arena.expr_kind(arg.value) {
                                                     ExprKind::ListLiteral(items) => {
-                                                        // An EMPTY list is not a tuning range. Downstream,
-                                                        // `autotune::select_middle_values` asserts on it (its
-                                                        // doc even claimed "semantic checker prevents this",
-                                                        // which was not true), so `@autotune(block_size=[])`
-                                                        // aborted the compiler with a panic instead of
-                                                        // reporting a source error.
+                                                        let items = self.arena.exprs(items);
                                                         if items.is_empty() {
                                                             self.diagnostics.push(
                                                                 Diagnostic::error("@autotune parameter value list must not be empty")
-                                                                    .with_label(arg.value.span, "expected at least one candidate value")
+                                                                    .with_label(self.arena.expr_span(arg.value), "expected at least one candidate value")
                                                             );
                                                         }
-                                                        for item in items {
-                                                            if !matches!(item.kind, ExprKind::IntLiteral(_)) {
+                                                        for &item in items {
+                                                            if !matches!(*self.arena.expr_kind(item), ExprKind::IntLiteral(_)) {
                                                                 self.diagnostics.push(
                                                                     Diagnostic::error("@autotune parameter values must be integer literals")
-                                                                        .with_label(item.span, "expected integer")
+                                                                        .with_label(self.arena.expr_span(item), "expected integer")
                                                                 );
                                                             }
                                                         }
@@ -1115,59 +1018,47 @@ impl<'a> TypeChecker<'a> {
                                     }
                                 }
                                 StmtKind::FnDef(_) => {
-                                    // Valid if @flash_attention is also present
-                                    let has_flash = decorators.iter().any(|d| {
-                                        d.name.len() == 1 && self.interner.resolve(d.name[0].0).unwrap_or("") == "flash_attention"
-                                    });
-                                    if !has_flash {
+                                    if !has_flash_deco {
                                         self.diagnostics.push(
                                             Diagnostic::error("@autotune on fn requires @flash_attention")
                                                 .with_label(deco.span, "requires @flash_attention")
                                         );
-                                    } else {
-                                        // Validate args same as kernel blocks
-                                        if let Some(ref args) = deco.args {
-                                            for arg in args {
-                                                if let Some(ref name_sym) = arg.name {
-                                                    let _aname = self.interner.resolve(name_sym.0).unwrap_or("").to_string();
-                                                    match &arg.value.kind {
-                                                        ExprKind::ListLiteral(items) => {
-                                                            // An EMPTY list is not a tuning range. Downstream,
-                                                            // `autotune::select_middle_values` asserts on it (its
-                                                            // doc even claimed "semantic checker prevents this",
-                                                            // which was not true), so `@autotune(block_size=[])`
-                                                            // aborted the compiler with a panic instead of
-                                                            // reporting a source error.
-                                                            if items.is_empty() {
-                                                                self.diagnostics.push(
-                                                                    Diagnostic::error("@autotune parameter value list must not be empty")
-                                                                        .with_label(arg.value.span, "expected at least one candidate value")
-                                                                );
-                                                            }
-                                                            for item in items {
-                                                                if !matches!(item.kind, ExprKind::IntLiteral(_)) {
-                                                                    self.diagnostics.push(
-                                                                        Diagnostic::error("@autotune parameter values must be integer literals")
-                                                                            .with_label(item.span, "expected integer")
-                                                                    );
-                                                                }
-                                                            }
-                                                        }
-                                                        _ => {
+                                    } else if let Some(args) = deco.args {
+                                        for arg in self.arena.args(args) {
+                                            if let Some(name_sym) = arg.name {
+                                                let _aname = self.interner.resolve(name_sym.0).unwrap_or("").to_string();
+                                                match *self.arena.expr_kind(arg.value) {
+                                                    ExprKind::ListLiteral(items) => {
+                                                        let items = self.arena.exprs(items);
+                                                        if items.is_empty() {
                                                             self.diagnostics.push(
-                                                                Diagnostic::error("@autotune parameters must be lists of integers (e.g., [64, 128, 256])")
-                                                                    .with_label(arg.span, "expected list")
+                                                                Diagnostic::error("@autotune parameter value list must not be empty")
+                                                                    .with_label(self.arena.expr_span(arg.value), "expected at least one candidate value")
                                                             );
                                                         }
+                                                        for &item in items {
+                                                            if !matches!(*self.arena.expr_kind(item), ExprKind::IntLiteral(_)) {
+                                                                self.diagnostics.push(
+                                                                    Diagnostic::error("@autotune parameter values must be integer literals")
+                                                                        .with_label(self.arena.expr_span(item), "expected integer")
+                                                                );
+                                                            }
+                                                        }
+                                                    }
+                                                    _ => {
+                                                        self.diagnostics.push(
+                                                            Diagnostic::error("@autotune parameters must be lists of integers (e.g., [64, 128, 256])")
+                                                                .with_label(arg.span, "expected list")
+                                                        );
                                                     }
                                                 }
                                             }
-                                        } else {
-                                            self.diagnostics.push(
-                                                Diagnostic::error("@autotune requires at least one tuning parameter")
-                                                    .with_label(deco.span, "missing parameters")
-                                            );
                                         }
+                                    } else {
+                                        self.diagnostics.push(
+                                            Diagnostic::error("@autotune requires at least one tuning parameter")
+                                                .with_label(deco.span, "missing parameters")
+                                        );
                                     }
                                 }
                                 _ => {
@@ -1180,56 +1071,104 @@ impl<'a> TypeChecker<'a> {
                         }
                     }
                 }
-                self.check_stmt(stmt);
+                self.check_stmt(inner_stmt);
             }
-            // ML blocks: walk children for name resolution but defer validation
             StmtKind::TrainBlock(train) => {
                 let outside = self.train_block.replace(self.current_scope);
-                self.check_train_block(train);
+                self.check_train_block(&train);
                 self.train_block = outside;
             }
             StmtKind::DistillBlock(distill) => {
                 let outside = self.train_block.replace(self.current_scope);
-                self.check_distill_block(distill);
+                self.check_distill_block(&distill);
                 self.train_block = outside;
             }
             StmtKind::GradBlock(grad) => {
-                let target_ty = self.check_expr(&grad.targets);
-                self.check_grad_target(&grad.targets, &target_ty);
+                let target_ty = self.check_expr(grad.targets);
+                self.check_grad_target(grad.targets, &target_ty);
                 let scope = self.scopes.push_scope(self.current_scope, ScopeKind::Block);
                 let prev = self.current_scope;
                 self.current_scope = scope;
                 self.tape_scopes.push((scope, "grad block"));
-                for s in &grad.body.stmts {
+                let body_stmts = self.arena.stmts(grad.body.stmts).to_vec();
+                for &s in &body_stmts {
                     self.check_stmt(s);
+                }
+                match body_stmts.last().map(|&s| (s, self.arena.stmt_kind(s).clone())) {
+                    Some((_, StmtKind::Expr(_))) => {}
+                    Some((last_s, StmtKind::VarDecl { pattern, .. })) => {
+                        let last_span = self.arena.stmt_span(last_s);
+                        let vname = match *self.arena.pattern_kind(pattern) {
+                            PatternKind::Ident(sym) => {
+                                self.interner.resolve(sym.0).unwrap_or("loss").to_string()
+                            }
+                            _ => "loss".to_string(),
+                        };
+                        self.diagnostics.push(
+                            Diagnostic::error("grad block must end with an expression (the scalar loss)")
+                                .with_code("E0211")
+                                .with_rule("grad.missing_trailing_expr")
+                                .with_label(
+                                    last_span,
+                                    "ends with a `let` binding instead of the scalar loss expression",
+                                )
+                                .with_suggestion(nsl_errors::Suggestion::new(
+                                    last_span,
+                                    format!("remove `let {vname} = ` or add `{vname}` on the next line"),
+                                    "end the `grad` block with a bare scalar tensor expression",
+                                )),
+                        );
+                    }
+                    Some((last_s, StmtKind::Return(_))) => {
+                        let last_span = self.arena.stmt_span(last_s);
+                        self.diagnostics.push(
+                            Diagnostic::error("grad block must end with an expression (the scalar loss)")
+                                .with_code("E0211")
+                                .with_rule("grad.missing_trailing_expr")
+                                .with_label(
+                                    last_span,
+                                    "ends with `return` instead of a bare loss expression",
+                                )
+                                .with_suggestion(nsl_errors::Suggestion::new(
+                                    last_span,
+                                    "drop `return `",
+                                    "end the `grad` block with a bare scalar tensor expression",
+                                )),
+                        );
+                    }
+                    _ => {
+                        self.diagnostics.push(
+                            Diagnostic::error("grad block must end with an expression (the scalar loss)")
+                                .with_code("E0211")
+                                .with_rule("grad.missing_trailing_expr")
+                                .with_label(grad.span, "expected trailing scalar tensor loss expression"),
+                        );
+                    }
                 }
                 self.current_scope = prev;
 
-                // If there are output bindings, declare them in the enclosing scope
-                // For `let (loss, grads) = grad(w):`, loss is a scalar tensor, grads is a tensor
-                if let Some(ref pattern) = grad.outputs {
+                if let Some(pattern) = grad.outputs {
                     let unknown_tensor = Type::Tensor {
                         shape: crate::types::Shape::unknown(),
                         dtype: crate::types::DType::Unknown,
                         device: crate::types::Device::Unknown,
                     };
-                    match &pattern.kind {
+                    match *self.arena.pattern_kind(pattern) {
                         PatternKind::Tuple(pats) => {
-                            for p in pats {
-                                if let PatternKind::Ident(sym) = &p.kind {
-                                    self.declare_symbol(*sym, unknown_tensor.clone(), p.span, false, true);
+                            for &p in self.arena.patterns(pats) {
+                                if let PatternKind::Ident(sym) = *self.arena.pattern_kind(p) {
+                                    self.declare_symbol(sym, unknown_tensor.clone(), self.arena.pattern_span(p), false, true);
                                 }
                             }
                         }
                         PatternKind::Ident(sym) => {
-                            self.declare_symbol(*sym, unknown_tensor, pattern.span, false, true);
+                            self.declare_symbol(sym, unknown_tensor, self.arena.pattern_span(pattern), false, true);
                         }
                         _ => {}
                     }
                 }
             }
             StmtKind::QuantBlock(quant) => {
-                // Validate source is a known model variable
                 let source_ty = if let Some((_sid, info)) =
                     self.scopes.lookup(self.current_scope, quant.source)
                 {
@@ -1245,7 +1184,6 @@ impl<'a> TypeChecker<'a> {
                     Type::Error
                 };
 
-                // Check source is a Model type
                 let model_fields = match &source_ty {
                     Type::Model { fields, .. } => fields.clone(),
                     Type::Error | Type::Unknown => Vec::new(),
@@ -1261,7 +1199,6 @@ impl<'a> TypeChecker<'a> {
                     }
                 };
 
-                // Resolve exclude globs against model field names
                 let excluded_fields: Vec<String> = if !quant.exclude.is_empty() {
                     let field_names: Vec<String> = model_fields
                         .iter()
@@ -1269,10 +1206,11 @@ impl<'a> TypeChecker<'a> {
                             self.interner.resolve(sym.0).unwrap_or("").to_string()
                         })
                         .collect();
+                    let excl = self.arena.strs(quant.exclude);
                     field_names
                         .iter()
                         .filter(|name| {
-                            quant.exclude.iter().any(|pattern| glob_match(pattern, name))
+                            excl.iter().any(|&p| glob_match(self.arena.str(p), name))
                         })
                         .cloned()
                         .collect()
@@ -1280,12 +1218,8 @@ impl<'a> TypeChecker<'a> {
                     Vec::new()
                 };
 
-                // `calibration:` and the AWQ/GPTQ dtypes were accepted and
-                // never honoured; they refuse (quant_requests.rs).
-                crate::quant_requests::check_quant_block_requests(quant, &mut self.diagnostics);
+                crate::quant_requests::check_quant_block_requests(&quant, &mut self.diagnostics);
 
-                // Build quantized model type: clone fields, replace tensor types
-                // for non-excluded fields with QuantizedTensor
                 let quantized_fields: Vec<(nsl_ast::Symbol, Type)> = model_fields
                     .iter()
                     .map(|(sym, ty)| {
@@ -1299,13 +1233,11 @@ impl<'a> TypeChecker<'a> {
                     })
                     .collect();
 
-                // Get the source model's methods
                 let model_methods = match &source_ty {
                     Type::Model { methods, .. } => methods.clone(),
                     _ => Vec::new(),
                 };
 
-                // Register output variable with quantized Model type
                 let quant_model_ty = Type::Model {
                     name: quant.name,
                     fields: quantized_fields,
@@ -1315,20 +1247,19 @@ impl<'a> TypeChecker<'a> {
             }
             StmtKind::KernelDef(kernel) => {
                 self.declare_symbol(kernel.name, Type::Unknown, kernel.span, true, false);
-                // Push kernel scope and register params (like fn_def)
                 let scope = self.scopes.push_scope(self.current_scope, ScopeKind::Function);
                 let prev_scope = self.current_scope;
                 self.current_scope = scope;
-                for param in &kernel.params {
+                for param in self.arena.params(kernel.params) {
                     self.declare_symbol(param.name, Type::Unknown, param.span, false, true);
                 }
-                for s in &kernel.body.stmts {
+                for &s in self.arena.stmts(kernel.body.stmts) {
                     self.check_stmt(s);
                 }
                 self.current_scope = prev_scope;
             }
             StmtKind::DatasetDef(ds) => {
-                self.check_dataset_def(ds);
+                self.check_dataset_def(&ds);
             }
             StmtKind::DatatypeDef(def) => {
                 if def.bits.is_none() {
@@ -1338,8 +1269,9 @@ impl<'a> TypeChecker<'a> {
                     );
                 }
 
-                let has_pack = def.methods.iter().any(|m| m.kind == DatatypeMethodKind::Pack);
-                let has_unpack = def.methods.iter().any(|m| m.kind == DatatypeMethodKind::Unpack);
+                let methods = self.arena.datatype_methods(def.methods);
+                let has_pack = methods.iter().any(|m| m.kind == DatatypeMethodKind::Pack);
+                let has_unpack = methods.iter().any(|m| m.kind == DatatypeMethodKind::Unpack);
                 if !has_pack {
                     self.diagnostics.push(
                         Diagnostic::error("datatype block must define @pack method")
@@ -1362,21 +1294,93 @@ impl<'a> TypeChecker<'a> {
                     );
                 }
             }
-            StmtKind::ServeBlock(serve) => self.check_serve_block(serve),
+            StmtKind::Fail(error) => {
+                let err_ty = self.check_expr(error);
+                if let Some(allowed) = &self.current_fails {
+                    let err_sym = match &err_ty {
+                        Type::Struct { name, .. } | Type::Enum { name, .. } => Some(*name),
+                        _ => None,
+                    };
+                    if let Some(sym) = err_sym
+                        && !allowed.contains(&sym)
+                    {
+                        let ename = self.resolve_name(sym);
+                        self.diagnostics.push(
+                            Diagnostic::error(format!(
+                                "`fail` raises `{ename}`, which is not declared in `fails {{ ... }}`"
+                            ))
+                            .with_code("E0413")
+                            .with_rule("fails.undeclared_error_type")
+                            .with_label(stmt_span, format!("add `{ename}` to `fails {{ ... }}`"))
+                            .with_suggestion(nsl_errors::Suggestion::new(stmt_span, format!("fails {{ ..., {ename} }}"), "declare error type in `fails`")),
+                        );
+                    }
+                } else if self.scopes.enclosing_function(self.current_scope).is_some() {
+                    self.diagnostics.push(
+                        Diagnostic::error(
+                            "`fail` used in a function without a `fails { ... }` clause",
+                        )
+                        .with_code("E0411")
+                        .with_rule("fails.fail_without_clause")
+                        .with_label(stmt_span, "function does not declare `fails { ... }`")
+                        .with_suggestion(nsl_errors::Suggestion::new(stmt_span, "fails { RuntimeError }", "add `fails { Error }` after return type")),
+                    );
+                }
+            }
+            StmtKind::Provide { providers, body } => {
+                let mut added = crate::effects::EffectSet::PURE;
+                let prov_slice: Vec<Provider> = self.arena.providers(providers).to_vec();
+                for prov in prov_slice {
+                    let eff_name = self.resolve_name(prov.name);
+                    if let Some(eff) = crate::effects::EffectSet::parse(&eff_name) {
+                        added |= eff;
+                    } else {
+                        self.diagnostics.push(
+                            Diagnostic::error(format!(
+                                "unknown effect `{eff_name}` in `provide`; expected Io, Fs, Random, Mutation, Gpu, Grad, or Comm"
+                            ))
+                            .with_code("E0402")
+                            .with_rule("effects.unknown_effect")
+                            .with_label(prov.span, "unknown capability"),
+                        );
+                    }
+                    for arg in self.arena.args(prov.args) {
+                        self.check_expr(arg.value);
+                    }
+                }
+                let prev_provides = self.active_provides;
+                self.active_provides |= added;
+                self.check_block(&body, ScopeKind::Block);
+                self.active_provides = prev_provides;
+            }
+            StmtKind::WithGrad { enabled, body } => {
+                if enabled {
+                    let masked_grad = crate::effects::EffectSet::GRAD.without(self.active_provides);
+                    self.current_local_effects |= masked_grad;
+                    let scope = self.scopes.push_scope(self.current_scope, ScopeKind::Block);
+                    let prev = self.current_scope;
+                    self.current_scope = scope;
+                    self.tape_scopes.push((scope, "with grad block"));
+                    for &s in self.arena.stmts(body.stmts) {
+                        self.check_stmt(s);
+                    }
+                    self.current_scope = prev;
+                } else {
+                    self.check_block(&body, ScopeKind::Block);
+                }
+            }
+            StmtKind::ServeBlock(serve) => self.check_serve_block(&serve),
         }
     }
 }
 
-/// True if a `@freeze` / `@adapter` decorator is on a valid target:
-/// either a `ModelDef` directly, or a `VarDecl` whose initialiser is plausibly
-/// a model (an identifier, call, or member access). Full type resolution
-/// happens later in codegen when the WRGA driver runs.
-fn is_model_target(kind: &StmtKind) -> bool {
+#[cfg(feature = "experimental-wrga")]
+fn is_model_target(arena: &AstArena, kind: &StmtKind) -> bool {
     match kind {
         StmtKind::ModelDef(_) => true,
         StmtKind::VarDecl { value: Some(expr), .. } => {
             matches!(
-                expr.kind,
+                *arena.expr_kind(*expr),
                 ExprKind::Call { .. }
                     | ExprKind::Ident(_)
                     | ExprKind::MemberAccess { .. }
@@ -1391,8 +1395,6 @@ fn is_model_target(kind: &StmtKind) -> bool {
 fn may_be_tensor(ty: &Type) -> bool {
     match ty {
         Type::Tensor { .. }
-        | Type::Param { .. }
-        | Type::Buffer { .. }
         | Type::QuantizedTensor
         | Type::Unknown
         | Type::Error => true,

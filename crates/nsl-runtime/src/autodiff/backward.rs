@@ -42,7 +42,7 @@ use super::grad_utils::{
     scatter_gather_grad, scatter_grad_to_argmax, widen_grad,
 };
 use super::matmul_grad::summed_weight_grad;
-use super::{ones_from_shape, TapeOp, TAPE};
+use super::{ones_from_shape, TapeOp};
 
 /// The upstream gradient as an operand of an op that only reads its inputs
 /// (arithmetic and matmul with no relinquish flag, and the reductions). On the
@@ -1574,22 +1574,19 @@ fn tape_backward_impl(loss_ptr: i64, param_list: i64, strict: bool) -> i64 {
         .collect();
 
     // Pause recording during backward (don't tape gradient computation)
-    TAPE.with(|t| t.borrow_mut().pause_depth += 1);
+    crate::context::with_tape_mut(|t| t.pause_depth += 1);
 
     // Take ownership of tape ops (drain instead of clone) to enable eager
     // freeing of saved tensors during backward. This reduces peak memory by
     // releasing saved activations as soon as they're consumed, rather than
     // holding all of them until tape_stop(). Since we own the ops, tape_stop()
     // will see an empty ops vec and skip release_tape_op_refs().
-    let ops: Vec<TapeOp> = TAPE.with(|t| {
-        let mut tape = t.borrow_mut();
-        std::mem::take(&mut tape.ops)
-    });
+    let ops: Vec<TapeOp> = crate::context::with_tape_mut(|tape| std::mem::take(&mut tape.ops));
 
     let result = run_backward_core_strict(ops, loss_ptr, &param_ptrs, strict);
 
     // Resume recording (paired with the `pause_depth += 1` above).
-    TAPE.with(|t| t.borrow_mut().pause_depth -= 1);
+    crate::context::with_tape_mut(|t| t.pause_depth -= 1);
 
     result
 }

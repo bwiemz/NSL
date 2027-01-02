@@ -88,7 +88,7 @@ Read [Optimization-Passes § CSHA](Optimization-Passes.md#csha) first.
 
 **Start here:** read [`csha_toy_pretrain_hd32.nsl`](../../examples/csha_toy_pretrain_hd32.nsl). It needs a CUDA GPU: `nsl run --target cuda --source-ad examples/csha_toy_pretrain_hd32.nsl`.
 
-**What to look at:** The `model TinyAttn` block shows the minimal `@flash_attention(head_dim=32)` method pattern that the CSHA boundary scan matches: RMSNorm, three projections and `scaled_dot_product_attention` with nothing in between. Weight names `wq`/`wk`/`wv` are intentional — `ProjKind::from_param_name` depends on them. The program trains one SGD step and prints its loss and statistics of each weight's update; `crates/nsl-cli/tests/csha_toy_pretrain_gate.rs` compares them with PyTorch. Adding `--csha` is a compile error for this program: the fused backward it would train through is withheld until its gradients match a reference.
+**What to look at:** The `model TinyAttn` block shows the minimal `@flash_attention(head_dim=32)` method pattern that the CSHA boundary scan matches: RMSNorm, three projections and `scaled_dot_product_attention` with nothing in between. Weight names `wq`/`wk`/`wv` are intentional — `ProjKind::from_param_name` depends on them. The program trains one SGD step and prints its loss and statistics of each weight's update; `crates/nsl-cli/tests/experimental_suite/csha_toy_pretrain_gate.rs` compares them with PyTorch. Adding `--csha` is a compile error for this program: the fused backward it would train through is withheld until its gradients match a reference.
 
 [`examples/csha_toy_pretrain_hd32.nsl`](../../examples/csha_toy_pretrain_hd32.nsl)
 
@@ -98,9 +98,9 @@ Read [Optimization-Passes § CSHA](Optimization-Passes.md#csha) first.
 
 No dedicated `.nsl` example file exists for WRGA. The behavior is covered by the CLI integration tests:
 
-- **[`wrga_adapter_runtime_equivalence.rs`](../../crates/nsl-cli/tests/wrga_adapter_runtime_equivalence.rs)** — primary reference: verifies that fused LoRA/IA³/GatedLoRA adapter materialisation produces the same output as the unfused path. Start here.
-- **[`wrga_gatedlora_backward_trigger.rs`](../../crates/nsl-cli/tests/wrga_gatedlora_backward_trigger.rs)** — exercises the backward-trigger measurement (tests the 2.5× threshold condition that schedules the fused backward kernel).
-- **[`wrga_report_cli.rs`](../../crates/nsl-cli/tests/wrga_report_cli.rs)** — exercises `--wrga-report` CLI output.
+- **[`wrga_adapter_runtime_equivalence.rs`](../../crates/nsl-cli/tests/experimental_suite/wrga_adapter_runtime_equivalence.rs)** — primary reference: verifies that fused LoRA/IA³/GatedLoRA adapter materialisation produces the same output as the unfused path. Start here.
+- **[`wrga_gatedlora_backward_trigger.rs`](../../crates/nsl-cli/tests/experimental_suite/wrga_gatedlora_backward_trigger.rs)** — exercises the backward-trigger measurement (tests the 2.5× threshold condition that schedules the fused backward kernel).
+- **[`wrga_report_cli.rs`](../../crates/nsl-cli/tests/experimental_suite/wrga_report_cli.rs)** — exercises `--wrga-report` CLI output.
 
 ---
 
@@ -108,8 +108,8 @@ No dedicated `.nsl` example file exists for WRGA. The behavior is covered by the
 
 No dedicated `.nsl` example file exists for CPDT. The behavior is covered by the CLI integration tests:
 
-- **[`cpdt_weights_cli.rs`](../../crates/nsl-cli/tests/cpdt_weights_cli.rs)** — primary reference: exercises `load_safetensors(...)` auto-detect, the four-case decision table in `nsl build`, and the `validate(wm, applied)` layer-prefix validation.
-- **[`cpdt_cli.rs`](../../crates/nsl-cli/tests/cpdt_cli.rs)** — covers the `@cpdt(weight_aware=false)` runtime opt-out and the one-`@cpdt`-per-program semantic enforcement.
+- **[`cpdt_weights_cli.rs`](../../crates/nsl-cli/tests/experimental_suite/cpdt_weights_cli.rs)** — primary reference: exercises `load_safetensors(...)` auto-detect, the four-case decision table in `nsl build`, and the `validate(wm, applied)` layer-prefix validation.
+- **[`cpdt_cli.rs`](../../crates/nsl-cli/tests/experimental_suite/cpdt_cli.rs)** — covers the `@cpdt(weight_aware=false)` runtime opt-out and the one-`@cpdt`-per-program semantic enforcement.
 
 ---
 

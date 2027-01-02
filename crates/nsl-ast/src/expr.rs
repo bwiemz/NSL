@@ -1,147 +1,153 @@
 use serde::Serialize;
+
+use crate::arena::{
+    ArgSlice, CatchArmSlice, CompGeneratorSlice, ExprId, ExprSlice, FStringPartSlice,
+    LambdaParamSlice, PairExprSlice, PatternId, StrId, SubscriptId, SubscriptSlice, TypeExprId,
+};
 use crate::operator::{BinOp, UnaryOp};
-use crate::pattern::Pattern;
-use crate::types::TypeExpr;
-use crate::{NodeId, Span, Symbol};
+use crate::stmt::Block;
+use crate::{Span, Symbol};
 
-#[derive(Debug, Clone, Serialize)]
-pub struct Expr {
-    pub kind: ExprKind,
-    pub span: Span,
-    pub id: NodeId,
-}
-
-#[derive(Debug, Clone, Serialize)]
+#[derive(Debug, Clone, Copy, Serialize)]
 pub enum ExprKind {
+    // Literals
     IntLiteral(i64),
     FloatLiteral(f64),
-    StringLiteral(String),
-    FString(Vec<FStringPart>),
+    StringLiteral(StrId),
+    FString(FStringPartSlice),
     BoolLiteral(bool),
     NoneLiteral,
 
-    ListLiteral(Vec<Expr>),
-    TupleLiteral(Vec<Expr>),
-    DictLiteral(Vec<(Expr, Expr)>),
+    // Collections
+    ListLiteral(ExprSlice),
+    TupleLiteral(ExprSlice),
+    DictLiteral(PairExprSlice),
+    ListComp {
+        element: ExprId,
+        generators: CompGeneratorSlice,
+    },
 
+    // Identifiers & self
     Ident(Symbol),
     SelfRef,
 
+    // Operations
     BinaryOp {
-        left: Box<Expr>,
+        left: ExprId,
         op: BinOp,
-        right: Box<Expr>,
+        right: ExprId,
     },
-
     UnaryOp {
         op: UnaryOp,
-        operand: Box<Expr>,
+        operand: ExprId,
     },
-
     Pipe {
-        left: Box<Expr>,
-        right: Box<Expr>,
+        left: ExprId,
+        right: ExprId,
     },
 
+    // Access & Calls
     MemberAccess {
-        object: Box<Expr>,
+        object: ExprId,
         member: Symbol,
     },
-
     Subscript {
-        object: Box<Expr>,
-        index: Box<SubscriptKind>,
+        object: ExprId,
+        index: SubscriptId,
     },
-
     Call {
-        callee: Box<Expr>,
-        args: Vec<Arg>,
+        callee: ExprId,
+        args: ArgSlice,
     },
 
+    // Functions & Control
     Lambda {
-        params: Vec<LambdaParam>,
-        body: Box<Expr>,
+        params: LambdaParamSlice,
+        body: ExprId,
     },
-
-    BlockExpr(crate::stmt::Block),
-
-    ListComp {
-        element: Box<Expr>,
-        generators: Vec<CompGenerator>,
-    },
-
     IfExpr {
-        condition: Box<Expr>,
-        then_expr: Box<Expr>,
-        else_expr: Box<Expr>,
+        condition: ExprId,
+        then_expr: ExprId,
+        else_expr: ExprId,
     },
+    BlockExpr(Block),
 
+    // Ranges
     Range {
-        start: Option<Box<Expr>>,
-        end: Option<Box<Expr>>,
+        start: Option<ExprId>,
+        end: Option<ExprId>,
         inclusive: bool,
     },
 
-    Paren(Box<Expr>),
+    // Grouping
+    Paren(ExprId),
 
+    // Error / optional propagation and handling
+    TryPropagate(ExprId),
+    Catch {
+        expr: ExprId,
+        arms: CatchArmSlice,
+    },
+    Coalesce {
+        lhs: ExprId,
+        rhs: ExprId,
+    },
+
+    // Error recovery node
     Error,
 }
 
-#[derive(Debug, Clone, Serialize)]
+#[derive(Debug, Clone, Copy, Serialize)]
+pub struct CatchArm {
+    pub pattern: PatternId,
+    pub body: ExprId,
+    pub span: Span,
+}
+
+#[derive(Debug, Clone, Copy, Serialize)]
 pub enum FStringPart {
-    Text(String),
-    Expr(Expr),
-    /// The format spec of the expression before it (`.4f` in `{x:.4f}`).
-    Spec(String),
+    Text(StrId),
+    Expr(ExprId),
+    /// Format specification after `:` inside `{expr:spec}`, e.g. `.4f`.
+    Spec(StrId),
 }
 
-#[derive(Debug, Clone, Serialize)]
+#[derive(Debug, Clone, Copy, Serialize)]
 pub enum SubscriptKind {
-    Index(Expr),
+    Index(ExprId),
     Slice {
-        lower: Option<Expr>,
-        upper: Option<Expr>,
-        step: Option<Expr>,
+        lower: Option<ExprId>,
+        upper: Option<ExprId>,
+        step: Option<ExprId>,
     },
-    MultiDim(Vec<SubscriptKind>),
+    MultiDim(SubscriptSlice),
 }
 
-impl SubscriptKind {
-    /// Every expression written between the brackets, in order.
-    pub fn exprs(&self) -> Vec<&Expr> {
-        match self {
-            SubscriptKind::Index(index) => vec![index],
-            SubscriptKind::Slice { lower, upper, step } => [lower, upper, step].into_iter().flatten().collect(),
-            SubscriptKind::MultiDim(axes) => axes.iter().flat_map(SubscriptKind::exprs).collect(),
-        }
-    }
-}
-
-#[derive(Debug, Clone, Serialize)]
+#[derive(Debug, Clone, Copy, Serialize)]
 pub struct Arg {
     pub name: Option<Symbol>,
-    pub value: Expr,
+    pub value: ExprId,
     pub span: Span,
 }
 
-#[derive(Debug, Clone, Serialize)]
+#[derive(Debug, Clone, Copy, Serialize)]
 pub struct LambdaParam {
     pub name: Symbol,
-    pub type_ann: Option<TypeExpr>,
+    pub type_ann: Option<TypeExprId>,
     pub span: Span,
 }
 
-#[derive(Debug, Clone, Serialize)]
+#[derive(Debug, Clone, Copy, Serialize)]
 pub struct CompGenerator {
-    pub pattern: Pattern,
-    pub iterable: Expr,
-    pub conditions: Vec<Expr>,
+    pub pattern: PatternId,
+    pub iterable: ExprId,
+    pub conditions: ExprSlice,
 }
 
-#[derive(Debug, Clone, Serialize)]
+#[derive(Debug, Clone, Copy, Serialize)]
 pub struct MatchArm {
-    pub pattern: Pattern,
-    pub guard: Option<Expr>,
-    pub body: crate::stmt::Block,
+    pub pattern: PatternId,
+    pub guard: Option<ExprId>,
+    pub body: Block,
     pub span: Span,
 }

@@ -13,7 +13,7 @@ use nsl_ast::decl::{Decorator, ModelMember};
 use nsl_ast::expr::{Arg, ExprKind};
 use nsl_ast::stmt::StmtKind;
 use nsl_ast::types::TypeExprKind;
-use nsl_ast::{Module, Span, Symbol};
+use nsl_ast::{AstArena, Module, Span, Symbol};
 use nsl_errors::Diagnostic;
 
 /// Maximum `@adapter(rank=...)` accepted by the WRGA B.3 single-pass fused
@@ -64,6 +64,7 @@ pub struct WrgaConfig {
 /// * `adapter = <identifier>`          (optional; WRGA paper §8.2 — name of a
 ///   user-defined adapter model, e.g. `adapter=GatedLoRA`)
 pub fn validate_wrga_decorator(
+    arena: &AstArena,
     deco: &Decorator,
     resolve_sym: &dyn Fn(Symbol) -> String,
     diagnostics: &mut Vec<Diagnostic>,
@@ -75,19 +76,19 @@ pub fn validate_wrga_decorator(
     let mut layers: Vec<String> = Vec::new();
     let mut adapter: Option<Symbol> = None;
 
-    if let Some(ref args) = deco.args {
-        for arg in args {
-            let Some(ref name_sym) = arg.name else {
+    if let Some(args) = deco.args {
+        for arg in arena.args(args) {
+            let Some(name_sym) = arg.name else {
                 diagnostics.push(
                     Diagnostic::error("@wrga: positional arguments are not allowed".to_string())
                         .with_label(arg.span, "expected `key = value`"),
                 );
                 continue;
             };
-            let aname = resolve_sym(*name_sym);
+            let aname = resolve_sym(name_sym);
             match aname.as_str() {
                 "mode" => {
-                    let mode_str = extract_mode_symbol(arg, resolve_sym, diagnostics);
+                    let mode_str = extract_mode_symbol(arena, arg, resolve_sym, diagnostics);
                     if let Some(s) = mode_str {
                         match WrgaMode::parse(&s) {
                             Some(m) => mode = m,
@@ -100,9 +101,9 @@ pub fn validate_wrga_decorator(
                         }
                     }
                 }
-                "budget" => match &arg.value.kind {
+                "budget" => match *arena.expr_kind(arg.value) {
                     ExprKind::IntLiteral(n) => {
-                        if *n < 0 {
+                        if n < 0 {
                             diagnostics.push(
                                 Diagnostic::error(
                                     "@wrga: budget must be non-negative".to_string(),
@@ -110,7 +111,7 @@ pub fn validate_wrga_decorator(
                                 .with_label(arg.span, "negative budget"),
                             );
                         } else {
-                            budget = Some(*n);
+                            budget = Some(n);
                         }
                     }
                     _ => diagnostics.push(
@@ -118,15 +119,15 @@ pub fn validate_wrga_decorator(
                             .with_label(arg.span, "expected integer"),
                     ),
                 },
-                "target" => match &arg.value.kind {
+                "target" => match *arena.expr_kind(arg.value) {
                     ExprKind::Ident(sym) => {
-                        target = Some(*sym);
-                        target_name = Some(resolve_sym(*sym));
+                        target = Some(sym);
+                        target_name = Some(resolve_sym(sym));
                     }
                     // A string names the GPU as well. (This arm used to store
                     // the ARGUMENT's name, so `target="h100"` asked for a GPU
                     // called "target".)
-                    ExprKind::StringLiteral(s) => target_name = Some(s.clone()),
+                    ExprKind::StringLiteral(s) => target_name = Some(arena.str(s).to_owned()),
                     _ => diagnostics.push(
                         Diagnostic::error(
                             "@wrga: target must be an identifier or a string (e.g. h100, \
@@ -136,8 +137,8 @@ pub fn validate_wrga_decorator(
                         .with_label(arg.span, "expected ident"),
                     ),
                 },
-                "adapter" => match &arg.value.kind {
-                    ExprKind::Ident(sym) => adapter = Some(*sym),
+                "adapter" => match *arena.expr_kind(arg.value) {
+                    ExprKind::Ident(sym) => adapter = Some(sym),
                     _ => diagnostics.push(
                         Diagnostic::error(
                             "@wrga: adapter must be an identifier referring to a `model` \
@@ -147,17 +148,17 @@ pub fn validate_wrga_decorator(
                         .with_label(arg.span, "expected ident"),
                     ),
                 },
-                "layers" => match &arg.value.kind {
+                "layers" => match *arena.expr_kind(arg.value) {
                     ExprKind::ListLiteral(items) => {
-                        for item in items {
-                            match &item.kind {
-                                ExprKind::StringLiteral(s) => layers.push(s.clone()),
+                        for &item in arena.exprs(items) {
+                            match *arena.expr_kind(item) {
+                                ExprKind::StringLiteral(s) => layers.push(arena.str(s).to_owned()),
                                 _ => diagnostics.push(
                                     Diagnostic::error(
                                         "@wrga: layer entries must be string literals"
                                             .to_string(),
                                     )
-                                    .with_label(item.span, "expected string"),
+                                    .with_label(arena.expr_span(item), "expected string"),
                                 ),
                             }
                         }
@@ -245,6 +246,7 @@ pub struct FreezeConfig {
 }
 
 pub fn validate_freeze_decorator(
+    arena: &AstArena,
     deco: &Decorator,
     resolve_sym: &dyn Fn(Symbol) -> String,
     diagnostics: &mut Vec<Diagnostic>,
@@ -253,18 +255,18 @@ pub fn validate_freeze_decorator(
         span: Some(deco.span),
         ..Default::default()
     };
-    let Some(ref args) = deco.args else {
+    let Some(args) = deco.args else {
         return out;
     };
-    for arg in args {
-        let Some(ref name_sym) = arg.name else {
+    for arg in arena.args(args) {
+        let Some(name_sym) = arg.name else {
             diagnostics.push(
                 Diagnostic::error("@freeze: positional arguments are not allowed".to_string())
                     .with_label(arg.span, "expected `key = value`"),
             );
             continue;
         };
-        let aname = resolve_sym(*name_sym);
+        let aname = resolve_sym(name_sym);
         let target_vec = match aname.as_str() {
             "exclude" => &mut out.exclude,
             "include" => &mut out.include,
@@ -276,16 +278,16 @@ pub fn validate_freeze_decorator(
                 continue;
             }
         };
-        match &arg.value.kind {
+        match *arena.expr_kind(arg.value) {
             ExprKind::ListLiteral(items) => {
-                for item in items {
-                    match &item.kind {
-                        ExprKind::StringLiteral(s) => target_vec.push(s.clone()),
+                for &item in arena.exprs(items) {
+                    match *arena.expr_kind(item) {
+                        ExprKind::StringLiteral(s) => target_vec.push(arena.str(s).to_owned()),
                         _ => diagnostics.push(
                             Diagnostic::error(
                                 "@freeze: pattern entries must be string literals".to_string(),
                             )
-                            .with_label(item.span, "expected string"),
+                            .with_label(arena.expr_span(item), "expected string"),
                         ),
                     }
                 }
@@ -344,6 +346,7 @@ impl AdapterKind {
 }
 
 pub fn validate_adapter_decorator(
+    arena: &AstArena,
     deco: &Decorator,
     resolve_sym: &dyn Fn(Symbol) -> String,
     diagnostics: &mut Vec<Diagnostic>,
@@ -353,7 +356,7 @@ pub fn validate_adapter_decorator(
     let mut rank: Option<i64> = None;
     let mut alpha: Option<i64> = None;
 
-    let Some(ref args) = deco.args else {
+    let Some(args) = deco.args else {
         diagnostics.push(
             Diagnostic::error(
                 "@adapter requires at least a `type=...` argument".to_string(),
@@ -362,18 +365,18 @@ pub fn validate_adapter_decorator(
         );
         return None;
     };
-    for arg in args {
-        let Some(ref name_sym) = arg.name else {
+    for arg in arena.args(args) {
+        let Some(name_sym) = arg.name else {
             diagnostics.push(
                 Diagnostic::error("@adapter: positional arguments are not allowed".to_string())
                     .with_label(arg.span, "expected `key = value`"),
             );
             continue;
         };
-        let aname = resolve_sym(*name_sym);
+        let aname = resolve_sym(name_sym);
         match aname.as_str() {
             "type" => {
-                let Some(sym) = extract_ident(arg) else {
+                let Some(sym) = extract_ident(arena, arg) else {
                     diagnostics.push(
                         Diagnostic::error(
                             "@adapter: type must be an identifier (lora, ia3, gatedlora)"
@@ -394,22 +397,22 @@ pub fn validate_adapter_decorator(
                     ),
                 }
             }
-            "target" => match &arg.value.kind {
+            "target" => match *arena.expr_kind(arg.value) {
                 ExprKind::ListLiteral(items) => {
-                    for item in items {
-                        match &item.kind {
-                            ExprKind::StringLiteral(s) => targets.push(s.clone()),
+                    for &item in arena.exprs(items) {
+                        match *arena.expr_kind(item) {
+                            ExprKind::StringLiteral(s) => targets.push(arena.str(s).to_owned()),
                             _ => diagnostics.push(
                                 Diagnostic::error(
                                     "@adapter: target entries must be string literals"
                                         .to_string(),
                                 )
-                                .with_label(item.span, "expected string"),
+                                .with_label(arena.expr_span(item), "expected string"),
                             ),
                         }
                     }
                 }
-                ExprKind::StringLiteral(s) => targets.push(s.clone()),
+                ExprKind::StringLiteral(s) => targets.push(arena.str(s).to_owned()),
                 _ => diagnostics.push(
                     Diagnostic::error(
                         "@adapter: target must be a string or list of strings".to_string(),
@@ -417,14 +420,14 @@ pub fn validate_adapter_decorator(
                     .with_label(arg.span, "expected list/string"),
                 ),
             },
-            "rank" => match &arg.value.kind {
+            "rank" => match *arena.expr_kind(arg.value) {
                 ExprKind::IntLiteral(n) => {
-                    if *n <= 0 {
+                    if n <= 0 {
                         diagnostics.push(
                             Diagnostic::error("@adapter: rank must be positive".to_string())
                                 .with_label(arg.span, "rank <= 0"),
                         );
-                    } else if *n > WRGA_MAX_ADAPTER_RANK {
+                    } else if n > WRGA_MAX_ADAPTER_RANK {
                         // The WRGA B.3 single-pass fused epilogue supports rank
                         // <= 16 (wrga_adapter_inject.rs / wrga_prescan.rs). A
                         // larger rank was previously accepted here and then
@@ -439,7 +442,7 @@ pub fn validate_adapter_decorator(
                             .with_label(arg.span, "rank > 16"),
                         );
                     } else {
-                        rank = Some(*n);
+                        rank = Some(n);
                     }
                 }
                 _ => diagnostics.push(
@@ -447,15 +450,15 @@ pub fn validate_adapter_decorator(
                         .with_label(arg.span, "expected integer"),
                 ),
             },
-            "alpha" => match &arg.value.kind {
+            "alpha" => match *arena.expr_kind(arg.value) {
                 ExprKind::IntLiteral(n) => {
-                    if *n <= 0 {
+                    if n <= 0 {
                         diagnostics.push(
                             Diagnostic::error("@adapter: alpha must be positive".to_string())
                                 .with_label(arg.span, "alpha <= 0"),
                         );
                     } else {
-                        alpha = Some(*n);
+                        alpha = Some(n);
                     }
                 }
                 _ => diagnostics.push(
@@ -551,13 +554,14 @@ pub fn validate_wrga_custom_adapters(
     resolve_sym: &dyn Fn(Symbol) -> String,
 ) -> Vec<Diagnostic> {
     let mut diags = Vec::new();
+    let arena = &module.arena;
     for cfg in configs {
         let Some(adapter_sym) = cfg.block.adapter else {
             continue;
         };
         let adapter_name = resolve_sym(adapter_sym);
-        let model = module.stmts.iter().find_map(|s| match &s.kind {
-            StmtKind::ModelDef(m) if m.name == adapter_sym => Some(m),
+        let model = module.stmts().iter().find_map(|&s| match *arena.stmt_kind(s) {
+            StmtKind::ModelDef(ref m) if m.name == adapter_sym => Some(m),
             _ => None,
         });
         let Some(model) = model else {
@@ -565,10 +569,10 @@ pub fn validate_wrga_custom_adapters(
             // import, so we can see its shape directly and it definitively
             // fails the adapter contract (only `model` can have a `forward`
             // method or WRGA-placeable `Tensor` field).
-            let wrong_kind = module.stmts.iter().find_map(|s| match &s.kind {
-                StmtKind::StructDef(d) if d.name == adapter_sym => Some("struct"),
-                StmtKind::FnDef(d) if d.name == adapter_sym => Some("fn"),
-                StmtKind::EnumDef(d) if d.name == adapter_sym => Some("enum"),
+            let wrong_kind = module.stmts().iter().find_map(|&s| match *arena.stmt_kind(s) {
+                StmtKind::StructDef(ref d) if d.name == adapter_sym => Some("struct"),
+                StmtKind::FnDef(ref d) if d.name == adapter_sym => Some("fn"),
+                StmtKind::EnumDef(ref d) if d.name == adapter_sym => Some("enum"),
                 _ => None,
             });
             if let Some(kind) = wrong_kind {
@@ -602,8 +606,8 @@ pub fn validate_wrga_custom_adapters(
             );
             continue;
         };
-        let has_tensor_field = model.members.iter().any(|m| match m {
-            ModelMember::LayerDecl { type_ann, .. } => is_tensor_type(&type_ann.kind, resolve_sym),
+        let has_tensor_field = arena.model_members(model.members).iter().any(|m| match *m {
+            ModelMember::LayerDecl { type_ann, .. } => is_tensor_type(arena.type_kind(type_ann), resolve_sym),
             _ => false,
         });
         if !has_tensor_field {
@@ -616,7 +620,7 @@ pub fn validate_wrga_custom_adapters(
                 .with_label(model.span, "no Tensor field"),
             );
         }
-        let has_forward = model.members.iter().any(|m| {
+        let has_forward = arena.model_members(model.members).iter().any(|m| {
             matches!(m, ModelMember::Method(fd, _) if resolve_sym(fd.name) == "forward")
         });
         if !has_forward {
@@ -649,21 +653,22 @@ fn is_tensor_type(kind: &TypeExprKind, resolve_sym: &dyn Fn(Symbol) -> String) -
     }
 }
 
-fn extract_ident(arg: &Arg) -> Option<Symbol> {
-    match &arg.value.kind {
-        ExprKind::Ident(sym) => Some(*sym),
+fn extract_ident(arena: &AstArena, arg: &Arg) -> Option<Symbol> {
+    match *arena.expr_kind(arg.value) {
+        ExprKind::Ident(sym) => Some(sym),
         _ => None,
     }
 }
 
 fn extract_mode_symbol(
+    arena: &AstArena,
     arg: &Arg,
     resolve_sym: &dyn Fn(Symbol) -> String,
     diagnostics: &mut Vec<Diagnostic>,
 ) -> Option<String> {
-    match &arg.value.kind {
-        ExprKind::Ident(sym) => Some(resolve_sym(*sym)),
-        ExprKind::StringLiteral(s) => Some(s.clone()),
+    match *arena.expr_kind(arg.value) {
+        ExprKind::Ident(sym) => Some(resolve_sym(sym)),
+        ExprKind::StringLiteral(s) => Some(arena.str(s).to_owned()),
         _ => {
             diagnostics.push(
                 Diagnostic::error(

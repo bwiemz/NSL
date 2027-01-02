@@ -29,39 +29,39 @@
 # value.
 
 model Blk:
-    w: Tensor = randn([4, 4]) * 0.5
+    param w: Tensor = randn([4, 4]) * 0.5
     steps: int = 3
-    b: Tensor = randn([4]) * 0.2
+    param b: Tensor = randn([4]) * 0.2
 
     fn forward(self, x: Tensor) -> Tensor:
         return x @ self.w + self.b
 
 model Inner:
-    u: Tensor = randn([4, 4]) * 0.5
+    param u: Tensor = randn([4, 4]) * 0.5
     scale: float = 0.5
-    _gain: Tensor = full([4], 1.5)
+    buffer _gain: Tensor = full([4], 1.5)
 
     fn forward(self, x: Tensor) -> Tensor:
         return (x @ self.u) * self._gain
 
 @freeze
 model Frozen:
-    v: Tensor = randn([4, 4]) * 0.5
+    param v: Tensor = randn([4, 4]) * 0.5
 
     fn forward(self, x: Tensor) -> Tensor:
         return x @ self.v
 
 model Net:
-    tied: Tensor = randn([4, 4]) * 0.5
-    blocks: [Blk; 2] = Blk()
-    inner: Inner = Inner()
-    fz: Frozen = Frozen()
-    pinned: Tensor = randn([4, 4]) * 0.5
-    proj: Tensor = randn([4, 4]) * 0.5
-    head: Tensor = randn([4, 4]) * 0.5
-    inv_freq: Tensor = full([4], 1.25)
+    param tied: Tensor = randn([4, 4]) * 0.5
+    param blocks: [Blk; 2] = Blk()
+    param inner: Inner = Inner()
+    param fz: Frozen = Frozen()
+    param pinned: Tensor = randn([4, 4]) * 0.5
+    param proj: Tensor = randn([4, 4]) * 0.5
+    param head: Tensor = randn([4, 4]) * 0.5
+    buffer inv_freq: Tensor = full([4], 1.25)
     tag: str = "net"
-    buf: Buffer<[4], f32> = randn([4]) * 0.1 + full([4], 0.75)
+    buffer buf: Tensor<[4], f32> = randn([4]) * 0.1 + full([4], 0.75)
 
     fn forward(self, x: Tensor) -> Tensor:
         let h = x @ self.tied

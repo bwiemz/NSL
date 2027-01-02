@@ -2,7 +2,7 @@
 
 use std::collections::HashMap;
 
-#[cfg(feature = "interop")]
+#[cfg(feature = "interop-hub")]
 use regex_lite::Regex;
 
 // ─────────────────────────────────────────────────────────────────────────────
@@ -42,7 +42,7 @@ pub fn map_hf_name(hf_name: &str, overrides: &HashMap<String, String>) -> String
     }
 
     // 3. Convert layers.N. → layers[N].
-    #[cfg(feature = "interop")]
+    #[cfg(feature = "interop-hub")]
     {
         let re = Regex::new(r"layers\.(\d+)\.").unwrap();
         result = re.replace_all(&result, "layers[$1].").to_string();

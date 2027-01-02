@@ -382,7 +382,26 @@ pub(super) unsafe fn allocate(cache: &Mutex<Cache>, size: usize, zeroed: bool) -
     let (found, unwanted) = lock(cache).acquire(size, zeroed, RESIZES_IN_PLACE);
     let new = || {
         // SAFETY: `size > 0`.
-        unsafe { if zeroed { alloc_zeroed(layout(size)) } else { alloc(layout(size)) } }
+        let p = unsafe { if zeroed { alloc_zeroed(layout(size)) } else { alloc(layout(size)) } };
+        #[cfg(target_os = "linux")]
+        if zeroed && !p.is_null() && size >= LARGE {
+            // Prevent Linux Transparent Huge Pages (`always`) from backing sparse
+            // zero-filled tensors (e.g. one_hot / eye) with 2 MiB huge pages on
+            // first write, which would fault the entire buffer into RSS.
+            let page = unsafe { libc::sysconf(libc::_SC_PAGESIZE) } as usize;
+            let start = (p as usize).next_multiple_of(page);
+            let end = ((p as usize) + size) / page * page;
+            if end > start {
+                unsafe {
+                    libc::madvise(
+                        start as *mut libc::c_void,
+                        end - start,
+                        libc::MADV_NOHUGEPAGE,
+                    );
+                }
+            }
+        }
+        p
     };
     // SAFETY: a kept buffer is an allocation of the size beside it that
     // nothing uses, and it is taken out of the cache.

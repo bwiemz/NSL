@@ -110,9 +110,30 @@ pub fn resolve_import(
             .map_err(|e| format!("module '{module_name}' found at '{}' but cannot canonicalize: {e}", relative_candidate.display()));
     }
 
-    // 2 & 3. Try all stdlib roots (env var first, then exe-relative)
+    // 2. If inside an `nsl.toml` project, resolve against `<project_root>/src` and `<project_root>`
     let mut searched = vec![relative_candidate.display().to_string()];
+    let mut cursor = Some(base_dir);
+    while let Some(dir) = cursor {
+        let manifest = dir.join("nsl.toml");
+        if manifest.is_file() {
+            for candidate_root in [dir.join("src"), dir.to_path_buf()] {
+                let candidate = candidate_root.join(&rel);
+                searched.push(candidate.display().to_string());
+                if candidate.is_file() {
+                    return candidate.canonicalize().map_err(|e| {
+                        format!(
+                            "module '{module_name}' found at '{}' but cannot canonicalize: {e}",
+                            candidate.display()
+                        )
+                    });
+                }
+            }
+            break;
+        }
+        cursor = dir.parent();
+    }
 
+    // 3. Try all stdlib roots (env var first, then exe-relative, then ./stdlib)
     for stdlib in stdlib_roots() {
         let stdlib_candidate = stdlib.join(&rel);
         searched.push(stdlib_candidate.display().to_string());

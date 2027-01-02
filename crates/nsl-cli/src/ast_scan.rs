@@ -19,9 +19,9 @@ use std::path::{Path, PathBuf};
 
 use nsl_ast::block::{TrainBlock, TrainSection};
 use nsl_ast::decl::{Decorator, FnDef, ModelDef, ModelMember};
-use nsl_ast::expr::{Arg, Expr, ExprKind, SubscriptKind};
-use nsl_ast::stmt::{Block, Stmt, StmtKind};
-use nsl_ast::Module;
+use nsl_ast::expr::{Arg, ExprKind, SubscriptKind};
+use nsl_ast::stmt::{Block, StmtKind};
+use nsl_ast::{AstArena, ExprId, Module, StmtId, SubscriptId};
 use nsl_lexer::Interner;
 
 /// The safetensors file whose values the compiler reads: `--weights`, or else
@@ -79,8 +79,9 @@ pub fn resolve_weight_file(
 /// Returns `None` when no such call exists, when the first argument
 /// isn't a string literal, or when the callee isn't a bare identifier.
 fn find_ast_weight_ref(module: &Module, interner: &Interner) -> Option<PathBuf> {
-    for stmt in &module.stmts {
-        if let Some(p) = scan_stmt_for_weight_ref(stmt, interner) {
+    let arena = &module.arena;
+    for &stmt in arena.stmts(module.stmts) {
+        if let Some(p) = scan_stmt_for_weight_ref(arena, stmt, interner) {
             return Some(p);
         }
     }
@@ -92,8 +93,9 @@ fn find_ast_weight_ref(module: &Module, interner: &Interner) -> Option<PathBuf> 
 /// kwarg is absent. Callers treat `None` as "default" (which is `true` per
 /// the semantic pass' `CpdtConfig::weight_aware` default).
 fn find_ast_cpdt_weight_aware(module: &Module, interner: &Interner) -> Option<bool> {
-    for stmt in &module.stmts {
-        if let Some(b) = scan_stmt_for_cpdt_weight_aware(stmt, interner) {
+    let arena = &module.arena;
+    for &stmt in arena.stmts(module.stmts) {
+        if let Some(b) = scan_stmt_for_cpdt_weight_aware(arena, stmt, interner) {
             return Some(b);
         }
     }
@@ -104,111 +106,111 @@ fn find_ast_cpdt_weight_aware(module: &Module, interner: &Interner) -> Option<bo
 // load_safetensors scanner
 // ---------------------------------------------------------------------------
 
-fn scan_stmt_for_weight_ref(stmt: &Stmt, interner: &Interner) -> Option<PathBuf> {
-    match &stmt.kind {
-        StmtKind::VarDecl { value, .. } => value
-            .as_ref()
-            .and_then(|e| scan_expr_for_weight_ref(e, interner)),
-        StmtKind::Assign { target, value, .. } => scan_expr_for_weight_ref(target, interner)
-            .or_else(|| scan_expr_for_weight_ref(value, interner)),
-        StmtKind::Return(Some(e)) => scan_expr_for_weight_ref(e, interner),
+fn scan_stmt_for_weight_ref(arena: &AstArena, stmt: StmtId, interner: &Interner) -> Option<PathBuf> {
+    match *arena.stmt_kind(stmt) {
+        StmtKind::VarDecl { value, .. } => {
+            value.and_then(|e| scan_expr_for_weight_ref(arena, e, interner))
+        }
+        StmtKind::Assign { target, value, .. } => scan_expr_for_weight_ref(arena, target, interner)
+            .or_else(|| scan_expr_for_weight_ref(arena, value, interner)),
+        StmtKind::Return(Some(e)) => scan_expr_for_weight_ref(arena, e, interner),
         StmtKind::Return(None) => None,
-        StmtKind::Expr(e) => scan_expr_for_weight_ref(e, interner),
+        StmtKind::Expr(e) => scan_expr_for_weight_ref(arena, e, interner),
         StmtKind::If {
             condition,
             then_block,
             elif_clauses,
             else_block,
         } => {
-            if let Some(p) = scan_expr_for_weight_ref(condition, interner) {
+            if let Some(p) = scan_expr_for_weight_ref(arena, condition, interner) {
                 return Some(p);
             }
-            if let Some(p) = scan_block_for_weight_ref(then_block, interner) {
+            if let Some(p) = scan_block_for_weight_ref(arena, &then_block, interner) {
                 return Some(p);
             }
-            for (cond, body) in elif_clauses {
-                if let Some(p) = scan_expr_for_weight_ref(cond, interner) {
+            for &(cond, body) in arena.elifs(elif_clauses) {
+                if let Some(p) = scan_expr_for_weight_ref(arena, cond, interner) {
                     return Some(p);
                 }
-                if let Some(p) = scan_block_for_weight_ref(body, interner) {
+                if let Some(p) = scan_block_for_weight_ref(arena, &body, interner) {
                     return Some(p);
                 }
             }
             else_block
                 .as_ref()
-                .and_then(|b| scan_block_for_weight_ref(b, interner))
+                .and_then(|b| scan_block_for_weight_ref(arena, b, interner))
         }
-        StmtKind::While { condition, body, .. } => scan_expr_for_weight_ref(condition, interner)
-            .or_else(|| scan_block_for_weight_ref(body, interner)),
-        StmtKind::For { iterable, body, .. } => scan_expr_for_weight_ref(iterable, interner)
-            .or_else(|| scan_block_for_weight_ref(body, interner)),
-        StmtKind::WhileLet { expr, body, .. } => scan_expr_for_weight_ref(expr, interner)
-            .or_else(|| scan_block_for_weight_ref(body, interner)),
+        StmtKind::While { condition, body, .. } => scan_expr_for_weight_ref(arena, condition, interner)
+            .or_else(|| scan_block_for_weight_ref(arena, &body, interner)),
+        StmtKind::For { iterable, body, .. } => scan_expr_for_weight_ref(arena, iterable, interner)
+            .or_else(|| scan_block_for_weight_ref(arena, &body, interner)),
+        StmtKind::WhileLet { expr, body, .. } => scan_expr_for_weight_ref(arena, expr, interner)
+            .or_else(|| scan_block_for_weight_ref(arena, &body, interner)),
         StmtKind::Match { subject, arms } => {
-            if let Some(p) = scan_expr_for_weight_ref(subject, interner) {
+            if let Some(p) = scan_expr_for_weight_ref(arena, subject, interner) {
                 return Some(p);
             }
-            for arm in arms {
-                if let Some(p) = scan_block_for_weight_ref(&arm.body, interner) {
+            for arm in arena.match_arms(arms) {
+                if let Some(p) = scan_block_for_weight_ref(arena, &arm.body, interner) {
                     return Some(p);
                 }
             }
             None
         }
-        StmtKind::FnDef(f) => scan_fn_def_for_weight_ref(f, interner),
-        StmtKind::ModelDef(m) => scan_model_def_for_weight_ref(m, interner),
-        StmtKind::TrainBlock(tb) => scan_train_block_for_weight_ref(tb, interner),
+        StmtKind::FnDef(f) => scan_fn_def_for_weight_ref(arena, &f, interner),
+        StmtKind::ModelDef(m) => scan_model_def_for_weight_ref(arena, &m, interner),
+        StmtKind::TrainBlock(tb) => scan_train_block_for_weight_ref(arena, &tb, interner),
         // CPKD: distill blocks can also reference load_safetensors in their
         // config/sections (e.g. teacher weight loading in data: or step()).
         StmtKind::DistillBlock(db) => {
-            for arg in db.config.iter().chain(db.loss.iter()) {
-                if let Some(p) = scan_expr_for_weight_ref(&arg.value, interner) {
+            for arg in arena.args(db.config).iter().chain(arena.args(db.loss).iter()) {
+                if let Some(p) = scan_expr_for_weight_ref(arena, arg.value, interner) {
                     return Some(p);
                 }
             }
-            scan_train_sections_for_weight_ref(&db.sections, interner)
+            scan_train_sections_for_weight_ref(arena, arena.train_sections(db.sections), interner)
         }
         StmtKind::Decorated { decorators, stmt } => {
-            for d in decorators {
-                if let Some(args) = &d.args {
-                    for arg in args {
-                        if let Some(p) = scan_expr_for_weight_ref(&arg.value, interner) {
+            for d in arena.decorators(decorators) {
+                if let Some(args) = d.args {
+                    for arg in arena.args(args) {
+                        if let Some(p) = scan_expr_for_weight_ref(arena, arg.value, interner) {
                             return Some(p);
                         }
                     }
                 }
             }
-            scan_stmt_for_weight_ref(stmt, interner)
+            scan_stmt_for_weight_ref(arena, stmt, interner)
         }
         _ => None,
     }
 }
 
-fn scan_block_for_weight_ref(block: &Block, interner: &Interner) -> Option<PathBuf> {
-    for s in &block.stmts {
-        if let Some(p) = scan_stmt_for_weight_ref(s, interner) {
+fn scan_block_for_weight_ref(arena: &AstArena, block: &Block, interner: &Interner) -> Option<PathBuf> {
+    for &s in arena.stmts(block.stmts) {
+        if let Some(p) = scan_stmt_for_weight_ref(arena, s, interner) {
             return Some(p);
         }
     }
     None
 }
 
-fn scan_fn_def_for_weight_ref(f: &FnDef, interner: &Interner) -> Option<PathBuf> {
-    scan_block_for_weight_ref(&f.body, interner)
+fn scan_fn_def_for_weight_ref(arena: &AstArena, f: &FnDef, interner: &Interner) -> Option<PathBuf> {
+    scan_block_for_weight_ref(arena, &f.body, interner)
 }
 
-fn scan_model_def_for_weight_ref(m: &ModelDef, interner: &Interner) -> Option<PathBuf> {
-    for member in &m.members {
-        match member {
+fn scan_model_def_for_weight_ref(arena: &AstArena, m: &ModelDef, interner: &Interner) -> Option<PathBuf> {
+    for member in arena.model_members(m.members) {
+        match *member {
             ModelMember::LayerDecl { init, .. } => {
                 if let Some(e) = init
-                    && let Some(p) = scan_expr_for_weight_ref(e, interner)
+                    && let Some(p) = scan_expr_for_weight_ref(arena, e, interner)
                 {
                     return Some(p);
                 }
             }
             ModelMember::Method(f, _decorators) => {
-                if let Some(p) = scan_fn_def_for_weight_ref(f, interner) {
+                if let Some(p) = scan_fn_def_for_weight_ref(arena, &f, interner) {
                     return Some(p);
                 }
             }
@@ -217,24 +219,25 @@ fn scan_model_def_for_weight_ref(m: &ModelDef, interner: &Interner) -> Option<Pa
     None
 }
 
-fn scan_train_block_for_weight_ref(tb: &TrainBlock, interner: &Interner) -> Option<PathBuf> {
-    for arg in &tb.config {
-        if let Some(p) = scan_expr_for_weight_ref(&arg.value, interner) {
+fn scan_train_block_for_weight_ref(arena: &AstArena, tb: &TrainBlock, interner: &Interner) -> Option<PathBuf> {
+    for arg in arena.args(tb.config) {
+        if let Some(p) = scan_expr_for_weight_ref(arena, arg.value, interner) {
             return Some(p);
         }
     }
-    scan_train_sections_for_weight_ref(&tb.sections, interner)
+    scan_train_sections_for_weight_ref(arena, arena.train_sections(tb.sections), interner)
 }
 
 fn scan_train_sections_for_weight_ref(
+    arena: &AstArena,
     sections: &[TrainSection],
     interner: &Interner,
 ) -> Option<PathBuf> {
     for section in sections {
-        match section {
+        match *section {
             TrainSection::Data(stmts) => {
-                for s in stmts {
-                    if let Some(p) = scan_stmt_for_weight_ref(s, interner) {
+                for &s in arena.stmts(stmts) {
+                    if let Some(p) = scan_stmt_for_weight_ref(arena, s, interner) {
                         return Some(p);
                     }
                 }
@@ -242,24 +245,24 @@ fn scan_train_sections_for_weight_ref(
             TrainSection::Optimizer(e)
             | TrainSection::Scheduler(e)
             | TrainSection::Distribute(e) => {
-                if let Some(p) = scan_expr_for_weight_ref(e, interner) {
+                if let Some(p) = scan_expr_for_weight_ref(arena, e, interner) {
                     return Some(p);
                 }
             }
             TrainSection::Step { body, .. } | TrainSection::Eval { body, .. } => {
-                if let Some(p) = scan_block_for_weight_ref(body, interner) {
+                if let Some(p) = scan_block_for_weight_ref(arena, &body, interner) {
                     return Some(p);
                 }
             }
             TrainSection::Callbacks(callbacks) => {
-                for cb in callbacks {
-                    if let Some(p) = scan_block_for_weight_ref(&cb.body, interner) {
+                for cb in arena.callbacks(callbacks) {
+                    if let Some(p) = scan_block_for_weight_ref(arena, &cb.body, interner) {
                         return Some(p);
                     }
                 }
             }
             TrainSection::Stmt(s) => {
-                if let Some(p) = scan_stmt_for_weight_ref(s, interner) {
+                if let Some(p) = scan_stmt_for_weight_ref(arena, s, interner) {
                     return Some(p);
                 }
             }
@@ -268,47 +271,47 @@ fn scan_train_sections_for_weight_ref(
     None
 }
 
-fn scan_expr_for_weight_ref(expr: &Expr, interner: &Interner) -> Option<PathBuf> {
-    if let Some(p) = match_load_safetensors_call(expr, interner) {
+fn scan_expr_for_weight_ref(arena: &AstArena, expr: ExprId, interner: &Interner) -> Option<PathBuf> {
+    if let Some(p) = match_load_safetensors_call(arena, expr, interner) {
         return Some(p);
     }
     // Recurse into sub-expressions for nested calls.
-    match &expr.kind {
+    match *arena.expr_kind(expr) {
         ExprKind::Call { callee, args } => {
-            if let Some(p) = scan_expr_for_weight_ref(callee, interner) {
+            if let Some(p) = scan_expr_for_weight_ref(arena, callee, interner) {
                 return Some(p);
             }
-            for a in args {
-                if let Some(p) = scan_expr_for_weight_ref(&a.value, interner) {
+            for a in arena.args(args) {
+                if let Some(p) = scan_expr_for_weight_ref(arena, a.value, interner) {
                     return Some(p);
                 }
             }
             None
         }
-        ExprKind::BinaryOp { left, right, .. } => scan_expr_for_weight_ref(left, interner)
-            .or_else(|| scan_expr_for_weight_ref(right, interner)),
-        ExprKind::UnaryOp { operand, .. } => scan_expr_for_weight_ref(operand, interner),
+        ExprKind::BinaryOp { left, right, .. } => scan_expr_for_weight_ref(arena, left, interner)
+            .or_else(|| scan_expr_for_weight_ref(arena, right, interner)),
+        ExprKind::UnaryOp { operand, .. } => scan_expr_for_weight_ref(arena, operand, interner),
         ExprKind::Subscript { object, index } => {
-            if let Some(p) = scan_expr_for_weight_ref(object, interner) {
+            if let Some(p) = scan_expr_for_weight_ref(arena, object, interner) {
                 return Some(p);
             }
-            scan_subscript_for_weight_ref(index, interner)
+            scan_subscript_for_weight_ref(arena, index, interner)
         }
-        ExprKind::MemberAccess { object, .. } => scan_expr_for_weight_ref(object, interner),
+        ExprKind::MemberAccess { object, .. } => scan_expr_for_weight_ref(arena, object, interner),
         ExprKind::TupleLiteral(items) | ExprKind::ListLiteral(items) => {
-            for e in items {
-                if let Some(p) = scan_expr_for_weight_ref(e, interner) {
+            for &e in arena.exprs(items) {
+                if let Some(p) = scan_expr_for_weight_ref(arena, e, interner) {
                     return Some(p);
                 }
             }
             None
         }
         ExprKind::DictLiteral(pairs) => {
-            for (k, v) in pairs {
-                if let Some(p) = scan_expr_for_weight_ref(k, interner) {
+            for &(k, v) in arena.pair_exprs(pairs) {
+                if let Some(p) = scan_expr_for_weight_ref(arena, k, interner) {
                     return Some(p);
                 }
-                if let Some(p) = scan_expr_for_weight_ref(v, interner) {
+                if let Some(p) = scan_expr_for_weight_ref(arena, v, interner) {
                     return Some(p);
                 }
             }
@@ -318,41 +321,38 @@ fn scan_expr_for_weight_ref(expr: &Expr, interner: &Interner) -> Option<PathBuf>
             condition,
             then_expr,
             else_expr,
-        } => scan_expr_for_weight_ref(condition, interner)
-            .or_else(|| scan_expr_for_weight_ref(then_expr, interner))
-            .or_else(|| scan_expr_for_weight_ref(else_expr, interner)),
-        ExprKind::Pipe { left, right } => scan_expr_for_weight_ref(left, interner)
-            .or_else(|| scan_expr_for_weight_ref(right, interner)),
+        } => scan_expr_for_weight_ref(arena, condition, interner)
+            .or_else(|| scan_expr_for_weight_ref(arena, then_expr, interner))
+            .or_else(|| scan_expr_for_weight_ref(arena, else_expr, interner)),
+        ExprKind::Pipe { left, right } => scan_expr_for_weight_ref(arena, left, interner)
+            .or_else(|| scan_expr_for_weight_ref(arena, right, interner)),
         ExprKind::Paren(inner) => {
-            scan_expr_for_weight_ref(inner, interner)
+            scan_expr_for_weight_ref(arena, inner, interner)
         }
-        ExprKind::Lambda { body, .. } => scan_expr_for_weight_ref(body, interner),
-        ExprKind::BlockExpr(b) => scan_block_for_weight_ref(b, interner),
+        ExprKind::Lambda { body, .. } => scan_expr_for_weight_ref(arena, body, interner),
+        ExprKind::BlockExpr(b) => scan_block_for_weight_ref(arena, &b, interner),
         _ => None,
     }
 }
 
 fn scan_subscript_for_weight_ref(
-    index: &SubscriptKind,
+    arena: &AstArena,
+    index: SubscriptId,
     interner: &Interner,
 ) -> Option<PathBuf> {
-    match index {
-        SubscriptKind::Index(e) => scan_expr_for_weight_ref(e, interner),
+    match *arena.subscript(index) {
+        SubscriptKind::Index(e) => scan_expr_for_weight_ref(arena, e, interner),
         SubscriptKind::Slice { lower, upper, step } => lower
-            .as_ref()
-            .and_then(|e| scan_expr_for_weight_ref(e, interner))
+            .and_then(|e| scan_expr_for_weight_ref(arena, e, interner))
             .or_else(|| {
-                upper
-                    .as_ref()
-                    .and_then(|e| scan_expr_for_weight_ref(e, interner))
+                upper.and_then(|e| scan_expr_for_weight_ref(arena, e, interner))
             })
             .or_else(|| {
-                step.as_ref()
-                    .and_then(|e| scan_expr_for_weight_ref(e, interner))
+                step.and_then(|e| scan_expr_for_weight_ref(arena, e, interner))
             }),
         SubscriptKind::MultiDim(kinds) => {
-            for k in kinds {
-                if let Some(p) = scan_subscript_for_weight_ref(k, interner) {
+            for &k in arena.subscript_slice(kinds) {
+                if let Some(p) = scan_subscript_for_weight_ref(arena, k, interner) {
                     return Some(p);
                 }
             }
@@ -361,23 +361,23 @@ fn scan_subscript_for_weight_ref(
     }
 }
 
-fn match_load_safetensors_call(expr: &Expr, interner: &Interner) -> Option<PathBuf> {
-    let ExprKind::Call { callee, args } = &expr.kind else {
+fn match_load_safetensors_call(arena: &AstArena, expr: ExprId, interner: &Interner) -> Option<PathBuf> {
+    let ExprKind::Call { callee, args } = *arena.expr_kind(expr) else {
         return None;
     };
-    let ExprKind::Ident(sym) = &callee.kind else {
+    let ExprKind::Ident(sym) = *arena.expr_kind(callee) else {
         return None;
     };
     let name = interner.resolve(sym.0)?;
     if name != "load_safetensors" {
         return None;
     }
-    first_string_literal_arg(args).map(PathBuf::from)
+    first_string_literal_arg(arena, arena.args(args)).map(PathBuf::from)
 }
 
-fn first_string_literal_arg(args: &[Arg]) -> Option<String> {
-    args.iter().find_map(|a| match &a.value.kind {
-        ExprKind::StringLiteral(s) => Some(s.clone()),
+fn first_string_literal_arg(arena: &AstArena, args: &[Arg]) -> Option<String> {
+    args.iter().find_map(|a| match *arena.expr_kind(a.value) {
+        ExprKind::StringLiteral(s) => Some(arena.str(s).to_string()),
         _ => None,
     })
 }
@@ -386,23 +386,23 @@ fn first_string_literal_arg(args: &[Arg]) -> Option<String> {
 // @cpdt(weight_aware=...) decorator scanner
 // ---------------------------------------------------------------------------
 
-fn scan_stmt_for_cpdt_weight_aware(stmt: &Stmt, interner: &Interner) -> Option<bool> {
-    match &stmt.kind {
+fn scan_stmt_for_cpdt_weight_aware(arena: &AstArena, stmt: StmtId, interner: &Interner) -> Option<bool> {
+    match *arena.stmt_kind(stmt) {
         StmtKind::Decorated { decorators, stmt: inner } => {
-            for d in decorators {
-                if let Some(b) = extract_cpdt_weight_aware(d, interner) {
+            for d in arena.decorators(decorators) {
+                if let Some(b) = extract_cpdt_weight_aware(arena, d, interner) {
                     return Some(b);
                 }
             }
-            scan_stmt_for_cpdt_weight_aware(inner, interner)
+            scan_stmt_for_cpdt_weight_aware(arena, inner, interner)
         }
         // Decorators don't appear deep inside blocks in common CPDT use,
         // but recursing into nested containers keeps the walker honest.
-        StmtKind::FnDef(f) => scan_block_for_cpdt_weight_aware(&f.body, interner),
+        StmtKind::FnDef(f) => scan_block_for_cpdt_weight_aware(arena, &f.body, interner),
         StmtKind::ModelDef(m) => {
-            for member in &m.members {
-                if let ModelMember::Method(f, _decorators) = member
-                    && let Some(b) = scan_block_for_cpdt_weight_aware(&f.body, interner)
+            for member in arena.model_members(m.members) {
+                if let ModelMember::Method(f, _decorators) = *member
+                    && let Some(b) = scan_block_for_cpdt_weight_aware(arena, &f.body, interner)
                 {
                     return Some(b);
                 }
@@ -410,9 +410,9 @@ fn scan_stmt_for_cpdt_weight_aware(stmt: &Stmt, interner: &Interner) -> Option<b
             None
         }
         StmtKind::TrainBlock(tb) => {
-            for section in &tb.sections {
-                if let TrainSection::Stmt(s) = section
-                    && let Some(b) = scan_stmt_for_cpdt_weight_aware(s, interner)
+            for section in arena.train_sections(tb.sections) {
+                if let TrainSection::Stmt(s) = *section
+                    && let Some(b) = scan_stmt_for_cpdt_weight_aware(arena, s, interner)
                 {
                     return Some(b);
                 }
@@ -423,31 +423,32 @@ fn scan_stmt_for_cpdt_weight_aware(stmt: &Stmt, interner: &Interner) -> Option<b
     }
 }
 
-fn scan_block_for_cpdt_weight_aware(block: &Block, interner: &Interner) -> Option<bool> {
-    for s in &block.stmts {
-        if let Some(b) = scan_stmt_for_cpdt_weight_aware(s, interner) {
+fn scan_block_for_cpdt_weight_aware(arena: &AstArena, block: &Block, interner: &Interner) -> Option<bool> {
+    for &s in arena.stmts(block.stmts) {
+        if let Some(b) = scan_stmt_for_cpdt_weight_aware(arena, s, interner) {
             return Some(b);
         }
     }
     None
 }
 
-fn extract_cpdt_weight_aware(d: &Decorator, interner: &Interner) -> Option<bool> {
-    if d.name.len() != 1 {
+fn extract_cpdt_weight_aware(arena: &AstArena, d: &Decorator, interner: &Interner) -> Option<bool> {
+    let name = arena.symbols(d.name);
+    if name.len() != 1 {
         return None;
     }
-    let dname = interner.resolve(d.name[0].0)?;
+    let dname = interner.resolve(name[0].0)?;
     if dname != "cpdt" {
         return None;
     }
-    let args = d.args.as_ref()?;
-    for arg in args {
+    let args = d.args?;
+    for arg in arena.args(args) {
         let Some(name_sym) = arg.name else {
             continue;
         };
         let aname = interner.resolve(name_sym.0)?;
         if aname == "weight_aware"
-            && let ExprKind::BoolLiteral(b) = arg.value.kind
+            && let ExprKind::BoolLiteral(b) = *arena.expr_kind(arg.value)
         {
             return Some(b);
         }

@@ -3,7 +3,7 @@
 from nsl.nn.losses import cross_entropy
 
 model TinyLinear:
-    w: Tensor = randn([16, 100])
+    param w: Tensor = randn([16, 100])
 
     fn forward(self, x: Tensor) -> Tensor:
         return x @ self.w

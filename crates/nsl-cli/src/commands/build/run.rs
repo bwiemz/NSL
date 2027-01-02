@@ -62,6 +62,13 @@ pub(crate) fn build_to_temp(
     if let Some(slot) = options.cpdt.plan_out.as_ref()
         && let Some(plan) = slot.lock().ok().and_then(|g| g.clone())
     {
+        #[cfg(not(feature = "experimental-cpdt"))]
+        if options.cpdt.report_requested {
+            let _ = (&plan, &options.weights.file);
+            println!("CPDT report requires `--features experimental-cpdt`");
+        }
+        #[cfg(feature = "experimental-cpdt")]
+        {
         for diag in &plan.override_diagnostics {
             nsl_log::nsl_log!(INFO, "cpdt", 
                 "[cpdt] scope:global wggo-override-rejected requested={} applied={} reason={:?}",
@@ -82,6 +89,7 @@ pub(crate) fn build_to_temp(
                     "weights:       none (no --weights flag and no AST load_safetensors)"
                 ),
             }
+        }
         }
     }
 

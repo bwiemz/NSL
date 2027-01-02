@@ -1,0 +1,8 @@
+from nsl.nn.norms import RMSNorm
+
+model ScaleBlock(dim: int, factor: float):
+    param norm: RMSNorm = RMSNorm(dim)
+    scale: float = factor
+
+    fn forward(self, x: Tensor) -> Tensor:
+        return self.norm.forward(x) * full([1], self.scale)

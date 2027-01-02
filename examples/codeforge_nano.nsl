@@ -44,34 +44,34 @@ let target_ids = tensor_slice(tokens, 0, 1, SEQ_LEN + 1)
 
 model CodeForgeNano:
     # Token embedding: [vocab_size, dim]
-    embed_w: Tensor = randn([256, 64])
+    param embed_w: Tensor = randn([256, 64])
 
     # --- Transformer Block (single layer) ---
 
     # Attention pre-norm (RMSNorm)
-    attn_norm_w: Tensor = ones([64])
+    param attn_norm_w: Tensor = ones([64])
 
     # Single-head attention projections Q, K, V, O
-    wq: Tensor = randn([64, 64])
-    wk: Tensor = randn([64, 64])
-    wv: Tensor = randn([64, 64])
-    wo: Tensor = randn([64, 64])
+    param wq: Tensor = randn([64, 64])
+    param wk: Tensor = randn([64, 64])
+    param wv: Tensor = randn([64, 64])
+    param wo: Tensor = randn([64, 64])
 
     # FFN pre-norm (RMSNorm)
-    ffn_norm_w: Tensor = ones([64])
+    param ffn_norm_w: Tensor = ones([64])
 
     # SwiGLU FFN: gate and up projections, then down projection
     # SwiGLU(x) = (silu(x @ W_gate) * (x @ W_up)) @ W_down
-    w_gate: Tensor = randn([170, 64])
-    w_up: Tensor = randn([170, 64])
-    w_down: Tensor = randn([64, 170])
+    param w_gate: Tensor = randn([170, 64])
+    param w_up: Tensor = randn([170, 64])
+    param w_down: Tensor = randn([64, 170])
 
     # Final norm before LM head (RMSNorm)
-    final_norm_w: Tensor = ones([64])
+    param final_norm_w: Tensor = ones([64])
 
     # Language model head: projects back to vocab
-    lm_head_w: Tensor = randn([256, 64])
-    lm_head_b: Tensor = zeros([256])
+    param lm_head_w: Tensor = randn([256, 64])
+    param lm_head_b: Tensor = zeros([256])
 
     fn forward(self, x: Tensor) -> Tensor:
         # --- Embedding ---

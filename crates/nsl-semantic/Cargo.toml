@@ -16,6 +16,25 @@ nsl-errors.workspace = true
 nsl-lexer.workspace = true
 nsl-ast.workspace = true
 nsl-abi.workspace = true
+serde.workspace = true
+sha2 = "0.11"
+
+[features]
+default = []
+experimental-wrga = []
+experimental-cep = []
+experimental-cfie = []
+experimental-csha = []
+experimental-cpdt = []
+experimental-cpkd = []
+experimental-all = [
+    "experimental-wrga",
+    "experimental-cep",
+    "experimental-cfie",
+    "experimental-csha",
+    "experimental-cpdt",
+    "experimental-cpkd",
+]
 
 [dev-dependencies]
 string-interner.workspace = true

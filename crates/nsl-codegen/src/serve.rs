@@ -296,43 +296,43 @@ impl Compiler<'_> {
         let mut decode_workers: i64 = 1;
         let mut kv_transfer_backend: String = "auto".to_string();
 
-        for entry in &serve.config {
+        for entry in self.arena.serve_configs(serve.config).to_vec() {
             let key_name = self.resolve_sym(entry.key).to_string();
             match key_name.as_str() {
                 "max_batch" => {
-                    if let nsl_ast::expr::ExprKind::IntLiteral(v) = &entry.value.kind {
+                    if let nsl_ast::expr::ExprKind::IntLiteral(v) = self.arena.expr_kind(entry.value) {
                         max_batch = *v;
                     }
                 }
                 // CFIE: the paper spells this key `max_seq`; accept both.
                 "max_seq_len" | "max_seq" => {
-                    if let nsl_ast::expr::ExprKind::IntLiteral(v) = &entry.value.kind {
+                    if let nsl_ast::expr::ExprKind::IntLiteral(v) = self.arena.expr_kind(entry.value) {
                         max_seq_len = *v;
                     }
                 }
                 "kv_blocks" => {
-                    if let nsl_ast::expr::ExprKind::IntLiteral(v) = &entry.value.kind {
+                    if let nsl_ast::expr::ExprKind::IntLiteral(v) = self.arena.expr_kind(entry.value) {
                         kv_blocks = *v;
                     }
                 }
                 "prefill_chunk" => {
-                    if let nsl_ast::expr::ExprKind::IntLiteral(v) = &entry.value.kind {
+                    if let nsl_ast::expr::ExprKind::IntLiteral(v) = self.arena.expr_kind(entry.value) {
                         prefill_chunk = *v;
                     }
                 }
                 "prefill_workers" => {
-                    if let nsl_ast::expr::ExprKind::IntLiteral(v) = &entry.value.kind {
+                    if let nsl_ast::expr::ExprKind::IntLiteral(v) = self.arena.expr_kind(entry.value) {
                         prefill_workers = *v;
                     }
                 }
                 "decode_workers" => {
-                    if let nsl_ast::expr::ExprKind::IntLiteral(v) = &entry.value.kind {
+                    if let nsl_ast::expr::ExprKind::IntLiteral(v) = self.arena.expr_kind(entry.value) {
                         decode_workers = *v;
                     }
                 }
                 "kv_transfer" => {
-                    if let nsl_ast::expr::ExprKind::StringLiteral(s) = &entry.value.kind {
-                        kv_transfer_backend = s.clone();
+                    if let nsl_ast::expr::ExprKind::StringLiteral(s) = self.arena.expr_kind(entry.value) {
+                        kv_transfer_backend = self.arena.str(*s).to_owned();
                     }
                 }
                 // CFIE config keys: consumed by `run_cfie_for_serve`
@@ -347,7 +347,7 @@ impl Compiler<'_> {
                 | "rope_theta" | "norm_eps" | "weights" | "tokenizer" | "prompt"
                 | "max_new_tokens" | "eos_token_id" => {}
                 _ => {
-                    self.compile_expr(builder, state, &entry.value)?;
+                    self.compile_expr(builder, state, entry.value)?;
                 }
             }
         }
@@ -496,13 +496,13 @@ impl Compiler<'_> {
 
             // CFIE Cycle 11: the FIRST param (the prompt) is initialised to
             // the baked prompt-token host i64 array pointer.
-            for endpoint in &serve.endpoints {
-                self.bind_endpoint_params(builder, state, endpoint, cfie_prompt_ptr)?;
+            for endpoint in self.arena.endpoints(serve.endpoints).to_vec() {
+                self.bind_endpoint_params(builder, state, &endpoint, cfie_prompt_ptr)?;
                 // Endpoint bodies are checker-scoped; scope their
                 // fn-value bindings (review MEDIUM on 682641ca, same
                 // class as the grad-body gap).
                 state.push_fn_binding_scope();
-                for stmt in &endpoint.body.stmts {
+                for stmt in self.arena.stmts(endpoint.body.stmts).to_vec() {
                     self.compile_stmt(builder, state, stmt)?;
                 }
                 state.pop_fn_binding_scope();
@@ -802,7 +802,7 @@ impl Compiler<'_> {
         let resolve = |sym: nsl_ast::Symbol| -> String {
             interner.resolve(sym.0).unwrap_or("").to_string()
         };
-        let cfg = crate::cfie_serve::extract(serve, &resolve);
+        let cfg = crate::cfie_serve::extract(&self.arena, serve, &resolve);
 
         let decorator_mode = self.cfie_decorator_mode.take();
         let decorator_target = self.cfie_decorator_target.take();
@@ -1334,8 +1334,9 @@ impl Compiler<'_> {
         // Step 2: Branch on role
         // As before an `if`: a borrowed name a body assigns takes its
         // reference while every role still runs this code.
-        let bodies: Vec<_> = serve.endpoints.iter().map(|endpoint| &endpoint.body).collect();
-        self.materialize_non_owning_aliases_before_branch(builder, state, &bodies)?;
+        let bodies: Vec<_> = self.arena.endpoints(serve.endpoints).iter().map(|endpoint| endpoint.body).collect();
+        let body_refs: Vec<_> = bodies.iter().collect();
+        self.materialize_non_owning_aliases_before_branch(builder, state, &body_refs)?;
         let router_block = builder.create_block();
         let check_prefill_block = builder.create_block();
         let prefill_block = builder.create_block();
@@ -1388,11 +1389,11 @@ impl Compiler<'_> {
         let dataloader_symbols = state.dataloader_symbols.clone();
         let dataloader_vars = state.cleanup.dataloader_vars.clone();
         state.flags.conditional_depth += 1;
-        for endpoint in &serve.endpoints {
-            self.bind_endpoint_params(builder, state, endpoint, None)?;
+        for endpoint in self.arena.endpoints(serve.endpoints).to_vec() {
+            self.bind_endpoint_params(builder, state, &endpoint, None)?;
             // Same scoping as the monolithic serve path above.
             state.push_fn_binding_scope();
-            for stmt in &endpoint.body.stmts {
+            for stmt in self.arena.stmts(endpoint.body.stmts).to_vec() {
                 self.compile_stmt(builder, state, stmt)?;
             }
             state.pop_fn_binding_scope();
@@ -1474,10 +1475,11 @@ impl Compiler<'_> {
         endpoint: &nsl_ast::block::EndpointDef,
         first: Option<cranelift_codegen::ir::Value>,
     ) -> Result<(), CodegenError> {
-        for (i, param) in endpoint.params.iter().enumerate() {
-            let is_str = param.type_ann.as_ref().is_some_and(|ann| {
-                matches!(ann.kind, nsl_ast::types::TypeExprKind::Named(sym)
-                    if self.resolve_sym(sym) == "str")
+        let params = self.arena.params(endpoint.params).to_vec();
+        for (i, param) in params.iter().enumerate() {
+            let is_str = param.type_ann.is_some_and(|ann| {
+                matches!(self.arena.type_kind(ann), nsl_ast::types::TypeExprKind::Named(sym)
+                    if self.resolve_sym(*sym) == "str")
             });
             let init_val = match first {
                 Some(prompt) if i == 0 => prompt,

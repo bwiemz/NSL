@@ -1,12 +1,12 @@
 model Inner(dim: int):
-    w: Tensor = randn([dim, dim])
+    param w: Tensor = randn([dim, dim])
 
     fn forward(self, x: Tensor) -> Tensor:
         return x @ self.w
 
 model Outer(dim: int):
-    inner: Inner = Inner(dim)
-    b: Tensor = zeros([dim])
+    param inner: Inner = Inner(dim)
+    param b: Tensor = zeros([dim])
 
     fn forward(self, x: Tensor) -> Tensor:
         let h = self.inner.forward(x)

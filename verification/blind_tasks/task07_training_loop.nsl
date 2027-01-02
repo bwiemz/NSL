@@ -1,0 +1,29 @@
+from nsl.nn.losses import mse_loss
+
+model TinyReg:
+    param w: Tensor = ones([3, 1])
+
+    fn forward(self, x: Tensor) -> Tensor:
+        return x @ self.w
+
+let m = TinyReg()
+let x = ones([4, 3])
+let y = zeros([4, 1])
+let first_loss = 999.0
+let last_loss = 999.0
+
+train(model: m, epochs: 8, grad_clip: 1.0):
+    optimizer: AdamW(lr: 0.05, wd: 0.0)
+    scheduler: warmup_cosine(warmup_steps: 2, total_steps: 8, min_lr: 0.005)
+    step(batch):
+        let pred = m.forward(x)
+        let loss = mse_loss(pred, y)
+        return loss
+    callbacks:
+        on_step(step, loss):
+            if step == 1:
+                first_loss = loss.item()
+            last_loss = loss.item()
+
+assert(last_loss < first_loss, "training loss did not decrease")
+print("TASK07_PASS")

@@ -35,18 +35,42 @@ pub enum CheckpointPolicy {
 
 /// Set of effects a function may perform. Bitset for efficient composition.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Default)]
-pub struct EffectSet(u8);
+pub struct EffectSet(pub u16);
 
 impl EffectSet {
     pub const PURE: EffectSet = EffectSet(0);
-    pub const IO: EffectSet = EffectSet(0b0001);
-    pub const RANDOM: EffectSet = EffectSet(0b0010);
-    pub const MUTATION: EffectSet = EffectSet(0b0100);
-    pub const COMMUNICATION: EffectSet = EffectSet(0b1000);
+    pub const IO: EffectSet = EffectSet(1 << 0);
+    pub const FS: EffectSet = EffectSet(1 << 1);
+    pub const RANDOM: EffectSet = EffectSet(1 << 2);
+    pub const MUTATION: EffectSet = EffectSet(1 << 3);
+    pub const GPU: EffectSet = EffectSet(1 << 4);
+    pub const GRAD: EffectSet = EffectSet(1 << 5);
+    pub const COMMUNICATION: EffectSet = EffectSet(1 << 6);
+    pub const COMM: EffectSet = Self::COMMUNICATION;
 
     /// Union of two effect sets (caller inherits callee's effects).
     pub fn union(self, other: EffectSet) -> EffectSet {
         EffectSet(self.0 | other.0)
+    }
+
+    /// Subtract effects handled locally (e.g. via `provide { ... }:`).
+    pub fn without(self, handled: EffectSet) -> EffectSet {
+        EffectSet(self.0 & !handled.0)
+    }
+
+    /// Parse a canonical or legacy effect name from `needs { ... }` / `provide { ... }`.
+    pub fn parse(name: &str) -> Option<EffectSet> {
+        match name {
+            "Io" | "IO" | "io" => Some(Self::IO),
+            "Fs" | "FS" | "fs" => Some(Self::FS),
+            "Random" | "random" => Some(Self::RANDOM),
+            "Mutation" | "mutation" => Some(Self::MUTATION),
+            "Gpu" | "GPU" | "gpu" => Some(Self::GPU),
+            "Grad" | "grad" => Some(Self::GRAD),
+            "Comm" | "Communication" | "comm" | "communication" => Some(Self::COMMUNICATION),
+            "Pure" | "pure" => Some(Self::PURE),
+            _ => None,
+        }
     }
 
     /// Check if this set contains a specific effect.
@@ -59,13 +83,29 @@ impl EffectSet {
         self.0 == 0
     }
 
+    /// Canonical NSL source names for `needs { ... }` clauses.
+    pub fn canonical_names(self) -> Vec<&'static str> {
+        let mut parts = Vec::new();
+        if self.contains(Self::IO) { parts.push("Io"); }
+        if self.contains(Self::FS) { parts.push("Fs"); }
+        if self.contains(Self::RANDOM) { parts.push("Random"); }
+        if self.contains(Self::MUTATION) { parts.push("Mutation"); }
+        if self.contains(Self::GPU) { parts.push("Gpu"); }
+        if self.contains(Self::GRAD) { parts.push("Grad"); }
+        if self.contains(Self::COMMUNICATION) { parts.push("Comm"); }
+        parts
+    }
+
     /// Human-readable effect list.
     pub fn display(&self) -> String {
         if self.is_pure() { return "Pure".to_string(); }
         let mut parts = Vec::new();
         if self.contains(Self::IO) { parts.push("IO"); }
+        if self.contains(Self::FS) { parts.push("Fs"); }
         if self.contains(Self::RANDOM) { parts.push("Random"); }
         if self.contains(Self::MUTATION) { parts.push("Mutation"); }
+        if self.contains(Self::GPU) { parts.push("Gpu"); }
+        if self.contains(Self::GRAD) { parts.push("Grad"); }
         if self.contains(Self::COMMUNICATION) { parts.push("Communication"); }
         parts.join(" + ")
     }
@@ -94,23 +134,40 @@ pub fn classify_builtin_effects(name: &str) -> EffectSet {
     match name {
         // IO effects
         "print" | "println" | "eprint" | "eprintln"
-        | "read_line" | "read_file" | "write_file" | "open" | "close"
+        | "read_line"
         | "nsl_trace_record_op" | "nsl_trace_flush"
-        | "model_save" | "model_load"
-        | "nsl_model_save" | "nsl_model_load" | "nsl_model_load_named"
-        | "nsl_model_load_with_adapters"
-        | "nsl_weights_bind" | "nsl_weights_load_field"
         => EffectSet::IO,
+
+        // Filesystem + in-place model mutation
+        "model_load"
+        | "nsl_model_load" | "nsl_model_load_named"
+        | "nsl_model_load_with_adapters"
+        => EffectSet::FS | EffectSet::MUTATION,
+
+        // Filesystem effects
+        "read_file" | "write_file" | "open" | "close"
+        | "model_save" | "nsl_model_save"
+        | "load_safetensors" | "save_safetensors"
+        | "load_mmap" | "load_jsonl" | "load_csv" | "load_csv_tensor"
+        | "from_hf" | "to_onnx"
+        | "nsl_weights_bind" | "nsl_weights_load_field"
+        => EffectSet::FS,
 
         // Random effects
         "rand" | "randn" | "random" | "random_normal" | "random_uniform"
-        | "dropout" | "bernoulli"
+        | "dropout" | "bernoulli" | "randint" | "randperm" | "multinomial"
         => EffectSet::RANDOM,
 
         // Mutation effects
         "nsl_tensor_add_inplace" | "nsl_tensor_zero_inplace"
         | "nsl_tensor_copy_data" | "nsl_grad_zero"
         => EffectSet::MUTATION,
+
+        // GPU effects
+        "gpu_peak_bytes" | "gpu_alloc_count" | "gpu_surface_peak_bytes"
+        | "gpu_surface_at_peak_bytes" | "gpu_reset_mem_stats"
+        | "nsl_cuda_sync" | "cuda_sync"
+        => EffectSet::GPU,
 
         // Communication effects
         "nsl_tp_all_reduce_sum" | "nsl_tp_all_gather" | "nsl_tp_broadcast"
@@ -128,7 +185,16 @@ pub fn classify_builtin_effects(name: &str) -> EffectSet {
         | "sum" | "mean" | "max" | "min" | "argmax"
         | "nsl_tensor_sum" | "nsl_tensor_mean" | "nsl_tensor_reduce_max"
         | "reshape" | "transpose" | "unsqueeze" | "squeeze" | "cat" | "stack" | "slice" | "contiguous"
+        | "tensor_slice" | "tensor_cat" | "causal_mask" | "scaled_dot_product_attention"
+        | "select" | "expand" | "cumsum" | "argmin"
         | "zeros" | "ones" | "full" | "arange" | "empty" | "floor" | "ceil" | "round"
+        | "zeros_like" | "ones_like" | "full_like" | "one_hot" | "eye" | "linspace" | "tensor"
+        | "topk" | "bias_add" | "gather" | "lt_scalar"
+        | "len" | "range" | "clock" | "int" | "float" | "str" | "bool" | "list" | "dict" | "tuple"
+        | "assert" | "assert_eq" | "assert_close"
+        | "DataLoader" | "TensorLoader"
+        | "Error" | "IoError" | "ShapeMismatch" | "ParseError" | "KeyError"
+        | "ValueError" | "RuntimeError" | "GradError" | "DeviceError"
         | "nsl_tensor_zeros" | "nsl_tensor_ones" | "nsl_tensor_full"
         | "nsl_tensor_reshape" | "nsl_tensor_transpose" | "nsl_tensor_clone"
         | "cross_entropy" | "mse_loss" | "l1_loss" | "bce_loss"
@@ -154,8 +220,14 @@ pub struct EffectChecker {
     /// Inferred effect set for each function.
     fn_effects: HashMap<String, EffectSet>,
 
-    /// Call graph: caller → list of callees.
-    call_graph: HashMap<String, Vec<String>>,
+    /// Effect sets for imported functions and model methods (`fn_name` or `Model.method`).
+    imported_effects: HashMap<String, EffectSet>,
+
+    /// Call graph: caller → list of (callee, effects masked by `provide` at call site).
+    call_graph: HashMap<String, Vec<(String, EffectSet)>>,
+
+    /// Functions with explicit `needs { ... }` declarations and their span.
+    declared_needs: HashMap<String, (EffectSet, nsl_errors::Span)>,
 
     /// Functions annotated @pure.
     pure_fns: HashSet<String>,
@@ -189,7 +261,9 @@ impl EffectChecker {
     pub fn new() -> Self {
         EffectChecker {
             fn_effects: HashMap::new(),
+            imported_effects: HashMap::new(),
             call_graph: HashMap::new(),
+            declared_needs: HashMap::new(),
             pure_fns: HashSet::new(),
             deterministic_fns: HashSet::new(),
             checkpointed_fns: HashSet::new(),
@@ -203,8 +277,39 @@ impl EffectChecker {
 
     /// Register a function's direct (local) effects and its callees.
     pub fn register_function(&mut self, name: &str, local_effects: EffectSet, callees: Vec<String>) {
+        let masked = callees.into_iter().map(|c| (c, EffectSet::PURE)).collect();
+        self.register_function_with_provides(name, local_effects, masked);
+    }
+
+    /// Register a function's direct (local) effects and callees with per-call `provide` masks.
+    pub fn register_function_with_provides(
+        &mut self,
+        name: &str,
+        local_effects: EffectSet,
+        callees: Vec<(String, EffectSet)>,
+    ) {
         self.fn_effects.insert(name.to_string(), local_effects);
         self.call_graph.insert(name.to_string(), callees);
+    }
+
+    /// Record imported functions' and model methods' effective `EffectSet`s.
+    pub fn set_imported_effects(&mut self, effects: HashMap<String, EffectSet>) {
+        self.imported_effects = effects;
+    }
+
+    /// Return the resolved effect map for all functions and methods in this module
+    /// (declared `needs` takes precedence over inferred `fn_effects`).
+    pub fn resolved_fn_effects(&self) -> HashMap<String, EffectSet> {
+        let mut out = self.fn_effects.clone();
+        for (name, &(declared, _)) in &self.declared_needs {
+            out.insert(name.clone(), declared);
+        }
+        out
+    }
+
+    /// Record a function's explicit `needs { ... }` capability contract.
+    pub fn declare_needs(&mut self, name: &str, needs: EffectSet, span: nsl_errors::Span) {
+        self.declared_needs.insert(name.to_string(), (needs, span));
     }
 
     /// Mark a function as @pure.
@@ -253,10 +358,17 @@ impl EffectChecker {
             for name in &names {
                 let callees = self.call_graph.get(name).cloned().unwrap_or_default();
                 let mut total = self.fn_effects.get(name).copied().unwrap_or(EffectSet::PURE);
-                for callee in &callees {
-                    let callee_effects = self.fn_effects.get(callee).copied()
-                        .unwrap_or_else(|| classify_builtin_effects(callee));
-                    total |= callee_effects;
+                for (callee, provided_mask) in &callees {
+                    let callee_effects = if let Some((declared, _)) = self.declared_needs.get(callee) {
+                        *declared
+                    } else if let Some(&local) = self.fn_effects.get(callee) {
+                        local
+                    } else if let Some(&imported) = self.imported_effects.get(callee) {
+                        imported
+                    } else {
+                        classify_builtin_effects(callee)
+                    };
+                    total |= callee_effects.without(*provided_mask);
                 }
                 if total != self.fn_effects.get(name).copied().unwrap_or(EffectSet::PURE) {
                     self.fn_effects.insert(name.clone(), total);
@@ -270,6 +382,34 @@ impl EffectChecker {
 
     /// Validate all @pure, @deterministic, @checkpoint assertions.
     pub fn validate(&mut self) {
+        // Explicit `needs { ... }` contracts
+        let declared: Vec<(String, EffectSet, nsl_errors::Span)> = self
+            .declared_needs
+            .iter()
+            .map(|(k, &(e, s))| (k.clone(), e, s))
+            .collect();
+        for (name, allowed, span) in declared {
+            let inferred = self.fn_effects.get(&name).copied().unwrap_or(EffectSet::PURE);
+            let missing = inferred.without(allowed);
+            if !missing.is_pure() {
+                let needed_list = (allowed | missing).canonical_names().join(", ");
+                self.diagnostics.push(
+                    Diagnostic::error(format!(
+                        "function `{name}` performs effect(s) {} not declared in `needs {{ ... }}`",
+                        missing.display()
+                    ))
+                    .with_code("E0401")
+                    .with_rule("effects.undeclared_need")
+                    .with_label(span, format!("requires {}", missing.canonical_names().join(", ")))
+                    .with_suggestion(nsl_errors::Suggestion::new(
+                        span,
+                        format!("needs {{ {needed_list} }}"),
+                        "declare the missing capabilities in `needs { ... }`",
+                    )),
+                );
+            }
+        }
+
         // @pure: must have no effects
         for name in self.pure_fns.clone() {
             let effects = self.fn_effects.get(&name).copied().unwrap_or(EffectSet::PURE);

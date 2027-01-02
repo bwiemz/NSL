@@ -10,11 +10,46 @@ use nsl_errors::{Level, SourceMap};
 use nsl_lexer::Interner;
 use crate::args::TrainingReportFormat;
 
-pub(crate) fn run_check(file: &PathBuf, dump_tokens: bool, dump_ast: bool, dump_types: bool, linear_types: bool) {
+fn print_check_json(
+    ok: bool,
+    file: &PathBuf,
+    statements: usize,
+    source_map: &SourceMap,
+    diags: &[&nsl_errors::Diagnostic],
+) {
+    let status = if ok { "ok" } else { "error" };
+    let rendered: Vec<String> = diags
+        .iter()
+        .map(|d| source_map.format_diagnostic_json(d))
+        .collect();
+    println!(
+        "{{\"ok\":{ok},\"status\":\"{status}\",\"file\":{},\"statements\":{statements},\"diagnostics\":[{}]}}",
+        serde_json::to_string(&file.display().to_string()).unwrap_or_default(),
+        rendered.join(",")
+    );
+}
+
+pub(crate) fn run_check_with_format(
+    file: &PathBuf,
+    dump_tokens: bool,
+    dump_ast: bool,
+    dump_types: bool,
+    linear_types: bool,
+    format: nsl_errors::OutputFormat,
+) {
     let source = match std::fs::read_to_string(file) {
         Ok(s) => s,
         Err(e) => {
-            nsl_log::nsl_log!(ERROR, "cli", "error: could not read file '{}': {e}", file.display());
+            let msg = format!("could not read file '{}': {e}", file.display());
+            if format == nsl_errors::OutputFormat::Json {
+                println!(
+                    "{{\"ok\":false,\"status\":\"error\",\"file\":{},\"statements\":0,\"diagnostics\":[{{\"level\":\"error\",\"code\":null,\"rule\":\"cli.io\",\"message\":{},\"spans\":[]}}]}}",
+                    serde_json::to_string(&file.display().to_string()).unwrap_or_default(),
+                    serde_json::to_string(&msg).unwrap_or_default()
+                );
+            } else {
+                nsl_log::nsl_log!(ERROR, "cli", "error: {msg}");
+            }
             process::exit(1);
         }
     };
@@ -33,15 +68,19 @@ pub(crate) fn run_check(file: &PathBuf, dump_tokens: bool, dump_ast: bool, dump_
         }
     }
 
-    for diag in &lex_errors {
-        source_map.emit_diagnostic(diag);
+    if format != nsl_errors::OutputFormat::Json {
+        for diag in &lex_errors {
+            source_map.emit_diagnostic_with_format(diag, format);
+        }
     }
 
     // Parse
     let parse_result = nsl_parser::parse(&tokens, &mut interner);
 
-    for diag in &parse_result.diagnostics {
-        source_map.emit_diagnostic(diag);
+    if format != nsl_errors::OutputFormat::Json {
+        for diag in &parse_result.diagnostics {
+            source_map.emit_diagnostic_with_format(diag, format);
+        }
     }
 
     if dump_ast {
@@ -52,31 +91,161 @@ pub(crate) fn run_check(file: &PathBuf, dump_tokens: bool, dump_ast: bool, dump_
     }
 
     // Imported names must exist in the modules they name.
-    let missing = crate::loader::missing_imports(
-        &parse_result.module.stmts,
-        file,
-        &mut interner,
-        &mut |dep, interner| {
-            let source = std::fs::read_to_string(dep).ok()?;
-            let id = source_map.add_file(dep.display().to_string(), source.clone());
-            let (tokens, lexed) = nsl_lexer::tokenize(&source, id, interner);
-            let parsed = nsl_parser::parse(&tokens, interner);
-            // A module that does not parse says nothing about its names.
-            let broken = lexed.iter().chain(&parsed.diagnostics).any(|d| d.level == Level::Error);
-            (!broken).then_some(parsed.module.stmts)
-        },
-    );
-    for diag in &missing {
-        source_map.emit_diagnostic(diag);
+    let stmt_count = parse_result.module.stmts.len() as usize;
+    let missing = {
+        let stmts = parse_result.module.arena.stmts(parse_result.module.stmts).to_vec();
+        crate::loader::missing_imports(
+            &parse_result.module.arena,
+            &stmts,
+            file,
+            &mut interner,
+            &mut |dep, interner| {
+                let source = std::fs::read_to_string(dep).ok()?;
+                let id = source_map.add_file(dep.display().to_string(), source.clone());
+                let (tokens, lexed) = nsl_lexer::tokenize(&source, id, interner);
+                let parsed = nsl_parser::parse(&tokens, interner);
+                // A module that does not parse says nothing about its names.
+                let broken = lexed.iter().chain(&parsed.diagnostics).any(|d| d.level == Level::Error);
+                if broken {
+                    return None;
+                }
+                let dep_stmts = parsed.module.arena.stmts(parsed.module.stmts).to_vec();
+                Some((std::borrow::Cow::Owned(parsed.module.arena), dep_stmts))
+            },
+        )
+    };
+    if format != nsl_errors::OutputFormat::Json {
+        for diag in &missing {
+            source_map.emit_diagnostic_with_format(diag, format);
+        }
     }
 
     // Semantic analysis (with ownership checking when --linear-types is active)
-    // The clone takes the copies of functions that are passed a model.
-    let mut module = parse_result.module.clone();
-    let analysis = crate::specialize::analyze_module(&mut module, &mut interner, linear_types);
+    let mut module = parse_result.module;
+    let has_lex_or_parse_errors = lex_errors
+        .iter()
+        .chain(parse_result.diagnostics.iter())
+        .any(|d| d.level == Level::Error);
+    let has_imports = module.arena.stmts(module.stmts).iter().any(|&s| {
+        matches!(
+            module.arena.stmt_kind(s),
+            nsl_ast::stmt::StmtKind::Import(_) | nsl_ast::stmt::StmtKind::FromImport(_)
+        )
+    });
+    let can_use_incremental_check = !dump_tokens
+        && !dump_ast
+        && !dump_types
+        && missing.is_empty()
+        && !has_lex_or_parse_errors
+        && !has_imports;
+    let def_graph = if can_use_incremental_check {
+        Some(nsl_semantic::incremental::DefGraph::build(&module, &interner))
+    } else {
+        None
+    };
 
-    for diag in &analysis.diagnostics {
-        source_map.emit_diagnostic(diag);
+    if let Some(ref graph) = def_graph
+        && let Some(cached) = crate::incremental_cache::load_check_record(file)
+        && cached.clean
+        && cached.linear_types == linear_types
+        && !crate::incremental_cache::has_removed_defs(graph, &cached.graph)
+    {
+        let plan = graph.diff(&cached.graph);
+        if plan.dirty_defs.is_empty() {
+            if format == nsl_errors::OutputFormat::Json {
+                print_check_json(true, file, stmt_count, &source_map, &[]);
+            } else {
+                println!(
+                    "OK: {} checked successfully ({} statements)",
+                    file.display(),
+                    stmt_count
+                );
+            }
+            return;
+        }
+        if plan.sig_changed_defs.is_empty() {
+            let empty_imports = std::collections::HashMap::new();
+            let empty_param_names = nsl_semantic::ImportedParamNames::default();
+            let only_stmts: std::collections::HashSet<usize> = plan
+                .dirty_defs
+                .iter()
+                .map(|id| graph.nodes[id.0 as usize].stmt_index)
+                .collect();
+            let (partial, _) = nsl_semantic::analyze_with_import_context_selective(
+                &module,
+                &mut interner,
+                &empty_imports,
+                &empty_param_names,
+                linear_types,
+                Some(&only_stmts),
+            );
+            let partial_errors = partial
+                .diagnostics
+                .iter()
+                .filter(|d| d.level == Level::Error)
+                .count();
+            if partial_errors > 0 {
+                if format == nsl_errors::OutputFormat::Json {
+                    let diags: Vec<&nsl_errors::Diagnostic> = lex_errors
+                        .iter()
+                        .chain(parse_result.diagnostics.iter())
+                        .chain(missing.iter())
+                        .chain(partial.diagnostics.iter())
+                        .collect();
+                    print_check_json(false, file, stmt_count, &source_map, &diags);
+                } else {
+                    for diag in &partial.diagnostics {
+                        source_map.emit_diagnostic_with_format(diag, format);
+                    }
+                    nsl_log::nsl_log!(ERROR, "cli", "{partial_errors} error(s) found");
+                }
+                process::exit(1);
+            }
+            if partial.diagnostics.is_empty()
+                && partial.rewrites.is_empty()
+                && partial.model_calls.is_empty()
+            {
+                crate::incremental_cache::save_check_record(
+                    file,
+                    &crate::incremental_cache::CachedCheckRecord {
+                        graph: graph.to_cached_meta(),
+                        linear_types,
+                        clean: true,
+                    },
+                );
+                if format == nsl_errors::OutputFormat::Json {
+                    print_check_json(true, file, stmt_count, &source_map, &[]);
+                } else {
+                    println!(
+                        "OK: {} checked successfully ({} statements)",
+                        file.display(),
+                        stmt_count
+                    );
+                }
+                return;
+            }
+        }
+    }
+
+    let analysis = if has_imports {
+        let (import_types, import_param_names, import_effects) =
+            crate::loader::load_import_context(file, &module, &mut interner);
+        crate::specialize::analyze_module_with_context(
+            &mut module,
+            &mut interner,
+            &import_types,
+            &import_param_names,
+            &import_effects,
+            linear_types,
+        )
+    } else {
+        crate::specialize::analyze_module(&mut module, &mut interner, linear_types)
+    };
+
+    if format != nsl_errors::OutputFormat::Json {
+        for diag in &analysis.diagnostics {
+            source_map.emit_diagnostic_with_format(diag, format);
+        }
     }
 
     if dump_types {
@@ -88,23 +257,43 @@ pub(crate) fn run_check(file: &PathBuf, dump_tokens: bool, dump_ast: bool, dump_
         }
     }
 
-    let total_errors = lex_errors
+    let all_diags: Vec<&nsl_errors::Diagnostic> = lex_errors
         .iter()
         .chain(parse_result.diagnostics.iter())
-        .chain(analysis.diagnostics.iter())
         .chain(missing.iter())
-        .filter(|d| d.level == Level::Error)
-        .count();
+        .chain(analysis.diagnostics.iter())
+        .collect();
+    let total_errors = all_diags.iter().filter(|d| d.level == Level::Error).count();
 
     if total_errors > 0 {
-        nsl_log::nsl_log!(ERROR, "cli", "{total_errors} error(s) found");
+        if format == nsl_errors::OutputFormat::Json {
+            print_check_json(false, file, stmt_count, &source_map, &all_diags);
+        } else {
+            nsl_log::nsl_log!(ERROR, "cli", "{total_errors} error(s) found");
+        }
         process::exit(1);
     } else {
-        println!(
-            "OK: {} checked successfully ({} statements)",
-            file.display(),
-            parse_result.module.stmts.len()
-        );
+        if let Some(ref graph) = def_graph
+            && analysis.diagnostics.is_empty()
+        {
+            crate::incremental_cache::save_check_record(
+                file,
+                &crate::incremental_cache::CachedCheckRecord {
+                    graph: graph.to_cached_meta(),
+                    linear_types,
+                    clean: true,
+                },
+            );
+        }
+        if format == nsl_errors::OutputFormat::Json {
+            print_check_json(true, file, stmt_count, &source_map, &all_diags);
+        } else {
+            println!(
+                "OK: {} checked successfully ({} statements)",
+                file.display(),
+                stmt_count
+            );
+        }
     }
 }
 
@@ -184,6 +373,7 @@ pub(crate) fn dispatch(args: crate::args::CheckArgs) {
             activation_report: _activation_report,
             allow_inert_requests: _allow_inert_requests,
             allow_unknown_decorators,
+            format,
     } = args;
 
     crate::activation_enforce::apply_allow_unknown_decorators(allow_unknown_decorators);
@@ -285,7 +475,7 @@ pub(crate) fn dispatch(args: crate::args::CheckArgs) {
             if csha_report || csha.is_some() {
                 // Validate the mode string up front (matches Run/Build).
                 if let Some(ref m) = csha
-                    && nsl_codegen::csha::CshaMode::parse(m).is_none()
+                    && !matches!(m.as_str(), "auto" | "boundary" | "pipeline" | "block" | "off" | "disable" | "disabled")
                 {
                     nsl_log::nsl_log!(ERROR, "cli", 
                         "error: --csha value '{}' is not one of auto|boundary|pipeline|block|off",
@@ -399,32 +589,39 @@ pub(crate) fn dispatch(args: crate::args::CheckArgs) {
                 }
             }
 
-            if cep_search {
-                let ov = nsl_codegen::cep::CliOverrides {
-                    target: cep_target,
-                    sparsity: None,
-                    cep_out,
-                    cep_emit_weights: None,
-                    cep_emit_source: None,
-                };
-                crate::commands::build::emit_pass_trace();
-                std::process::exit(crate::commands::cep::run_cep_search(&file, &ov));
+            if cep_search || cep_profile {
+                #[cfg(not(feature = "experimental-cep"))]
+                {
+                    let _ = (&cep_target, &cep_out);
+                    nsl_log::nsl_log!(ERROR, "cli", "error: --cep-search / --cep-profile require `--features experimental-cep`");
+                    std::process::exit(1);
+                }
+                #[cfg(feature = "experimental-cep")]
+                {
+                    let ov = nsl_codegen::cep::CliOverrides {
+                        target: cep_target,
+                        sparsity: None,
+                        cep_out: if cep_search { cep_out } else { None },
+                        cep_emit_weights: None,
+                        cep_emit_source: None,
+                    };
+                    crate::commands::build::emit_pass_trace();
+                    let code = if cep_search {
+                        crate::commands::cep::run_cep_search(&file, &ov)
+                    } else {
+                        crate::commands::cep::run_cep_profile(&file, weights.as_deref(), &ov)
+                    };
+                    std::process::exit(code);
+                }
             }
-            if cep_profile {
-                let ov = nsl_codegen::cep::CliOverrides {
-                    target: cep_target,
-                    sparsity: None,
-                    cep_out: None,
-                    cep_emit_weights: None,
-                    cep_emit_source: None,
-                };
-                crate::commands::build::emit_pass_trace();
-                std::process::exit(crate::commands::cep::run_cep_profile(&file, weights.as_deref(), &ov));
-            }
-            // CPKD Innovation 5: CEP-guided student design under a parameter
-            // budget. Same dispatch shape as `--cep-search`: early-exit,
-            // report to stdout, exit code 0/1.
             if let Some(ref budget) = cpkd_design_student {
+                #[cfg(not(feature = "experimental-cpkd"))]
+                {
+                    let _ = (budget, &cpkd_target);
+                    nsl_log::nsl_log!(ERROR, "cli", "error: --cpkd-design-student requires `--features experimental-cpkd`");
+                    std::process::exit(1);
+                }
+                #[cfg(feature = "experimental-cpkd")]
                 std::process::exit(crate::commands::cpkd_design::run_cpkd_design(
                     &file,
                     budget,
@@ -454,7 +651,14 @@ pub(crate) fn dispatch(args: crate::args::CheckArgs) {
                     }
                 }
             }
-            crate::commands::check::run_check(&file, dump_tokens, dump_ast, dump_types, linear_types);
+            crate::commands::check::run_check_with_format(
+                &file,
+                dump_tokens,
+                dump_ast,
+                dump_types,
+                linear_types,
+                format.into(),
+            );
 
             // M37: `--perf` delegates to the predictive profile engine — the
             // exact same walk `nsl profile <file>` runs, with that command's

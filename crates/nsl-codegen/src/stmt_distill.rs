@@ -61,8 +61,9 @@ impl Compiler<'_> {
         // that trains and computing `segment_masked = false` for a packed
         // corpus. Keeping the extraction here, private to codegen, is what
         // left those scans nothing to read.
-        let presented = crate::cpkd::distill_as_train_block(distill, self.interner)
-            .map_err(CodegenError::new)?;
+        let presented =
+            crate::cpkd::distill_as_train_block(&self.arena, distill, self.interner)
+                .map_err(CodegenError::new)?;
         let epochs = presented.epochs;
         let teacher_sym = presented.teacher_sym.ok_or_else(|| {
             CodegenError::new("distill block requires 'teacher=<model ident>'")
@@ -80,9 +81,9 @@ impl Compiler<'_> {
         // them (`WengertExtractor`, `plan_cpkd_report`).
         let mut loss_alpha_explicit: Option<f64> = None;
         let mut loss_temperature_explicit: Option<f64> = None;
-        for entry in &distill.loss {
+        for entry in self.arena.args(distill.loss) {
             let Some(name_sym) = entry.name else { continue };
-            let value = match entry.value.kind {
+            let value = match *self.arena.expr_kind(entry.value) {
                 ExprKind::FloatLiteral(v) => Some(v),
                 ExprKind::IntLiteral(v) => Some(v as f64),
                 _ => None,
@@ -94,16 +95,14 @@ impl Compiler<'_> {
             }
         }
 
-        // The synthetic TrainBlock built above by the shared presentation.
-        // Which keys travel — and why `teacher`/`student`/`epochs` stay out
-        // of the config while `grad_accumulation` goes in — is documented on
-        // `cpkd::distill_as_train_block`. Every consumer that needs a distill
-        // block's HEADER builds it there, this site included, so they cannot
-        // drift apart. `pca_activation` is not one of them: it reads only the
-        // verbatim `sections`, so it matches `StmtKind::DistillBlock` directly
-        // rather than cloning a step body to answer a boolean.
-        let synthetic = presented.train;
-        self.record_model_types(state, &distill.config);
+        let synthetic_config = self.arena.to_mut().alloc_args(presented.config);
+        let synthetic = nsl_ast::block::TrainBlock {
+            config: synthetic_config,
+            sections: presented.sections,
+            span: presented.span,
+        };
+        let distill_config = self.arena.args(distill.config).to_vec();
+        self.record_model_types(state, &distill_config);
 
         // Per-block @fused_kl_ce dispatch (mirrors CFTP v10 item 3's
         // per-train-block @fused_lm_ce lookup by stmt id).

@@ -78,6 +78,7 @@ impl Compiler<'_> {
             nsl_semantic::train_config::TrainConfigPurpose::UserTrainBlock
         };
         let cfg = nsl_semantic::train_config::resolve_train_config(
+            &self.arena,
             train,
             &|sym| self.resolve_sym(sym).to_string(),
             purpose,

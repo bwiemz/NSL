@@ -1837,57 +1837,7 @@ pub extern "C" fn nsl_zero_destroy() -> i64 {
 /// `num_elems` is the number of elements to zero.
 ///
 /// GPU buffers (accumulation buffers are `zeros_like(param)`, so they live
-/// on the param's device) are zeroed with a device memset, mirroring
-/// `nsl_tensor_zero_inplace`. Zeroing is dtype-agnostic byte clearing.
-/// Returns 0 on success, -1 on error.
-#[unsafe(no_mangle)]
-pub extern "C" fn nsl_grad_zero(grad_ptr: i64, num_elems: i64) -> i64 {
-    if grad_ptr == 0 {
-        return -1;
-    }
-
-    let tensor = NslTensor::from_ptr_ref(grad_ptr);
-    let n = num_elems as usize;
-
-    let byte_width = match tensor.dtype {
-        0 => 8usize, // f64
-        1 => 4,      // f32
-        2 | 3 => 2,  // f16/bf16
-        4..=6 => 1,  // i8/fp8
-        9 => 4,      // i32 (DTYPE_I32)
-        _ => 8,      // default to f64 width
-    };
-    let total_bytes = n * byte_width;
-
-    if tensor.device != 0 {
-        // GPU grad buffers are always f32 (`zeros_like(param)` on GPU); any
-        // non-f32 GPU buffer here means a wiring bug upstream. Refuse instead
-        // of guessing widths (mirrors nsl_zero_reduce_grads).
-        if tensor.dtype != 1 {
-            crate::nsl_log!(WARN, "nsl", "nsl: nsl_grad_zero: GPU grad buffer must be f32 (dtype 1), \
-                 got dtype {}; refusing",
-                tensor.dtype
-            );
-            return -1;
-        }
-        #[cfg(feature = "cuda")]
-        {
-            crate::cuda::inner::memset_d8(tensor.data, total_bytes);
-            return 0;
-        }
-        #[cfg(not(feature = "cuda"))]
-        {
-            crate::nsl_log!(WARN, "nsl", "nsl: nsl_grad_zero: GPU tensor requires the cuda feature");
-            return -1;
-        }
-    }
-
-    unsafe {
-        std::ptr::write_bytes(tensor.data as *mut u8, 0, total_bytes);
-    }
-
-    0
-}
+pub use crate::optim_step::nsl_grad_zero;
 
 // ═══════════════════════════════════════════════════════════════════════
 // P3 ZeRO-3 (items 12-14): TENSOR-GRANULAR parameter sharding.

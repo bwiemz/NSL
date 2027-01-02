@@ -62,6 +62,7 @@ use crate::device_region::Region;
 use crate::transient_arena::ArenaPin;
 use std::cell::{Cell, RefCell};
 use std::collections::{HashMap, HashSet, VecDeque};
+use std::sync::atomic::{AtomicUsize, Ordering};
 use std::sync::{Mutex, OnceLock};
 
 /// The PTX module cache and the resolved-function cache for one device.
@@ -137,8 +138,10 @@ unsafe impl Send for DeferredFree {}
 pub(crate) struct CudaContext {
     /// The `CUdevice` handle from `cuDeviceGet`.
     pub(crate) device: CUdevice,
-    /// The retained primary context. Made current by [`CudaContext::activate`].
-    primary: CUcontext,
+    /// The retained primary context as `usize` (`0` when released on shutdown).
+    /// Made current by [`CudaContext::activate`].
+    primary: AtomicUsize,
+    primary_init_lock: Mutex<()>,
     /// Roadmap A4 step 2: the named streams (per thread), the shared
     /// lease free list and the completion-event pool.
     pub(crate) streams: StreamPool,
@@ -154,25 +157,14 @@ pub(crate) struct CudaContext {
     pub(crate) async_allocs: Mutex<HashSet<usize>>,
     /// Was `CUDA_ALLOC_SET` — every allocation, so frees can be validated.
     pub(crate) allocs: Mutex<HashSet<usize>>,
-    /// Roadmap A4 step 3a: was `inner`'s `CUBLAS_HANDLE`. A cuBLAS handle
-    /// binds whichever CUDA context was current when it was created, so it is
-    /// device state; `OnceLock` keeps the exactly-once creation the static
-    /// had.
-    pub(crate) cublas: OnceLock<CublasHandle>,
-    /// Was `lt_matmul`'s `HANDLE`. `None` means `cublasLtCreate` failed and
-    /// every GEMM falls back — cached so the failure is diagnosed once.
-    pub(crate) cublaslt: OnceLock<Option<LtHandle>>,
-    /// Was `lt_matmul`'s `WS`: the cublasLt workspace as `(device ptr, bytes)`,
-    /// `(0, 0)` if the allocation failed. A device pointer, hence per device.
-    /// Never freed — captured graph nodes may reference it for the life of the
-    /// process, exactly as before.
-    pub(crate) lt_workspace: OnceLock<(u64, usize)>,
-    /// Per-device cuBLAS workspace (`(device ptr, bytes)`, `(0, 0)` on alloc
-    /// failure) bound once to `self.cublas` via `cublasSetWorkspace_v2`.
-    /// Supplies a 32 MiB workspace for Hopper/Blackwell (`sm_90`/`sm_100`/`sm_120`)
-    /// split-K and wide-tile Tensor Core paths instead of cuBLAS's small legacy
-    /// default; released on `CudaContext` drop when initialized.
-    pub(crate) cublas_workspace: OnceLock<(u64, usize)>,
+    /// Roadmap A4 step 3a: was `inner`'s `CUBLAS_HANDLE`.
+    pub(crate) cublas: Mutex<Option<CublasHandle>>,
+    /// Was `lt_matmul`'s `HANDLE`.
+    pub(crate) cublaslt: Mutex<Option<Option<LtHandle>>>,
+    /// Was `lt_matmul`'s `WS`: the cublasLt workspace as `(device ptr, bytes)`.
+    pub(crate) lt_workspace: Mutex<Option<(u64, usize)>>,
+    /// Per-device cuBLAS workspace (`(device ptr, bytes)`).
+    pub(crate) cublas_workspace: Mutex<Option<(u64, usize)>>,
     /// Was `lt_matmul`'s `PLANS`, reached through [`CudaContext::with_cache`]
     /// so the plan type stays declared in `lt_matmul`.
     caches: Mutex<HashMap<TypeId, Box<dyn Any + Send>>>,
@@ -208,14 +200,154 @@ unsafe impl Send for CudaContext {}
 unsafe impl Sync for CudaContext {}
 
 impl CudaContext {
-    /// Make this context current on the calling thread.
-    ///
-    /// `cuCtxSetCurrent` is per-thread in the driver, which is why "current
-    /// device" is thread granularity and why one thread driving two devices is
-    /// a sequence of these calls rather than a race.
+    pub(crate) fn is_active(&self) -> bool {
+        self.primary.load(Ordering::Acquire) != 0
+    }
+
     pub(crate) fn activate(&self) {
+        let p = self.primary.load(Ordering::Acquire);
+        if p != 0 {
+            unsafe {
+                cuCtxSetCurrent(p as CUcontext);
+            }
+            return;
+        }
+        let _guard = self.primary_init_lock.lock().unwrap();
+        let p = self.primary.load(Ordering::Acquire);
+        if p != 0 {
+            unsafe {
+                cuCtxSetCurrent(p as CUcontext);
+            }
+            return;
+        }
         unsafe {
-            cuCtxSetCurrent(self.primary);
+            let mut primary: CUcontext = std::ptr::null_mut();
+            let result = cuDevicePrimaryCtxRetain(&mut primary, self.device);
+            assert_eq!(
+                result,
+                CUresult::CUDA_SUCCESS,
+                "cuDevicePrimaryCtxRetain (re-activate) failed: {result:?}"
+            );
+            let result = cuCtxSetCurrent(primary);
+            assert_eq!(
+                result,
+                CUresult::CUDA_SUCCESS,
+                "cuCtxSetCurrent failed: {result:?}"
+            );
+            self.primary.store(primary as usize, Ordering::Release);
+        }
+    }
+
+    /// Drop every cached object on this device outside the `caches` lock so
+    /// their `Drop` implementations (e.g. `PlanCache` destroying cublasLt descriptors)
+    /// can safely call the driver.
+    pub(crate) fn clear_caches(&self) {
+        let drained = std::mem::take(&mut *self.caches.lock().unwrap());
+        drop(drained);
+    }
+
+    /// Deterministically release every driver resource held by this device
+    /// context before process exit (or before re-initialization).
+    pub(crate) fn shutdown_device(&self) {
+        if self.primary.load(Ordering::Acquire) == 0 {
+            return;
+        }
+        self.activate();
+
+        // 1. Synchronize all streams before tearing down resources.
+        self.streams.synchronize_leases();
+        unsafe {
+            let _ = cuCtxSynchronize();
+        }
+        super::inner::drain_all_deferred_frees();
+
+        // 2. Clear calling-thread slot (captured CUDA graphs, workspace pinned/device bufs,
+        //    named compute/transfer streams).
+        self.streams.clear_calling_thread_slot();
+
+        // 3. Free cached weight images BEFORE allocator segments are released.
+        super::bf16_cast_cache::clear_all();
+
+        // 4. Destroy plan caches (cublasLt descriptors/layouts) and module/func cache.
+        self.clear_caches();
+
+        // 5. Destroy compile-time arena / slab regions.
+        crate::transient_arena::nsl_arena_destroy();
+        crate::slab::nsl_gpu_slab_destroy();
+
+        // 6. Destroy all caching allocator segments (Transient + Persistent) & async allocs.
+        // Note: `self.allocs` holds sub-allocated Block pointers from `self.allocator`
+        // segments (already released by `destroy_all()`), so only `async_allocs`
+        // correspond to separate driver allocations.
+        {
+            let mut alloc = self.allocator.lock().unwrap();
+            let _ = alloc.destroy_all();
+        }
+        {
+            let async_ptrs: Vec<usize> = self.async_allocs.lock().unwrap().drain().collect();
+            self.allocs.lock().unwrap().clear();
+            for p in async_ptrs {
+                unsafe {
+                    let _ = cuMemFreeAsync(p as CUdeviceptr, std::ptr::null_mut());
+                }
+            }
+        }
+
+        // 7. Destroy cublas / cublasLt handles and their raw workspaces.
+        if let Some(h) = self.cublas.lock().unwrap().take() {
+            unsafe {
+                let _ = cudarc::cublas::sys::cublasDestroy_v2(h.0);
+            }
+        }
+        if let Some(Some(h)) = self.cublaslt.lock().unwrap().take() {
+            unsafe {
+                let _ = cudarc::cublaslt::sys::cublasLtDestroy(h.0);
+            }
+        }
+        if let Some((ptr, _)) = self.lt_workspace.lock().unwrap().take()
+            && ptr != 0
+        {
+            unsafe {
+                let _ = cuMemFree_v2(ptr as CUdeviceptr);
+            }
+        }
+        if let Some((ptr, _)) = self.cublas_workspace.lock().unwrap().take()
+            && ptr != 0
+        {
+            unsafe {
+                let _ = cuMemFree_v2(ptr as CUdeviceptr);
+            }
+        }
+
+        // 8. Unload PTX modules, destroy free_events and leased streams/events.
+        {
+            let mut mods = self.modules.lock().unwrap();
+            for (_, m) in mods.modules.drain() {
+                unsafe {
+                    let _ = cuModuleUnload(m);
+                }
+            }
+            mods.funcs.clear();
+        }
+        {
+            let evs: Vec<usize> = self.free_events.lock().unwrap().drain(..).collect();
+            for ev in evs {
+                if ev != 0 {
+                    unsafe {
+                        let _ = cuEventDestroy_v2(ev as CUevent);
+                    }
+                }
+            }
+        }
+        self.streams.destroy_all_leases_and_events();
+
+        // 9. Detach & release the CUDA primary context.
+        let _guard = self.primary_init_lock.lock().unwrap();
+        if self.primary.swap(0, Ordering::AcqRel) != 0 {
+            unsafe {
+                let _ = cuCtxSetCurrent(std::ptr::null_mut());
+                let _ = cuDevicePrimaryCtxRelease_v2(self.device);
+            }
         }
     }
 
@@ -724,6 +856,52 @@ impl StreamPool {
     pub(crate) fn recycle(&self, ev: CUevent) {
         self.events.lock().unwrap().push(ev as usize);
     }
+
+    /// Clear the calling thread's `(thread, device)` slot: captured graphs,
+    /// thread-affine workspaces, and named compute/transfer streams.
+    pub(crate) fn clear_calling_thread_slot(&self) {
+        let slot_idx = self.slot;
+        let _ = THREAD_SLOTS.try_with(|slots| {
+            let v = slots.borrow();
+            if let Some(Some(s)) = v.get(slot_idx) {
+                s.capture.clear();
+                s.workspaces.borrow_mut().clear();
+                let c = s.compute.replace(0);
+                if c != 0 {
+                    unsafe {
+                        let _ = cuStreamDestroy_v2(c as CUstream);
+                    }
+                }
+                let t = s.transfer.replace(0);
+                if t != 0 {
+                    unsafe {
+                        let _ = cuStreamDestroy_v2(t as CUstream);
+                    }
+                }
+            }
+        });
+    }
+
+    /// Destroy all leased streams and pooled events owned by this `StreamPool`.
+    pub(crate) fn destroy_all_leases_and_events(&self) {
+        self.free.lock().unwrap().clear();
+        let streams: Vec<usize> = self.all.lock().unwrap().drain(..).collect();
+        for s in streams {
+            if s != 0 {
+                unsafe {
+                    let _ = cuStreamDestroy_v2(s as CUstream);
+                }
+            }
+        }
+        let evs: Vec<usize> = self.events.lock().unwrap().drain(..).collect();
+        for ev in evs {
+            if ev != 0 {
+                unsafe {
+                    let _ = cuEventDestroy_v2(ev as CUevent);
+                }
+            }
+        }
+    }
 }
 
 /// Shared body of [`StreamPool::compute`] / `transfer`: read the
@@ -877,7 +1055,17 @@ pub(crate) fn current() -> &'static CudaContext {
 pub(crate) fn initialized() -> bool {
     DEVICES
         .get()
-        .is_some_and(|all| all.iter().any(|slot| slot.get().is_some()))
+        .is_some_and(|all| all.iter().any(|slot| slot.get().is_some_and(|c| c.is_active())))
+}
+
+pub(crate) fn shutdown_all() {
+    if let Some(all) = DEVICES.get() {
+        for slot in all.iter() {
+            if let Some(ctx) = slot.get() {
+                ctx.shutdown_device();
+            }
+        }
+    }
 }
 
 /// Bind `slot` to a real device: `cuInit`, pick the ordinal, retain the
@@ -929,7 +1117,8 @@ unsafe fn init_device(slot: usize) -> CudaContext {
 
         CudaContext {
             device: dev,
-            primary,
+            primary: AtomicUsize::new(primary as usize),
+            primary_init_lock: Mutex::new(()),
             streams: StreamPool::new(slot),
             modules: Mutex::new(ModuleCache {
                 modules: HashMap::new(),
@@ -940,10 +1129,10 @@ unsafe fn init_device(slot: usize) -> CudaContext {
             async_alloc: OnceLock::new(),
             async_allocs: Mutex::new(HashSet::new()),
             allocs: Mutex::new(HashSet::new()),
-            cublas: OnceLock::new(),
-            cublaslt: OnceLock::new(),
-            lt_workspace: OnceLock::new(),
-            cublas_workspace: OnceLock::new(),
+            cublas: Mutex::new(None),
+            cublaslt: Mutex::new(None),
+            lt_workspace: Mutex::new(None),
+            cublas_workspace: Mutex::new(None),
             caches: Mutex::new(HashMap::new()),
             arena: Region::new(),
             slab: Region::new(),
@@ -956,7 +1145,7 @@ unsafe fn init_device(slot: usize) -> CudaContext {
 
 impl Drop for CudaContext {
     fn drop(&mut self) {
-        if let Some(&(ptr, _)) = self.cublas_workspace.get()
+        if let Some((ptr, _)) = self.cublas_workspace.lock().unwrap().take()
             && ptr != 0
         {
             self.activate();

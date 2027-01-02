@@ -21,13 +21,13 @@ use crate::stmt_train::csla_window::{CslaParam, CslaPre, CslaSchedule};
 /// names are the driver's.
 pub(crate) struct CslaPrecomputeInputs<'a> {
     /// The final adjoint tape (the layerwise analysis runs over it).
-    pub(crate) adjoint: &'a crate::wengert::WengertList,
+    pub(crate) adjoint: &'a crate::wengert::WengertTape,
     /// The CCR plan; the CSLA refusal guarantees `Some` when the schedule is active.
     pub(crate) ccr_plan: &'a Option<crate::ccr::CcrPlan>,
     /// Whether the CSLA window schedule is active (`(None, None)` otherwise).
     pub(crate) csla_active: bool,
     /// The forward tape the segments partition.
-    pub(crate) effective_primal: &'a crate::wengert::WengertList,
+    pub(crate) effective_primal: &'a crate::wengert::WengertTape,
     /// The Stage-2A element hints from the arena projection.
     pub(crate) elem_hints: &'a std::collections::HashMap<crate::wengert::VarId, u64>,
     /// The forward extractor (named parameters, symbol map).
@@ -141,9 +141,9 @@ impl Compiler<'_> {
                     crate::wengert::VarId,
                     crate::wengert::VarId,
                 > = std::collections::HashMap::new();
-                for op in &effective_primal.ops {
-                    if crate::wengert::is_view_producing_op(&op.op) {
-                        for &input in &op.inputs {
+                for op in effective_primal.iter() {
+                    if crate::wengert::is_view_producing_op(op.op) {
+                        for &input in op.inputs {
                             if trainable_vid_set.contains(&input) {
                                 primal_view_of.insert(op.result, input);
                             } else if let Some(&p) = primal_view_of.get(&input) {
@@ -168,7 +168,7 @@ impl Compiler<'_> {
 
                 // ── D1b schedule derivation (moved from the window
                 // site — indices are FINAL-adjoint positions) ──
-                let adjoint_len = adjoint.ops.len();
+                let adjoint_len = adjoint.len();
                 let mut ranges =
                     crate::layerwise::partition_ranges(&plan_lw, adjoint_len);
                 if ranges.is_empty() {
@@ -187,10 +187,10 @@ impl Compiler<'_> {
                     crate::wengert::VarId,
                     usize,
                 > = adjoint
-                    .ops
+                    .results
                     .iter()
                     .enumerate()
-                    .map(|(i, op)| (op.result, i))
+                    .map(|(i, &res)| (res, i))
                     .collect();
                 // Update groups. A layer's param updates right after
                 // its range's replay iff its gradient op sits

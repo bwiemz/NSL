@@ -31,7 +31,7 @@ use crate::tensor::halfprec::{bits, is_half, value};
 use crate::tensor::NslTensor;
 
 /// Tensor dtype tag of a bf16 first moment (`first_moment_dtype="bf16"`).
-const BF16: u16 = crate::tensor_parallel::collective::DTYPE_BF16;
+const BF16: u16 = crate::tensor::DTYPE_BF16;
 
 /// Count of fused optimizer-step launches — always live (cheap atomic), used
 /// by the differential gate's anti-vacuity check via the
@@ -538,6 +538,249 @@ pub extern "C" fn nsl_fase_fused_adamw_step_multi_keep_mp(
         wd_exempt_non_rank2,
         mp_scale,
         false,
+    );
+}
+
+/// Zero-sync GPU gradient-clip + multi-tensor fused AdamW step (`precision="bf16"`).
+///
+/// Computes `sum_sq` and `clip_scale` on-device (when `max_norm < f64::MAX`)
+/// and launches the `*_ctrl[_keepmp]` kernels reading `[neg_lr, neg_lr_wd,
+/// bc1, bc2]` + `clip_scale` from device control buffers — zero `cuCtxSynchronize`,
+/// zero `cuStreamSynchronize`, zero D2H, 100% CUDA-graph capturable. Falls back
+/// cleanly to host/per-param `nsl_fase_sum_sq_list` + `fase_multi_impl` whenever
+/// tensors are host-resident or aliased (e.g., tied weights).
+#[unsafe(no_mangle)]
+#[allow(clippy::too_many_arguments)]
+pub extern "C" fn nsl_fase_clip_and_adamw_step_multi(
+    params_list: i64,
+    m_list: i64,
+    v_list: i64,
+    mp_list: i64,
+    lr: f64,
+    beta1: f64,
+    one_minus_beta1: f64,
+    beta2: f64,
+    one_minus_beta2: f64,
+    eps: f64,
+    wd: f64,
+    bc1_inv: f64,
+    bc2_inv: f64,
+    wd_exempt_list: i64,
+    wd_exempt_non_rank2: i64,
+    max_norm: f64,
+    keep_mp: i64,
+) {
+    #[cfg(feature = "cuda")]
+    {
+        let params = crate::list::NslList::from_ptr(params_list);
+        let ms = crate::list::NslList::from_ptr(m_list);
+        let vs = crate::list::NslList::from_ptr(v_list);
+        let mps = crate::list::NslList::from_ptr(mp_list);
+        let count = params.len as usize;
+        assert!(
+            ms.len as usize == count && vs.len as usize == count && mps.len as usize == count,
+            "fase_clip_and_adamw_step_multi: list length mismatch"
+        );
+        let param_wd = |i: usize, tp: i64| -> f64 {
+            if wd_exempt_list == 0 {
+                return wd;
+            }
+            let ex = crate::list::NslList::from_ptr(wd_exempt_list);
+            let flag = ex.peek(i);
+            crate::optim_groups::nsl_optim_param_wd(tp, flag, wd_exempt_non_rank2, wd)
+        };
+
+        let mut descs: Vec<UpdateDesc> = Vec::with_capacity(count);
+        let mut batched_thetas: Vec<u64> = Vec::with_capacity(count);
+        let mut clip_mps: Vec<i64> = Vec::with_capacity(count);
+        let mut all_gpu_batched = count > 0;
+        let mut first_dev: u8 = 0;
+
+        for i in 0..count {
+            let (tp, mp_, vp, ap) = (params.share(i), ms.share(i), vs.share(i), mps.share(i));
+            if tp == 0 || mp_ == 0 || vp == 0 || ap == 0 {
+                all_gpu_batched = false;
+                break;
+            }
+            let th = NslTensor::from_ptr_ref(tp);
+            let m = NslTensor::from_ptr_ref(mp_);
+            let v = NslTensor::from_ptr_ref(vp);
+            let a = NslTensor::from_ptr_ref(ap);
+            let stored = crate::param_storage::lookup(tp);
+            if th.dtype == BF16 && stored.is_none() {
+                all_gpu_batched = false;
+                break;
+            }
+            if first_dev == 0 {
+                first_dev = th.device;
+            }
+            let uniform_gpu = th.device > 0
+                && th.device == first_dev
+                && [th, m, v, a]
+                    .iter()
+                    .all(|t| t.device == th.device && t.is_contiguous() && t.len == th.len)
+                && [v, a].iter().all(|t| t.dtype == 1)
+                && (th.dtype == 1 || stored.is_some_and(|s| s.device == th.device))
+                && (m.dtype == 1 || m.dtype == BF16)
+                && th.len <= u32::MAX as i64;
+            let theta_aliased = batched_thetas.contains(&(th.data as u64));
+            if !uniform_gpu || theta_aliased {
+                all_gpu_batched = false;
+                break;
+            }
+            batched_thetas.push(th.data as u64);
+            clip_mps.push(ap);
+            descs.push(UpdateDesc {
+                theta: th.data as u64,
+                master: stored.map_or(0, |s| s.aux()),
+                ctr: stored.map_or(0, |s| s.ctr_base),
+                m: m.data as u64,
+                v: v.data as u64,
+                mp: a.data as u64,
+                len: th.len as u32,
+                key: UpdateKey {
+                    device: th.device,
+                    dtype: th.dtype,
+                    m_dtype: m.dtype,
+                    wd_bits: param_wd(i, tp).to_bits(),
+                    store: stored.map_or(0, |s| s.mode.bucket_code()),
+                },
+            });
+        }
+
+        if all_gpu_batched {
+            let use_clip = max_norm < f64::MAX;
+            let clip_ok = if use_clip {
+                crate::cuda::optim_ctrl::gpu_fase_clip_device_f32(&clip_mps, max_norm)
+            } else {
+                true
+            };
+            if clip_ok {
+                for i in 0..count {
+                    let tp = params.share(i);
+                    let th = NslTensor::from_ptr_ref(tp);
+                    if th.device > 0 && th.owns_data != 0 && th.dtype == 1 && th.is_contiguous() {
+                        crate::cuda::bf16_cast_cache::note_param_stepped(
+                            th.data as u64,
+                            th.len as usize,
+                        );
+                    }
+                }
+                let buckets = bucket_updates(&descs);
+                let n_buckets = buckets.len();
+                let sr_step_key = buckets
+                    .iter()
+                    .any(|(k, _)| {
+                        crate::param_storage::Mode::from_bucket_code(k.store)
+                            == Some(crate::param_storage::Mode::Sr)
+                    })
+                    .then(crate::param_storage::next_sr_key)
+                    .unwrap_or(0);
+                for (bidx, (key, members)) in buckets.into_iter().enumerate() {
+                    let k = members.len();
+                    if k == 0 {
+                        continue;
+                    }
+                    let bucket_wd = f64::from_bits(key.wd_bits);
+                    let thetas: Vec<u64> = members.iter().map(|d| d.theta).collect();
+                    let ms_p: Vec<u64> = members.iter().map(|d| d.m).collect();
+                    let vs_p: Vec<u64> = members.iter().map(|d| d.v).collect();
+                    let mps_p: Vec<u64> = members.iter().map(|d| d.mp).collect();
+                    let lens: Vec<u32> = members.iter().map(|d| d.len).collect();
+                    let (theta_mode, masters, ctrs, is_stored) =
+                        if let Some(mode) = crate::param_storage::Mode::from_bucket_code(key.store) {
+                            let is_sr = mode == crate::param_storage::Mode::Sr;
+                            let masters = if is_sr {
+                                Vec::new()
+                            } else {
+                                members.iter().map(|d| d.master).collect()
+                            };
+                            let ctrs = if is_sr {
+                                members.iter().map(|d| d.ctr).collect()
+                            } else {
+                                Vec::new()
+                            };
+                            (mode.theta(), masters, ctrs, true)
+                        } else {
+                            (nsl_kir::kernels::optim::Theta::F32, Vec::new(), Vec::new(), false)
+                        };
+                    crate::cuda::optim_ctrl::gpu_fase_fused_adamw_step_multi_ctrl(
+                        bidx,
+                        theta_mode,
+                        key.m_dtype == BF16,
+                        &thetas,
+                        &masters,
+                        &ms_p,
+                        &vs_p,
+                        &mps_p,
+                        &ctrs,
+                        &lens,
+                        beta1 as f32,
+                        one_minus_beta1 as f32,
+                        beta2 as f32,
+                        one_minus_beta2 as f32,
+                        eps as f32,
+                        (-lr) as f32,
+                        ((-lr) * bucket_wd) as f32,
+                        bc1_inv as f32,
+                        bc2_inv as f32,
+                        bucket_wd as f32,
+                        bucket_wd != 0.0,
+                        use_clip,
+                        if theta_mode == nsl_kir::kernels::optim::Theta::Bf16Sr {
+                            sr_step_key
+                        } else {
+                            0
+                        },
+                        keep_mp != 0,
+                    );
+                    if is_stored {
+                        crate::param_storage::note_stepped(k as u64);
+                    }
+                    FASE_FUSED_STEP_COUNT.fetch_add(k as u64, Ordering::Relaxed);
+                    FASE_MULTI_BATCHED_PARAMS.fetch_add(k as u64, Ordering::Relaxed);
+                    static MARKED: std::sync::atomic::AtomicBool =
+                        std::sync::atomic::AtomicBool::new(false);
+                    if !MARKED.swap(true, Ordering::Relaxed) {
+                        let line = format!(
+                            "[fase-multi] batched {k} params into one 0-sync fused AdamW launch \
+                             ({n_buckets} bucket(s))\n"
+                        );
+                        use std::io::Write;
+                        let _ = std::io::stderr().lock().write_all(line.as_bytes());
+                    }
+                }
+                return;
+            }
+        }
+    }
+
+    let mp_scale = if max_norm < f64::MAX {
+        let total_sq = nsl_fase_sum_sq_list(mp_list);
+        let denom = total_sq.sqrt() + 1e-6;
+        (max_norm / denom).min(1.0)
+    } else {
+        1.0
+    };
+    fase_multi_impl(
+        params_list,
+        m_list,
+        v_list,
+        mp_list,
+        None,
+        lr,
+        beta1,
+        one_minus_beta1,
+        beta2,
+        one_minus_beta2,
+        eps,
+        wd,
+        bc1_inv,
+        bc2_inv,
+        wd_exempt_list,
+        wd_exempt_non_rank2,
+        mp_scale,
+        keep_mp == 0,
     );
 }
 

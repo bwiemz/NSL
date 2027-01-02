@@ -11,7 +11,8 @@ use cranelift_codegen::ir::types as cl_types;
 use cranelift_codegen::ir::{BlockArg, InstBuilder, InstructionData, MemFlagsData, Opcode, Value, ValueDef};
 use cranelift_frontend::FunctionBuilder;
 
-use nsl_ast::expr::{Arg, Expr};
+use nsl_ast::arena::ExprId;
+use nsl_ast::expr::Arg;
 use nsl_ast::operator::BinOp;
 use nsl_semantic::types::Type;
 
@@ -240,19 +241,21 @@ impl Compiler<'_> {
         builder: &mut FunctionBuilder,
         state: &mut FuncState,
         name: &str,
-        call: &Expr,
+        call: ExprId,
         args: &[Arg],
     ) -> Result<Option<Value>, CodegenError> {
         let number = |t: &Type| is_float_type(t) || is_int_type(t) || matches!(t, Type::Bool);
-        let types: Vec<Type> =
-            args.iter().map(|a| self.node_type(a.value.id).strip_borrow().clone()).collect();
-        let to = nsl_type_to_cl(self.node_type(call.id));
+        let types: Vec<Type> = args
+            .iter()
+            .map(|a| self.node_type(self.arena.expr_id(a.value)).strip_borrow().clone())
+            .collect();
+        let to = nsl_type_to_cl(self.node_type(self.arena.expr_id(call)));
         Ok(Some(match (name, args) {
             ("len", [arg]) => {
-                let value = self.compile_loader_handle(builder, state, &arg.value)?;
+                let value = self.compile_loader_handle(builder, state, arg.value)?;
                 // A loader's length is its batches per epoch. Its static type
                 // is a list, which it is not.
-                if self.expr_is_dataloader_handle(state, &arg.value) {
+                if self.expr_is_dataloader_handle(state, arg.value) {
                     let batches =
                         self.compile_call_by_name(builder, "nsl_dataloader_total_batches", &[value])?;
                     return Ok(Some(batches));
@@ -263,33 +266,33 @@ impl Compiler<'_> {
                     }
                     Type::Str => {
                         let length = self.compile_call_by_name(builder, "nsl_str_len", &[value])?;
-                        self.free_consumed_str(builder, state, &arg.value, value)?;
+                        self.free_consumed_str(builder, state, arg.value, value)?;
                         length
                     }
                     Type::Dict(..) => self.compile_call_by_name(builder, "nsl_dict_len", &[value])?,
                     _ => {
                         let length = self.compile_call_by_name(builder, "nsl_list_len", &[value])?;
-                        self.free_consumed_list(builder, state, &arg.value, value)?;
+                        self.free_consumed_list(builder, state, arg.value, value)?;
                         length
                     }
                 }
             }
             ("abs", [arg]) if number(&types[0]) => {
-                let value = self.compile_nested_expr(builder, state, &arg.value)?;
+                let value = self.compile_nested_expr(builder, state, arg.value)?;
                 let value = self.coerce(builder, value, to);
                 if to.is_float() { builder.ins().fabs(value) } else { builder.ins().iabs(value) }
             }
             ("neg", [arg]) if number(&types[0]) => {
-                let value = self.compile_nested_expr(builder, state, &arg.value)?;
+                let value = self.compile_nested_expr(builder, state, arg.value)?;
                 let value = self.coerce(builder, value, to);
                 if to.is_float() { builder.ins().fneg(value) } else { builder.ins().ineg(value) }
             }
             // `min(max(x, lo), hi)`, as `torch.clamp`: `hi` wins when the
             // bounds are the wrong way round, and NaN stays NaN.
             ("clamp", [x, lo, hi]) if number(&types[0]) => {
-                let x = self.compile_nested_expr(builder, state, &x.value)?;
-                let lo = self.compile_nested_expr(builder, state, &lo.value)?;
-                let hi = self.compile_nested_expr(builder, state, &hi.value)?;
+                let x = self.compile_nested_expr(builder, state, x.value)?;
+                let lo = self.compile_nested_expr(builder, state, lo.value)?;
+                let hi = self.compile_nested_expr(builder, state, hi.value)?;
                 let raised = self.compile_extremum(builder, "max", x, lo, &types[0])?;
                 let best = self.compile_extremum(builder, "min", raised, hi, &types[0])?;
                 self.coerce(builder, best, to)
@@ -297,7 +300,7 @@ impl Compiler<'_> {
             ("sqrt" | "floor" | "ceil" | "round" | "log" | "exp" | "sin" | "cos", [arg])
                 if number(&types[0]) =>
             {
-                let value = self.compile_nested_expr(builder, state, &arg.value)?;
+                let value = self.compile_nested_expr(builder, state, arg.value)?;
                 let value = self.coerce(builder, value, cl_types::F64);
                 match name {
                     "sqrt" => builder.ins().sqrt(value),
@@ -310,8 +313,8 @@ impl Compiler<'_> {
             }
             // Python's `round(x, n)`, which keeps an int an int.
             ("round", [x, n]) if number(&types[0]) && number(&types[1]) => {
-                let value = self.compile_nested_expr(builder, state, &x.value)?;
-                let digits = self.compile_nested_expr(builder, state, &n.value)?;
+                let value = self.compile_nested_expr(builder, state, x.value)?;
+                let digits = self.compile_nested_expr(builder, state, n.value)?;
                 let digits = self.coerce(builder, digits, cl_types::I64);
                 let (ty, runtime) = if is_float_type(&types[0]) {
                     (cl_types::F64, "nsl_float_round_digits")
@@ -322,15 +325,15 @@ impl Compiler<'_> {
                 self.compile_call_by_name(builder, runtime, &[value, digits])?
             }
             ("min" | "max", [first, second, rest @ ..]) => {
-                let mut best = self.compile_nested_expr(builder, state, &first.value)?;
+                let mut best = self.compile_nested_expr(builder, state, first.value)?;
                 for arg in std::iter::once(second).chain(rest) {
-                    let value = self.compile_nested_expr(builder, state, &arg.value)?;
+                    let value = self.compile_nested_expr(builder, state, arg.value)?;
                     best = self.compile_extremum(builder, name, best, value, &types[0])?;
                 }
-                if number(self.node_type(call.id)) { self.coerce(builder, best, to) } else { best }
+                if number(self.node_type(self.arena.expr_id(call))) { self.coerce(builder, best, to) } else { best }
             }
             ("min" | "max", [list]) if matches!(types[0], Type::List(_)) => {
-                let it = self.begin_iteration(builder, state, &list.value)?;
+                let it = self.begin_iteration(builder, state, list.value)?;
                 let nonempty = self.iteration_has_next(builder, &it);
                 let message = self.compile_string_literal(builder, &format!("{name}() of an empty list"))?;
                 self.compile_call_by_name(builder, "nsl_assert", &[nonempty, message])?;
@@ -349,7 +352,7 @@ impl Compiler<'_> {
                 if number(elem) { self.coerce(builder, best, to) } else { best }
             }
             ("sum" | "mean", [list]) if matches!(&types[0], Type::List(e) if number(e)) => {
-                let it = self.begin_iteration(builder, state, &list.value)?;
+                let it = self.begin_iteration(builder, state, list.value)?;
                 let total = builder.declare_var(to);
                 let count = builder.declare_var(cl_types::I64);
                 let none = builder.ins().iconst(cl_types::I64, 0);
@@ -410,7 +413,7 @@ impl Compiler<'_> {
         &mut self,
         builder: &mut FunctionBuilder,
         state: &mut FuncState,
-        condition: &nsl_ast::expr::Expr,
+        condition: ExprId,
     ) -> Result<Value, CodegenError> {
         let base = state.cleanup.tensor_temporaries.len();
         let held = state.holds.mark();
@@ -418,7 +421,7 @@ impl Compiler<'_> {
         let holds = if self.is_tensor_value(builder, state, condition, val) {
             self.tensor_truth(builder, state, val)?
         } else {
-            let ty = self.node_type(condition.id).clone();
+            let ty = self.node_type(self.arena.expr_id(condition)).clone();
             self.truth(builder, state, val, &ty)?
         };
         // The tensors the test made are done with once it is decided. They
@@ -436,10 +439,10 @@ impl Compiler<'_> {
         &self,
         builder: &FunctionBuilder,
         state: &FuncState,
-        expr: &nsl_ast::expr::Expr,
+        expr: ExprId,
         val: Value,
     ) -> bool {
-        let ty = self.node_type(expr.id);
+        let ty = self.node_type(self.arena.expr_id(expr));
         ty.is_tensor()
             || (ty.is_indeterminate()
                 && self.expr_result_is_owned_tensor(builder, state, expr, val))

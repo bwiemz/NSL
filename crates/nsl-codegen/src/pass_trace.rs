@@ -85,8 +85,10 @@
 //! PipelineStage`] partial order becomes checkable the moment a trace exists.
 
 use crate::pass_registry::CompilePhase;
+use std::collections::HashMap;
 use std::sync::atomic::{AtomicU64, Ordering};
-use std::sync::Mutex;
+use std::sync::{Mutex, OnceLock};
+use std::thread::ThreadId;
 
 /// Passes observed this PROCESS, in first-invocation order per compile scope,
 /// each tagged with the driver phase that was active when it was reached
@@ -110,13 +112,13 @@ static TRACE: Mutex<Vec<(&'static str, Option<CompilePhase>, u64)>> = Mutex::new
 /// cross-attribution the epoch exists to prevent.
 static NEXT_EPOCH: AtomicU64 = AtomicU64::new(1);
 
-// The compile epoch currently attributing on this THREAD. 0 = no compile
-// scope installed (unit tests driving passes directly; the out-of-band CLI
-// subcommand drivers). Thread-local for the same reason CURRENT_PHASE is: a
-// compile never spans threads, and a process-global would let one thread's
-// compile claim another's pass invocations.
-thread_local! {
-    static CURRENT_EPOCH: std::cell::Cell<u64> = const { std::cell::Cell::new(0) };
+// Per-thread active compile epoch attributing pass invocations to PassManager::epoch.
+// 0 = no compile scope installed (unit tests driving passes directly; the out-of-band CLI
+// subcommand drivers). Stored in a thread-keyed registry rather than a `thread_local!`.
+static EPOCH_BY_THREAD: OnceLock<Mutex<HashMap<ThreadId, u64>>> = OnceLock::new();
+
+fn epoch_map() -> &'static Mutex<HashMap<ThreadId, u64>> {
+    EPOCH_BY_THREAD.get_or_init(|| Mutex::new(HashMap::new()))
 }
 
 /// Begin a per-compile attribution scope on this thread: mint a fresh epoch,
@@ -127,19 +129,33 @@ thread_local! {
 /// scope instead of leaking its own epoch over the outer compile's tail.
 pub(crate) fn begin_epoch() -> (u64, u64) {
     let e = NEXT_EPOCH.fetch_add(1, Ordering::Relaxed);
-    let prev = CURRENT_EPOCH.with(|c| c.replace(e));
+    let tid = std::thread::current().id();
+    let mut map = epoch_map().lock().unwrap_or_else(|err| err.into_inner());
+    let prev = map.insert(tid, e).unwrap_or(0);
     (e, prev)
 }
 
 /// Restore the epoch that was active before [`begin_epoch`].
 pub(crate) fn restore_epoch(prev: u64) {
-    CURRENT_EPOCH.with(|c| c.set(prev));
+    let tid = std::thread::current().id();
+    let mut map = epoch_map().lock().unwrap_or_else(|err| err.into_inner());
+    if prev == 0 {
+        map.remove(&tid);
+    } else {
+        map.insert(tid, prev);
+    }
 }
 
 /// The epoch currently attributing on this thread (0 = none installed).
 /// The manager's `Drop` uses it to detect a non-LIFO drop before restoring.
 pub(crate) fn current_epoch() -> u64 {
-    CURRENT_EPOCH.with(|c| c.get())
+    let tid = std::thread::current().id();
+    epoch_map()
+        .lock()
+        .unwrap_or_else(|err| err.into_inner())
+        .get(&tid)
+        .copied()
+        .unwrap_or(0)
 }
 
 /// The entries recorded under `epoch`, in first-invocation order — the
@@ -337,7 +353,7 @@ pub fn record(pass: &'static str) {
          registry — add a PassDescriptor, or fix the name"
     );
     let phase = CURRENT_PHASE.with(|c| c.get());
-    let epoch = CURRENT_EPOCH.with(|c| c.get());
+    let epoch = current_epoch();
     let mut t = TRACE.lock().unwrap_or_else(|e| e.into_inner());
     // Idempotent PER COMPILE EPOCH, not per process: a pass that runs again
     // in a later compile of the same process (multi-module builds construct

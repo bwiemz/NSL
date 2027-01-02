@@ -1,11 +1,12 @@
 use nsl_ast::decl::Decorator;
 use nsl_ast::expr::ExprKind;
-use nsl_ast::Symbol;
+use nsl_ast::{AstArena, Symbol};
 use nsl_errors::Diagnostic;
 
 /// Validate @speculative decorator arguments.
 /// Returns (draft_model_name, num_tokens, temperature, tree_width) or None.
 pub fn validate_speculative_decorator(
+    arena: &AstArena,
     deco: &Decorator,
     resolve_sym: &dyn Fn(Symbol) -> String,
     diagnostics: &mut Vec<Diagnostic>,
@@ -16,14 +17,14 @@ pub fn validate_speculative_decorator(
     let mut tree_width: usize = 1;
     let mut medusa = false;
 
-    if let Some(ref args) = deco.args {
-        for arg in args {
-            if let Some(ref name_sym) = arg.name {
-                let aname = resolve_sym(*name_sym);
+    if let Some(args) = deco.args {
+        for arg in arena.args(args) {
+            if let Some(name_sym) = arg.name {
+                let aname = resolve_sym(name_sym);
                 match aname.as_str() {
                     "draft_model" => {
-                        if let ExprKind::StringLiteral(ref s) = arg.value.kind {
-                            draft_model = Some(s.clone());
+                        if let ExprKind::StringLiteral(s) = *arena.expr_kind(arg.value) {
+                            draft_model = Some(arena.str(s).to_owned());
                         } else {
                             diagnostics.push(
                                 Diagnostic::error(
@@ -34,8 +35,8 @@ pub fn validate_speculative_decorator(
                         }
                     }
                     "num_tokens" => {
-                        if let ExprKind::IntLiteral(n) = &arg.value.kind {
-                            if *n < 1 || *n > 10 {
+                        if let ExprKind::IntLiteral(n) = *arena.expr_kind(arg.value) {
+                            if !(1..=10).contains(&n) {
                                 diagnostics.push(
                                     Diagnostic::error(
                                         "@speculative: num_tokens must be 1-10".to_string(),
@@ -43,13 +44,13 @@ pub fn validate_speculative_decorator(
                                     .with_label(arg.span, "must be 1-10"),
                                 );
                             } else {
-                                num_tokens = *n as usize;
+                                num_tokens = n as usize;
                             }
                         }
                     }
                     "temperature" => {
-                        if let ExprKind::FloatLiteral(f) = &arg.value.kind {
-                            if *f < 0.0 {
+                        if let ExprKind::FloatLiteral(f) = *arena.expr_kind(arg.value) {
+                            if f < 0.0 {
                                 diagnostics.push(
                                     Diagnostic::error(
                                         "@speculative: temperature must be >= 0.0".to_string(),
@@ -57,13 +58,13 @@ pub fn validate_speculative_decorator(
                                     .with_label(arg.span, "must be >= 0.0"),
                                 );
                             } else {
-                                temperature = *f as f32;
+                                temperature = f as f32;
                             }
                         }
                     }
                     "tree_width" => {
-                        if let ExprKind::IntLiteral(n) = &arg.value.kind {
-                            if *n < 1 {
+                        if let ExprKind::IntLiteral(n) = *arena.expr_kind(arg.value) {
+                            if n < 1 {
                                 diagnostics.push(
                                     Diagnostic::error(
                                         "@speculative: tree_width must be >= 1".to_string(),
@@ -71,7 +72,7 @@ pub fn validate_speculative_decorator(
                                     .with_label(arg.span, "must be >= 1"),
                                 );
                             } else {
-                                tree_width = *n as usize;
+                                tree_width = n as usize;
                             }
                         }
                     }

@@ -1,5 +1,5 @@
 //! Real-liveness HBM timeline for `nsl profile --memory` (dev-tools paper
-//! section 3.2), built from the CAPTURED train-block WengertList instead of
+//! section 3.2), built from the CAPTURED train-block WengertTape instead of
 //! the fixed 2-step-lifetime approximation.
 //!
 //! The model: generate the adjoint with the production `AdjointGenerator`,
@@ -28,7 +28,7 @@ use std::collections::{HashMap, HashSet};
 
 use crate::profiling::types::MemoryTimelineEntry;
 use crate::source_ad::AdjointGenerator;
-use crate::wengert::{PrimalOp, VarId, WengertList};
+use crate::wengert::{PrimalOp, VarId, WengertTape};
 
 /// One "with X: peak drops to Y" line for the render and the JSON report.
 #[derive(Debug, Clone, serde::Serialize, serde::Deserialize)]
@@ -61,16 +61,15 @@ struct Liveness {
 /// Build the real-liveness training timeline. Returns `None` for an empty
 /// primal list (nothing to model).
 pub fn build_training_timeline(
-    primal: &WengertList,
+    primal: &WengertTape,
     size_hints: &HashMap<VarId, u64>,
 ) -> Option<RealTimeline> {
-    if primal.ops.is_empty() {
+    if primal.is_empty() {
         return None;
     }
 
     // Adjoint var ids continue after the primal namespace.
     let start_var = primal
-        .ops
         .iter()
         .flat_map(|op| op.inputs.iter().copied().chain(std::iter::once(op.result)))
         .max()
@@ -79,12 +78,11 @@ pub fn build_training_timeline(
     let mut generator = AdjointGenerator::new(start_var);
     let adjoint = generator.generate(primal);
 
-    let n_fwd = primal.ops.len();
-    let n_bwd = adjoint.ops.len();
+    let n_fwd = primal.len();
+    let n_bwd = adjoint.len();
     let total = (n_fwd + n_bwd) as u32;
 
     let param_vars: HashSet<VarId> = primal
-        .ops
         .iter()
         .filter(|op| matches!(op.op, PrimalOp::Param(_)))
         .map(|op| op.result)
@@ -106,11 +104,10 @@ pub fn build_training_timeline(
         }
     }
 
-    let combined: Vec<(&VarId, &Vec<VarId>)> = primal
-        .ops
+    let combined: Vec<(VarId, &[VarId])> = primal
         .iter()
-        .chain(adjoint.ops.iter())
-        .map(|op| (&op.result, &op.inputs))
+        .chain(adjoint.iter())
+        .map(|op| (op.result, op.inputs))
         .collect();
 
     // Base liveness over the combined sequence.
@@ -118,10 +115,10 @@ pub fn build_training_timeline(
     let mut death: HashMap<VarId, u32> = HashMap::new();
     // Last-forward-use deaths, for the recompute what-if.
     let mut fwd_death: HashMap<VarId, u32> = HashMap::new();
-    for (i, (result, inputs)) in combined.iter().enumerate() {
+    for (i, &(result, inputs)) in combined.iter().enumerate() {
         let pp = i as u32;
-        birth.entry(**result).or_insert(pp);
-        for &inp in inputs.iter() {
+        birth.entry(result).or_insert(pp);
+        for &inp in inputs {
             death.insert(inp, pp + 1);
             if i < n_fwd {
                 fwd_death.insert(inp, pp + 1);
@@ -130,8 +127,8 @@ pub fn build_training_timeline(
     }
     // Never-consumed results are transient: die right after production.
     for (result, _) in &combined {
-        death.entry(**result).or_insert(birth[result] + 1);
-        fwd_death.entry(**result).or_insert(birth[result] + 1);
+        death.entry(*result).or_insert(birth[result] + 1);
+        fwd_death.entry(*result).or_insert(birth[result] + 1);
     }
     // Params resident for the whole step; grads live to the optimizer.
     for v in &param_vars {
@@ -359,7 +356,6 @@ pub fn render(rt: &RealTimeline, max_rows: usize) -> String {
 mod tests {
     use super::*;
     use crate::wengert::{WengertOp, WengertType};
-    use std::collections::HashMap as Map;
 
     fn op(id: u32, result: VarId, o: PrimalOp, inputs: Vec<VarId>) -> WengertOp {
         WengertOp {
@@ -373,7 +369,7 @@ mod tests {
     }
 
     /// x -> h = matmul(x, w1) -> y = matmul(h, w2); loss = y.
-    fn two_matmul_primal() -> WengertList {
+    fn two_matmul_primal() -> WengertTape {
         let ops = vec![
             op(0, 0, PrimalOp::Input("x".into()), vec![]),
             op(1, 1, PrimalOp::Param("m.w1".into()), vec![]),
@@ -381,16 +377,11 @@ mod tests {
             op(3, 3, PrimalOp::Param("m.w2".into()), vec![]),
             op(4, 4, PrimalOp::Matmul, vec![2, 3]),
         ];
-        let mut var_types = Map::new();
+        let mut tape = WengertTape::from_ops(ops, 4);
         for v in 0..5u32 {
-            var_types.insert(v, WengertType::Tensor);
+            tape.set_var_type(v, WengertType::Tensor);
         }
-        WengertList {
-            ops,
-            output: 4,
-            var_names: Map::new(),
-            var_types,
-        }
+        tape
     }
 
     fn hints() -> HashMap<VarId, u64> {
@@ -446,12 +437,7 @@ mod tests {
 
     #[test]
     fn empty_primal_returns_none() {
-        let empty = WengertList {
-            ops: vec![],
-            output: 0,
-            var_names: Map::new(),
-            var_types: Map::new(),
-        };
+        let empty = WengertTape::new();
         assert!(build_training_timeline(&empty, &HashMap::new()).is_none());
     }
 

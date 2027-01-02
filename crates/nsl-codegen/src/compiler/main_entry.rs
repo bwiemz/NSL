@@ -4,9 +4,10 @@ use cranelift_frontend::{FunctionBuilder, FunctionBuilderContext};
 use cranelift_module::{Linkage, Module};
 
 use nsl_ast::decl::ImportItems;
-use nsl_ast::expr::{Expr, ExprKind};
-use nsl_ast::stmt::{Stmt, StmtKind};
+use nsl_ast::expr::ExprKind;
+use nsl_ast::stmt::StmtKind;
 use nsl_ast::visitor::{walk_expr, Visitor};
+use nsl_ast::{AstArena, ExprId, StmtId};
 
 use super::Compiler;
 use crate::context::FuncState;
@@ -15,30 +16,22 @@ use crate::error::CodegenError;
 impl Compiler<'_> {
     // ── Pass 3: Compile top-level stmts into main() ─────────────────
 
-    pub fn compile_main(&mut self, stmts: &[Stmt]) -> Result<(), CodegenError> {
-        // Item 2 step 2: the phase scope lives at the CALLEE, not at each call
-        // site. Reaches compile_train_block_inner, and with it most registered passes.
-        // Scoping here means every caller — including ones added later — is
-        // covered by construction; the call-site approach left 16 of 26 sites
-        // unscoped, which is how `nsl check --training-report` silently
-        // reported an unattributed pass.
+    pub fn compile_main(&mut self, stmts: &[StmtId]) -> Result<(), CodegenError> {
         let _phase = crate::pass_trace::enter_phase(
             crate::pass_registry::CompilePhase::TrainBlock,
         );
-        // `precision="bf16"` decides the program's matmul mode and its
-        // fingerprint, both emitted at the top of `main` below.
         self.resolve_program_precision(stmts)?;
-        let top_level: Vec<_> = stmts
+        let top_level: Vec<StmtId> = stmts
             .iter()
-            .filter(|s| {
-                // Filter out decorated function definitions (compiled as top-level fns)
-                if let StmtKind::Decorated { stmt, .. } = &s.kind
-                    && matches!(stmt.kind, StmtKind::FnDef(_))
+            .copied()
+            .filter(|&s| {
+                if let StmtKind::Decorated { stmt, .. } = *self.arena.stmt_kind(s)
+                    && matches!(*self.arena.stmt_kind(stmt), StmtKind::FnDef(_))
                 {
                     return false;
                 }
                 !matches!(
-                    s.kind,
+                    *self.arena.stmt_kind(s),
                     StmtKind::FnDef(_)
                         | StmtKind::StructDef(_)
                         | StmtKind::ModelDef(_)
@@ -50,7 +43,6 @@ impl Compiler<'_> {
                         | StmtKind::DatatypeDef(_)
                 )
             })
-            .cloned()
             .collect();
 
         // A library has no program to run.
@@ -79,23 +71,24 @@ impl Compiler<'_> {
         {
             let mut builder = FunctionBuilder::new(&mut ctx.func, &mut fn_builder_ctx);
             let mut state = FuncState::new();
+            state.in_main = true;
 
             // Run use-count analysis on the main body for FBIP protection
-            let main_block = nsl_ast::stmt::Block {
-                stmts: top_level.clone(),
-                span: nsl_ast::Span::DUMMY,
-            };
             // Disable FBIP in debug_training mode to prevent in-place mutation
             // of tensors needed by backward pass
             if !self.compile_options.diagnostics.debug_training {
-                state.use_counts = Some(crate::use_count::analyze_use_counts(&main_block));
+                state.use_counts = Some(crate::use_count::analyze_use_counts_stmts(
+                    &self.arena,
+                    &top_level,
+                ));
             }
             // Dict-local tensor lifetime: arm the return sweep's
             // nsl_dict_free_tensor_values pass (and the loop-rebind clear)
             // for script-scope dict locals the usage scan proves safe
             // (see dict_lifetime.rs).
-            let dict_plan = crate::dict_lifetime::collect_sweepable_dict_locals(
-                &main_block,
+            let dict_plan = crate::dict_lifetime::collect_sweepable_dict_locals_stmts(
+                &self.arena,
+                &top_level,
                 |id| self.node_type(id).clone(),
                 |s| self.resolve_sym(s).to_string(),
             );
@@ -167,6 +160,7 @@ impl Compiler<'_> {
                 // checkpoint agree by both lacking it.
                 if self.features.program_first_moment_bf16
                     || crate::stmt_train::contract::program_requests_bf16_first_moment(
+                        &self.arena,
                         stmts,
                         &|sym| self.resolve_sym(sym).to_string(),
                     )
@@ -298,7 +292,7 @@ impl Compiler<'_> {
 
             self.open_owned_slots(&mut builder, &mut state, &top_level);
             state.number_names = self.number_names(&[], &top_level);
-            for stmt in &top_level {
+            for &stmt in &top_level {
                 self.compile_stmt(&mut builder, &mut state, stmt)?;
             }
             if runs_main_fn {
@@ -322,9 +316,11 @@ impl Compiler<'_> {
                 if slab_ptr_var.is_some() {
                     let _ = self.compile_call_by_name(&mut builder, "nsl_gpu_slab_destroy", &[]);
                 }
+                let _ = self.compile_call_by_name(&mut builder, "nsl_cuda_shutdown", &[]);
                 if self.compile_options.diagnostics.trace_ops {
                     self.compile_call_by_name(&mut builder, "nsl_trace_flush", &[])?;
                 }
+                self.compile_call_by_name(&mut builder, "nsl_error_abort_if_uncaught", &[])?;
                 let zero = builder.ins().iconst(cl_types::I32, 0);
                 builder.ins().return_(&[zero]);
             }
@@ -352,7 +348,25 @@ impl Compiler<'_> {
     /// Compile a test-dispatch main() that reads `--run <name>` from argv and
     /// calls the corresponding @test function. Used by `nsl test`.
     pub fn compile_test_main(&mut self) -> Result<(), CodegenError> {
-        let test_fns = self.registry.test_fns.clone();
+        self.compile_test_main_subset(None)
+    }
+
+    /// Compile a test-dispatch main() covering either all registered `@test`
+    /// functions (`subset = None`) or only those listed in `subset`.
+    pub fn compile_test_main_subset(
+        &mut self,
+        subset: Option<&[String]>,
+    ) -> Result<(), CodegenError> {
+        let test_fns: Vec<String> = match subset {
+            Some(allowed) => self
+                .registry
+                .test_fns
+                .iter()
+                .filter(|name| allowed.iter().any(|a| a == *name))
+                .cloned()
+                .collect(),
+            None => self.registry.test_fns.clone(),
+        };
         if test_fns.is_empty() {
             return Err(CodegenError::new("no @test functions found".to_string()));
         }
@@ -513,6 +527,9 @@ impl Compiler<'_> {
                 let (func_id, _) = &self.registry.functions[test_name];
                 let fn_ref = self.module.declare_func_in_func(*func_id, builder.func);
                 builder.ins().call(fn_ref, &[]);
+                let abort_id = self.registry.runtime_fns["nsl_error_abort_if_uncaught"].0;
+                let abort_ref = self.module.declare_func_in_func(abort_id, builder.func);
+                builder.ins().call(abort_ref, &[]);
                 let zero_ret = builder.ins().iconst(cl_types::I32, 0);
                 builder.ins().return_(&[zero_ret]);
 
@@ -739,16 +756,17 @@ impl Compiler<'_> {
     /// batched name + matmul rewrites).
     /// Must be called before compile_user_functions().
     pub fn apply_vmap_transforms(
-        &self,
+        &mut self,
         module: &nsl_ast::Module,
     ) -> Result<Vec<crate::vmap::VmapResult>, CodegenError> {
         let mut results = Vec::new();
+        let mut targets = Vec::new();
 
-        for stmt in &module.stmts {
-            let fn_def = match &stmt.kind {
-                StmtKind::FnDef(f) => Some(f),
+        for &stmt in module.stmts() {
+            let fn_def = match *self.arena.stmt_kind(stmt) {
+                StmtKind::FnDef(ref f) => Some(f),
                 StmtKind::Decorated { stmt, .. } => {
-                    if let StmtKind::FnDef(f) = &stmt.kind {
+                    if let StmtKind::FnDef(ref f) = *self.arena.stmt_kind(stmt) {
                         Some(f)
                     } else {
                         None
@@ -760,20 +778,35 @@ impl Compiler<'_> {
             if let Some(fn_def) = fn_def {
                 let name = self.resolve_sym(fn_def.name).to_string();
                 if let Some(config) = self.features.vmap_configs.get(&name).cloned() {
-                    let listed = |e: &nsl_ast::expr::Expr| {
-                        use nsl_semantic::types::Type;
-                        matches!(self.node_type(e.id).strip_borrow(), Type::List(_) | Type::Tuple(_))
-                    };
-                    let mut transformer = crate::vmap::VmapTransformer::new(self.interner, &config);
-                    transformer.listed = Some(&listed);
-                    // Running the function unbatched instead would give
-                    // wrong values.
-                    let result = transformer
-                        .transform(fn_def)
-                        .map_err(|e| CodegenError::new(format!("`{name}`: {e}")).with_span(e.span()))?;
-                    results.push(result);
+                    targets.push((name, fn_def.clone(), config));
                 }
             }
+        }
+
+        if targets.is_empty() {
+            return Ok(results);
+        }
+
+        let interner = self.interner;
+        let type_map = self.type_map;
+        let arena = self.arena.to_mut();
+        for (name, fn_def, config) in targets {
+            let listed = |e: ExprId, a: &AstArena| {
+                use nsl_semantic::types::Type;
+                matches!(
+                    type_map
+                        .get(&a.expr_id(e))
+                        .unwrap_or(&Type::Unknown)
+                        .strip_borrow(),
+                    Type::List(_) | Type::Tuple(_)
+                )
+            };
+            let mut transformer = crate::vmap::VmapTransformer::new(arena, interner, &config);
+            transformer.listed = Some(&listed);
+            let result = transformer
+                .transform(&fn_def)
+                .map_err(|e| CodegenError::new(format!("`{name}`: {e}")).with_span(e.span()))?;
+            results.push(result);
         }
 
         Ok(results)
@@ -856,22 +889,22 @@ impl Compiler<'_> {
     /// `GemmDtype::Mxfp8` when `self.gemm_mxfp8` was activated via env.
     fn program_declared_gemm_dtype(
         &self,
-        stmts: &[nsl_ast::stmt::Stmt],
+        stmts: &[StmtId],
     ) -> Option<nsl_semantic::train_config::GemmDtype> {
         use nsl_ast::expr::ExprKind;
         use nsl_semantic::train_config::GemmDtype;
-        for stmt in stmts {
-            let inner = match &stmt.kind {
-                StmtKind::Decorated { stmt: inner, .. } => &inner.kind,
-                other => other,
+        for &stmt in stmts {
+            let inner = match *self.arena.stmt_kind(stmt) {
+                StmtKind::Decorated { stmt: inner, .. } => self.arena.stmt_kind(inner),
+                ref other => other,
             };
             if let StmtKind::TrainBlock(tb) = inner {
-                for arg in &tb.config {
+                for arg in self.arena.args(tb.config) {
                     if let Some(name) = arg.name
                         && self.resolve_sym(name) == "gemm_dtype"
-                        && let ExprKind::StringLiteral(s) = &arg.value.kind
+                        && let ExprKind::StringLiteral(s) = *self.arena.expr_kind(arg.value)
                     {
-                        match s.as_str() {
+                        match self.arena.str(s) {
                             "fp8" => return Some(GemmDtype::Fp8),
                             "mxfp8" => return Some(GemmDtype::Mxfp8),
                             "nvfp4" => return Some(GemmDtype::Nvfp4),
@@ -889,26 +922,15 @@ impl Compiler<'_> {
         }
     }
 
-    /// Whether `fn main()` is what runs: the program has no statements of its
-    /// own outside its definitions and declares `fn main` or imports it by
-    /// name, or has only constants beside a `fn main` of its own that is named
-    /// nowhere outside its definition. An imported module's `main` that the
-    /// program did not ask for by name does not run. A name anywhere else
-    /// may be a call a constant reaches, and `main` must not run twice. An
-    /// imported module's `main` is not looked for past a constant: that module
-    /// may have called it already, and nothing here can tell. A program with
-    /// statements runs them, and a `fn main` of its own that nothing refers to
-    /// would never run, which is refused rather than left silent. A library has
-    /// no program to run.
-    pub(crate) fn runs_fn_main(&self, stmts: &[Stmt], top_level: &[Stmt]) -> Result<bool, CodegenError> {
+    pub(crate) fn runs_fn_main(&self, stmts: &[StmtId], top_level: &[StmtId]) -> Result<bool, CodegenError> {
         if self.compile_options.export.shared_lib {
             return Ok(false);
         }
-        let own_main = |s: &Stmt| matches!(&undecorated(s).kind, StmtKind::FnDef(f) if self.resolve_sym(f.name) == "main");
+        let own_main = |&s: &StmtId| matches!(*self.arena.stmt_kind(undecorated(&self.arena, s)), StmtKind::FnDef(ref f) if self.resolve_sym(f.name) == "main");
         let own = stmts.iter().any(own_main);
-        let named = stmts.iter().filter(|s| !own_main(s)).any(|s| self.refers_to_main(s));
-        if (top_level.is_empty() && (own || stmts.iter().any(|s| self.imports_main(s))))
-            || (own && !named && top_level.iter().all(is_binding_only))
+        let named = stmts.iter().filter(|s| !own_main(s)).any(|&s| self.refers_to_main(s));
+        if (top_level.is_empty() && (own || stmts.iter().any(|&s| self.imports_main(s))))
+            || (own && !named && top_level.iter().all(|&s| is_binding_only(&self.arena, s)))
         {
             return Ok(true);
         }
@@ -935,47 +957,47 @@ impl Compiler<'_> {
     }
 
     /// Whether `stmt` is a `from .. import` that binds the name `main`.
-    fn imports_main(&self, stmt: &Stmt) -> bool {
-        let StmtKind::FromImport(import) = &stmt.kind else {
+    fn imports_main(&self, stmt: StmtId) -> bool {
+        let StmtKind::FromImport(ref import) = *self.arena.stmt_kind(stmt) else {
             return false;
         };
-        let ImportItems::Named(items) = &import.items else {
+        let ImportItems::Named(items) = import.items else {
             return false;
         };
-        items.iter().any(|item| self.resolve_sym(item.alias.unwrap_or(item.name)) == "main")
+        self.arena.import_items(items).iter().any(|item| self.resolve_sym(item.alias.unwrap_or(item.name)) == "main")
     }
 
     /// Whether any expression in `stmt`, at any depth, names `main`.
-    fn refers_to_main(&self, stmt: &Stmt) -> bool {
+    fn refers_to_main(&self, stmt: StmtId) -> bool {
         struct Names<'a, 'b> {
             compiler: &'a Compiler<'b>,
             found: bool,
         }
         impl Visitor for Names<'_, '_> {
-            fn visit_expr(&mut self, expr: &Expr) {
-                match &expr.kind {
-                    ExprKind::Ident(sym) if self.compiler.resolve_sym(*sym) == "main" => self.found = true,
-                    _ => walk_expr(self, expr),
+            fn visit_expr(&mut self, arena: &AstArena, expr: ExprId) {
+                match *arena.expr_kind(expr) {
+                    ExprKind::Ident(sym) if self.compiler.resolve_sym(sym) == "main" => self.found = true,
+                    _ => walk_expr(self, arena, expr),
                 }
             }
         }
         let mut names = Names { compiler: self, found: false };
-        names.visit_stmt(stmt);
+        names.visit_stmt(&self.arena, stmt);
         names.found
     }
 }
 
-fn undecorated(stmt: &Stmt) -> &Stmt {
-    match &stmt.kind {
-        StmtKind::Decorated { stmt, .. } => undecorated(stmt),
+fn undecorated(arena: &AstArena, stmt: StmtId) -> StmtId {
+    match *arena.stmt_kind(stmt) {
+        StmtKind::Decorated { stmt, .. } => undecorated(arena, stmt),
         _ => stmt,
     }
 }
 
 /// A statement that only makes a name: a `const`, or a decorated definition.
-fn is_binding_only(stmt: &Stmt) -> bool {
+fn is_binding_only(arena: &AstArena, stmt: StmtId) -> bool {
     matches!(
-        undecorated(stmt).kind,
+        *arena.stmt_kind(undecorated(arena, stmt)),
         StmtKind::VarDecl { is_const: true, .. }
             | StmtKind::FnDef(_)
             | StmtKind::StructDef(_)

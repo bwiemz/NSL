@@ -73,7 +73,7 @@ static REQUESTED_DECORATORS: Mutex<Vec<String>> = Mutex::new(Vec::new());
 pub fn note_entry_module_decorators(module: &nsl_ast::Module, interner: &nsl_lexer::Interner) {
     let mut log = REQUESTED_DECORATORS.lock().unwrap_or_else(|e| e.into_inner());
     for u in nsl_ast::decorator_walk::collect_decorators(module) {
-        if let Some(first) = u.deco.name.first() {
+        if let Some(&first) = module.arena.symbols(u.deco.name).first() {
             let name = interner.resolve(first.0).unwrap_or("").to_string();
             if !name.is_empty() && !log.contains(&name) {
                 log.push(name);
@@ -295,6 +295,7 @@ pub static UNCONTRACTED_FLAGS: &[(&str, &str)] = &[
     ("dump-tokens", "debug dump plumbing"),
     ("dump-ast", "debug dump plumbing"),
     ("dump-types", "debug dump plumbing"),
+    ("format", "diagnostic output formatting (tty, compact, json), not a compiler pass"),
     ("shared-lib", "build-flavor selector (dispatches to run_build_shared)"),
     ("standalone", "build-flavor selector (dispatches to run_build_standalone)"),
     ("trace", "refused on nsl check (see commands/check.rs); nsl debug owns traces"),

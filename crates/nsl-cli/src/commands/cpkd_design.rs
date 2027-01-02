@@ -49,12 +49,12 @@ fn parse_param_budget(s: &str) -> Result<u64, String> {
 /// instead.
 fn module_has_search_decorator(module: &nsl_ast::Module, interner: &nsl_lexer::Interner) -> bool {
     use nsl_ast::stmt::StmtKind;
-    for stmt in &module.stmts {
-        if let StmtKind::Decorated { decorators, .. } = &stmt.kind {
-            for deco in decorators {
-                if deco.name.len() == 1
-                    && interner.resolve(deco.name[0].0).unwrap_or("") == "search"
-                {
+    let arena = &module.arena;
+    for &stmt in arena.stmts(module.stmts) {
+        if let StmtKind::Decorated { decorators, .. } = *arena.stmt_kind(stmt) {
+            for deco in arena.decorators(decorators) {
+                let name = arena.symbols(deco.name);
+                if name.len() == 1 && interner.resolve(name[0].0).unwrap_or("") == "search" {
                     return true;
                 }
             }

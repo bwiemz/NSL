@@ -17,14 +17,14 @@ fn find_cep_decorator<'a>(
     want: &str,
 ) -> Option<&'a nsl_ast::decl::Decorator> {
     use nsl_ast::stmt::StmtKind;
-    for stmt in &module.stmts {
-        if let StmtKind::Decorated { decorators, stmt: inner } = &stmt.kind
-            && matches!(inner.kind, StmtKind::ModelDef(_))
+    let arena = &module.arena;
+    for &stmt in arena.stmts(module.stmts) {
+        if let StmtKind::Decorated { decorators, stmt: inner } = *arena.stmt_kind(stmt)
+            && matches!(*arena.stmt_kind(inner), StmtKind::ModelDef(_))
         {
-            for deco in decorators {
-                if deco.name.len() == 1
-                    && interner.resolve(deco.name[0].0).unwrap_or("") == want
-                {
+            for deco in arena.decorators(decorators) {
+                let name = arena.symbols(deco.name);
+                if name.len() == 1 && interner.resolve(name[0].0).unwrap_or("") == want {
                     return Some(deco);
                 }
             }
@@ -144,7 +144,7 @@ fn run_cep_prune_mode(
         return 1;
     };
     let mut diags = Vec::new();
-    let Some(cfg) = nsl_semantic::cep::validate_cep_prune_decorator(deco, &resolve, &mut diags)
+    let Some(cfg) = nsl_semantic::cep::validate_cep_prune_decorator(&module.arena, deco, &resolve, &mut diags)
     else {
         emit_cep_diags(file, &diags);
         return 1;
@@ -414,7 +414,7 @@ pub(crate) fn run_cep_search(file: &PathBuf, ov: &nsl_codegen::cep::CliOverrides
         return 1;
     };
     let mut diags = Vec::new();
-    let Some(cfg) = nsl_semantic::cep::validate_cep_search_decorator(deco, &resolve, &mut diags)
+    let Some(cfg) = nsl_semantic::cep::validate_cep_search_decorator(&module.arena, deco, &resolve, &mut diags)
     else {
         emit_cep_diags(file, &diags);
         return 1;

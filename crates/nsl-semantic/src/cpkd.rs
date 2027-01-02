@@ -13,7 +13,7 @@
 
 use nsl_ast::decl::Decorator;
 use nsl_ast::expr::ExprKind;
-use nsl_ast::{Span, Symbol};
+use nsl_ast::{AstArena, Span, Symbol};
 use nsl_errors::Diagnostic;
 
 /// Configuration extracted from a `@fused_kl_ce(...)` decorator on a
@@ -45,6 +45,7 @@ pub struct FusedKlCeConfig {
 /// hidden_size = 128, teacher_hidden = 256, batch_size = 2, seq_len = 32)`
 /// decorator. Mirrors [`crate::cftp::validate_fused_ce_decorator`].
 pub fn validate_fused_kl_ce_decorator(
+    arena: &AstArena,
     deco: &Decorator,
     resolve_sym: &dyn Fn(Symbol) -> String,
     diagnostics: &mut Vec<Diagnostic>,
@@ -57,9 +58,9 @@ pub fn validate_fused_kl_ce_decorator(
     let mut seq_len: Option<u32> = None;
     let mut vocab_tile: Option<u32> = None;
 
-    if let Some(ref args) = deco.args {
-        for arg in args {
-            let Some(ref name_sym) = arg.name else {
+    if let Some(args) = deco.args {
+        for arg in arena.args(args) {
+            let Some(name_sym) = arg.name else {
                 diagnostics.push(
                     Diagnostic::error(
                         "@fused_kl_ce: positional arguments are not allowed".to_string(),
@@ -68,10 +69,10 @@ pub fn validate_fused_kl_ce_decorator(
                 );
                 continue;
             };
-            let aname = resolve_sym(*name_sym);
+            let aname = resolve_sym(name_sym);
             let int_lit = |diagnostics: &mut Vec<Diagnostic>| -> Option<i64> {
-                match &arg.value.kind {
-                    ExprKind::IntLiteral(n) => Some(*n),
+                match *arena.expr_kind(arg.value) {
+                    ExprKind::IntLiteral(n) => Some(n),
                     _ => {
                         diagnostics.push(
                             Diagnostic::error(format!(
@@ -84,8 +85,8 @@ pub fn validate_fused_kl_ce_decorator(
                 }
             };
             match aname.as_str() {
-                "enabled" => match &arg.value.kind {
-                    ExprKind::BoolLiteral(b) => enabled = *b,
+                "enabled" => match *arena.expr_kind(arg.value) {
+                    ExprKind::BoolLiteral(b) => enabled = b,
                     _ => diagnostics.push(
                         Diagnostic::error(
                             "@fused_kl_ce: `enabled` must be a bool literal".to_string(),
@@ -180,16 +181,19 @@ pub fn validate_fused_kl_ce_decorator(
                         }
                     }
                 }
-                "dtype" => match &arg.value.kind {
-                    ExprKind::StringLiteral(s) if s == "f32" || s == "fp32" => {}
-                    ExprKind::StringLiteral(s) => diagnostics.push(
-                        Diagnostic::error(format!(
-                            "@fused_kl_ce: dtype '{s}' is not supported in v1 — the fused \
-                             KL-CE kernel is f32-only (fp16/bf16 emitters are a deferred \
-                             extension)"
-                        ))
-                        .with_label(arg.span, "f32 only in v1"),
-                    ),
+                "dtype" => match *arena.expr_kind(arg.value) {
+                    ExprKind::StringLiteral(sid) if arena.str(sid) == "f32" || arena.str(sid) == "fp32" => {}
+                    ExprKind::StringLiteral(sid) => {
+                        let s = arena.str(sid);
+                        diagnostics.push(
+                            Diagnostic::error(format!(
+                                "@fused_kl_ce: dtype '{s}' is not supported in v1 — the fused \
+                                 KL-CE kernel is f32-only (fp16/bf16 emitters are a deferred \
+                                 extension)"
+                            ))
+                            .with_label(arg.span, "f32 only in v1"),
+                        );
+                    }
                     _ => diagnostics.push(
                         Diagnostic::error(
                             "@fused_kl_ce: `dtype` must be a string literal".to_string(),

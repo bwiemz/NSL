@@ -5,23 +5,23 @@ use super::*;
 use crate::array_args::{bind_array_args, is_array_builtin, is_array_constructor};
 
 /// An integer literal, `-2` included.
-fn literal_int(e: &Expr) -> Option<i64> {
-    match &e.kind {
-        ExprKind::IntLiteral(v) => Some(*v),
-        ExprKind::Paren(inner) => literal_int(inner),
+fn literal_int(arena: &AstArena, e: ExprId) -> Option<i64> {
+    match *arena.expr_kind(e) {
+        ExprKind::IntLiteral(v) => Some(v),
+        ExprKind::Paren(inner) => literal_int(arena, inner),
         ExprKind::UnaryOp {
             op: UnaryOp::Neg,
             operand,
-        } => literal_int(operand).and_then(i64::checked_neg),
+        } => literal_int(arena, operand).and_then(i64::checked_neg),
         _ => None,
     }
 }
 
-fn unparen(e: &Expr) -> &Expr {
-    match &e.kind {
-        ExprKind::Paren(inner) => unparen(inner),
-        _ => e,
+fn unparen(arena: &AstArena, mut e: ExprId) -> ExprId {
+    while let ExprKind::Paren(inner) = *arena.expr_kind(e) {
+        e = inner;
     }
+    e
 }
 
 /// Whether a value of type `ty` can name a dim.
@@ -57,10 +57,10 @@ fn reduced_shape_over(shape: &Shape, dims: &[i64], keepdim: bool) -> Result<Shap
 }
 
 /// `keepdim`, when it is written out: a bool, or 0 / 1.
-fn literal_flag(e: &Expr) -> Option<bool> {
-    match &e.kind {
-        ExprKind::BoolLiteral(b) => Some(*b),
-        _ => literal_int(e).map(|v| v != 0),
+fn literal_flag(arena: &AstArena, e: ExprId) -> Option<bool> {
+    match *arena.expr_kind(e) {
+        ExprKind::BoolLiteral(b) => Some(b),
+        _ => literal_int(arena, e).map(|v| v != 0),
     }
 }
 
@@ -205,7 +205,7 @@ impl<'a> TypeChecker<'a> {
             "tensor" => {
                 let data = bound[0]?;
                 let data_ty = ty_of(data);
-                Some(self.tensor_from_data_type(&data.value, &data_ty))
+                Some(self.tensor_from_data_type(data.value, &data_ty))
             }
             "zeros_like" | "ones_like" | "full_like" => {
                 let input = ty_of(bound[0]?);
@@ -255,11 +255,11 @@ impl<'a> TypeChecker<'a> {
             "one_hot" => {
                 let input = ty_of(bound[0]?);
                 let classes = bound[1]?;
-                self.refuse_float_where_int("num_classes", &classes.value, &ty_of(classes));
+                self.refuse_float_where_int("num_classes", classes.value, &ty_of(classes));
                 let Some((shape, _, device)) = input.as_tensor_parts() else {
                     return Some(self.needs_a_tensor(name, &input, span));
                 };
-                let shape = match literal_int(&classes.value) {
+                let shape = match literal_int(self.arena, classes.value) {
                     Some(c) if !shape.dims.is_empty() => {
                         let mut dims = shape.dims.clone();
                         dims.push(Dim::Concrete(c));
@@ -277,7 +277,7 @@ impl<'a> TypeChecker<'a> {
                 for bound_arg in [bound[0], bound[1]].into_iter().flatten() {
                     self.refuse_float_where_int(
                         "a randint bound",
-                        &bound_arg.value,
+                        bound_arg.value,
                         &ty_of(bound_arg),
                     );
                 }
@@ -290,19 +290,19 @@ impl<'a> TypeChecker<'a> {
                     );
                     self.diagnostics.push(
                         Diagnostic::error(message)
-                            .with_label(shape.value.span, "as in `randint(0, 10, [4])`"),
+                            .with_label(self.arena.expr_span(shape.value), "as in `randint(0, 10, [4])`"),
                     );
                     return Some(Type::Error);
                 }
                 let size = std::slice::from_ref(shape);
-                self.check_shape_list_dims("randint", size, shape.value.span);
+                self.check_shape_list_dims("randint", size, self.arena.expr_span(shape.value));
                 Some(host(self.extract_shape_from_args(size)))
             }
             "randperm" | "eye" => {
                 let mut dims = Vec::new();
                 for arg in bound.iter().flatten() {
-                    self.refuse_float_where_int(&format!("a {name} size"), &arg.value, &ty_of(arg));
-                    dims.extend(literal_int(&arg.value).map(Dim::Concrete));
+                    self.refuse_float_where_int(&format!("a {name} size"), arg.value, &ty_of(arg));
+                    dims.extend(literal_int(self.arena, arg.value).map(Dim::Concrete));
                 }
                 if name == "eye" && dims.len() == 1 && bound[1].is_none() {
                     dims.push(dims[0].clone());
@@ -318,10 +318,10 @@ impl<'a> TypeChecker<'a> {
                 let steps = bound[2]?;
                 self.refuse_float_where_int(
                     "the number of linspace points",
-                    &steps.value,
+                    steps.value,
                     &ty_of(steps),
                 );
-                let shape = literal_int(&steps.value).map_or_else(Shape::unknown, |n| Shape {
+                let shape = literal_int(self.arena, steps.value).map_or_else(Shape::unknown, |n| Shape {
                     dims: vec![Dim::Concrete(n)],
                 });
                 Some(host(shape))
@@ -403,10 +403,10 @@ impl<'a> TypeChecker<'a> {
             .first()
             .copied()
             .flatten()
-            .filter(|arg| !matches!(unparen(&arg.value).kind, ExprKind::NoneLiteral));
+            .filter(|arg| !matches!(*self.arena.expr_kind(unparen(self.arena, arg.value)), ExprKind::NoneLiteral));
         let keepdim = rest.get(1).copied().flatten();
         if let Some(arg) = keepdim {
-            self.refuse_tensor_where_number(&format!("{name}() argument"), &arg.value, &types[1]);
+            self.refuse_tensor_where_number(&format!("{name}() argument"), arg.value, &types[1]);
         }
         let listed = match dim.map(|arg| self.listed_dims(name, arg, &types[0])) {
             Some(Err(error)) => return error,
@@ -426,7 +426,7 @@ impl<'a> TypeChecker<'a> {
                 } else {
                     self.refuse_tensor_where_number(
                         &format!("{name}() argument"),
-                        &arg.value,
+                        arg.value,
                         &types[0],
                     );
                 }
@@ -440,7 +440,7 @@ impl<'a> TypeChecker<'a> {
                 );
                 return Type::Error;
             }
-            self.refuse_float_where_int(&format!("the {name} dim"), &arg.value, &types[0]);
+            self.refuse_float_where_int(&format!("the {name} dim"), arg.value, &types[0]);
         }
         let Some((shape, dtype, device)) = input.as_tensor_parts() else {
             // `argmax` and `argmin` take only a tensor, so an operand of
@@ -457,7 +457,7 @@ impl<'a> TypeChecker<'a> {
         };
         let keep = match keepdim {
             None => Some(false),
-            Some(arg) => literal_flag(&arg.value),
+            Some(arg) => literal_flag(self.arena, arg.value),
         };
         let dtype = if matches!(name, "argmax" | "argmin") {
             float_companion(*dtype)
@@ -481,7 +481,7 @@ impl<'a> TypeChecker<'a> {
         } else if matches!(name, "argmax" | "argmin") && dim.is_none() {
             Shape::unknown()
         } else {
-            reduced_shape(shape, dim.map(|a| literal_int(&a.value)), keep)
+            reduced_shape(shape, dim.map(|a| literal_int(self.arena, a.value)), keep)
         };
         Type::Tensor {
             shape,
@@ -498,6 +498,7 @@ impl<'a> TypeChecker<'a> {
         arg: &Arg,
         ty: &Type,
     ) -> Result<Option<Option<Vec<i64>>>, Type> {
+        let arg_span = self.arena.expr_span(arg.value);
         let items: Vec<&Type> = match ty.strip_borrow() {
             Type::Tuple(items) => items.iter().collect(),
             Type::List(item) => vec![item.as_ref()],
@@ -507,13 +508,15 @@ impl<'a> TypeChecker<'a> {
                     self.describe(ty)
                 );
                 self.diagnostics
-                    .push(Diagnostic::error(message).with_label(arg.value.span, "here"));
+                    .push(Diagnostic::error(message).with_label(arg_span, "here"));
                 return Err(Type::Error);
             }
             _ => return Ok(None),
         };
-        let written = match &unparen(&arg.value).kind {
-            ExprKind::TupleLiteral(items) | ExprKind::ListLiteral(items) => Some(items),
+        let written = match *self.arena.expr_kind(unparen(self.arena, arg.value)) {
+            ExprKind::TupleLiteral(items) | ExprKind::ListLiteral(items) => {
+                Some(self.arena.exprs(items))
+            }
             _ => None,
         };
         let problem = if matches!(name, "argmax" | "argmin") {
@@ -528,17 +531,20 @@ impl<'a> TypeChecker<'a> {
         if let Some(problem) = problem {
             self.diagnostics.push(
                 Diagnostic::error(format!("`{name}` {problem}"))
-                    .with_label(arg.value.span, "here"),
+                    .with_label(arg_span, "here"),
             );
             return Err(Type::Error);
         }
         Ok(Some(written.and_then(|items| {
-            items.iter().map(literal_int).collect::<Option<Vec<_>>>()
+            items
+                .iter()
+                .map(|&e| literal_int(self.arena, e))
+                .collect::<Option<Vec<_>>>()
         })))
     }
 
     /// The type of `tensor(data)`, with the shape of a literal `data`.
-    fn tensor_from_data_type(&mut self, data: &Expr, data_ty: &Type) -> Type {
+    fn tensor_from_data_type(&mut self, data: ExprId, data_ty: &Type) -> Type {
         let mut shape = Vec::new();
         let literal = self.literal_tensor_shape(data, 0, &mut shape);
         if literal == Some(false) {
@@ -565,7 +571,8 @@ impl<'a> TypeChecker<'a> {
                     )
                 };
                 self.diagnostics.push(
-                    Diagnostic::error(message).with_label(data.span, "in this `tensor` call"),
+                    Diagnostic::error(message)
+                        .with_label(self.arena.expr_span(data), "in this `tensor` call"),
                 );
                 return Type::Error;
             }
@@ -585,20 +592,22 @@ impl<'a> TypeChecker<'a> {
     /// known at run time, `Some(false)` when it was reported as wrong.
     fn literal_tensor_shape(
         &mut self,
-        data: &Expr,
+        data: ExprId,
         depth: usize,
         shape: &mut Vec<i64>,
     ) -> Option<bool> {
-        let ExprKind::ListLiteral(elements) = &data.kind else {
+        let data_span = self.arena.expr_span(data);
+        let ExprKind::ListLiteral(elements) = *self.arena.expr_kind(data) else {
             let ty = self
                 .type_map
-                .get(&data.id)
+                .get(&self.arena.expr_id(data))
                 .cloned()
                 .unwrap_or(Type::Unknown);
             let number = matches!(ty, Type::Int | Type::Float | Type::Bool)
                 || (!ty.is_tensor() && dtype_rank(&ty).0 > 0);
             return number.then_some(true);
         };
+        let elements = self.arena.exprs(elements);
         let len = elements.len() as i64;
         match shape.get(depth) {
             None => shape.push(len),
@@ -608,7 +617,7 @@ impl<'a> TypeChecker<'a> {
                         "`tensor`: the nested list is ragged: lists of {expected} and of {len} \
                          elements at the same depth"
                     ))
-                    .with_label(data.span, "this one differs"),
+                    .with_label(data_span, "this one differs"),
                 );
                 return Some(false);
             }
@@ -616,15 +625,15 @@ impl<'a> TypeChecker<'a> {
         }
         let nested = elements
             .first()
-            .is_some_and(|e| matches!(e.kind, ExprKind::ListLiteral(_)));
+            .is_some_and(|&e| matches!(self.arena.expr_kind(e), ExprKind::ListLiteral(_)));
         if elements
             .iter()
-            .any(|e| matches!(e.kind, ExprKind::ListLiteral(_)) != nested)
+            .any(|&e| matches!(self.arena.expr_kind(e), ExprKind::ListLiteral(_)) != nested)
         {
             // `[row, [1.0, 2.0]]`: lists held in values beside literals.
             return None;
         }
-        for element in elements {
+        for &element in elements {
             match self.literal_tensor_shape(element, depth + 1, shape) {
                 Some(true) => {}
                 other => return other,
@@ -634,7 +643,7 @@ impl<'a> TypeChecker<'a> {
         if !nested && shape.len() > depth + 1 {
             self.diagnostics.push(
                 Diagnostic::error("`tensor`: the nested list is ragged: numbers beside lists")
-                    .with_label(data.span, "this one differs"),
+                    .with_label(data_span, "this one differs"),
             );
             return Some(false);
         }

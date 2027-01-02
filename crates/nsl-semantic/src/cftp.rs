@@ -16,7 +16,7 @@
 
 use nsl_ast::decl::Decorator;
 use nsl_ast::expr::ExprKind;
-use nsl_ast::{Span, Symbol};
+use nsl_ast::{AstArena, Span, Symbol};
 use nsl_errors::Diagnostic;
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -47,6 +47,7 @@ pub struct FaseConfig {
 }
 
 pub fn validate_fase_decorator(
+    arena: &AstArena,
     deco: &Decorator,
     resolve_sym: &dyn Fn(Symbol) -> String,
     diagnostics: &mut Vec<Diagnostic>,
@@ -54,21 +55,21 @@ pub fn validate_fase_decorator(
     let mut mode = FaseMode::Auto;
     let mut allow_v_approx = true;
 
-    if let Some(ref args) = deco.args {
-        for arg in args {
-            let Some(ref name_sym) = arg.name else {
+    if let Some(args) = deco.args {
+        for arg in arena.args(args) {
+            let Some(name_sym) = arg.name else {
                 diagnostics.push(
                     Diagnostic::error("@fase: positional arguments are not allowed".to_string())
                         .with_label(arg.span, "expected `key = value`"),
                 );
                 continue;
             };
-            let aname = resolve_sym(*name_sym);
+            let aname = resolve_sym(name_sym);
             match aname.as_str() {
                 "mode" => {
-                    let parsed = match &arg.value.kind {
-                        ExprKind::Ident(sym) => FaseMode::parse(&resolve_sym(*sym)),
-                        ExprKind::StringLiteral(s) => FaseMode::parse(s),
+                    let parsed = match *arena.expr_kind(arg.value) {
+                        ExprKind::Ident(sym) => FaseMode::parse(&resolve_sym(sym)),
+                        ExprKind::StringLiteral(s) => FaseMode::parse(arena.str(s)),
                         _ => None,
                     };
                     match parsed {
@@ -82,8 +83,8 @@ pub fn validate_fase_decorator(
                         ),
                     }
                 }
-                "allow_v_approx" | "v_approx" => match &arg.value.kind {
-                    ExprKind::BoolLiteral(b) => allow_v_approx = *b,
+                "allow_v_approx" | "v_approx" => match *arena.expr_kind(arg.value) {
+                    ExprKind::BoolLiteral(b) => allow_v_approx = b,
                     _ => diagnostics.push(
                         Diagnostic::error(
                             "@fase: allow_v_approx must be a bool literal".to_string(),
@@ -169,26 +170,27 @@ pub const PCA_OFF_UNSUPPORTED: &str =
 /// onto `self.wrga_configs`) and plumbed through the CLI
 /// (`pipeline.rs` → `CompileOptions::pca_user_strategies`) to codegen.
 pub fn validate_pca_decorator(
+    arena: &AstArena,
     deco: &Decorator,
     resolve_sym: &dyn Fn(Symbol) -> String,
     diagnostics: &mut Vec<Diagnostic>,
 ) -> Option<PcaConfig> {
     let mut strategy = PcaStrategy::Auto;
-    if let Some(ref args) = deco.args {
-        for arg in args {
-            let Some(ref name_sym) = arg.name else {
+    if let Some(args) = deco.args {
+        for arg in arena.args(args) {
+            let Some(name_sym) = arg.name else {
                 diagnostics.push(
                     Diagnostic::error("@pca: positional arguments are not allowed".to_string())
                         .with_label(arg.span, "expected `key = value`"),
                 );
                 continue;
             };
-            let aname = resolve_sym(*name_sym);
+            let aname = resolve_sym(name_sym);
             match aname.as_str() {
                 "strategy" | "mode" => {
-                    let parsed = match &arg.value.kind {
-                        ExprKind::Ident(sym) => PcaStrategy::parse(&resolve_sym(*sym)),
-                        ExprKind::StringLiteral(s) => PcaStrategy::parse(s),
+                    let parsed = match *arena.expr_kind(arg.value) {
+                        ExprKind::Ident(sym) => PcaStrategy::parse(&resolve_sym(sym)),
+                        ExprKind::StringLiteral(s) => PcaStrategy::parse(arena.str(s)),
                         _ => None,
                     };
                     match parsed {
@@ -293,6 +295,7 @@ pub struct FusedCeConfig {
 ///
 /// Mirrors the shape of [`validate_fase_decorator`] / [`validate_pca_decorator`].
 pub fn validate_fused_ce_decorator(
+    arena: &AstArena,
     deco: &Decorator,
     resolve_sym: &dyn Fn(Symbol) -> String,
     diagnostics: &mut Vec<Diagnostic>,
@@ -305,9 +308,9 @@ pub fn validate_fused_ce_decorator(
     let mut seq_len: Option<u32> = None;
     let mut dtype: Option<FusedCeDtypeHint> = None;
 
-    if let Some(ref args) = deco.args {
-        for arg in args {
-            let Some(ref name_sym) = arg.name else {
+    if let Some(args) = deco.args {
+        for arg in arena.args(args) {
+            let Some(name_sym) = arg.name else {
                 diagnostics.push(
                     Diagnostic::error(
                         "@fused_lm_ce: positional arguments are not allowed".to_string(),
@@ -316,10 +319,10 @@ pub fn validate_fused_ce_decorator(
                 );
                 continue;
             };
-            let aname = resolve_sym(*name_sym);
+            let aname = resolve_sym(name_sym);
             match aname.as_str() {
-                "enabled" => match &arg.value.kind {
-                    ExprKind::BoolLiteral(b) => enabled = *b,
+                "enabled" => match *arena.expr_kind(arg.value) {
+                    ExprKind::BoolLiteral(b) => enabled = b,
                     _ => diagnostics.push(
                         Diagnostic::error(
                             "@fused_lm_ce: `enabled` must be a bool literal".to_string(),
@@ -327,11 +330,11 @@ pub fn validate_fused_ce_decorator(
                         .with_label(arg.span, "expected bool"),
                     ),
                 },
-                "vocab_tile" => match &arg.value.kind {
+                "vocab_tile" => match *arena.expr_kind(arg.value) {
                     ExprKind::IntLiteral(n) => {
-                        if *n > 0 && *n <= 8192 && (n % 128 == 0) {
-                            vocab_tile = Some(*n as u32);
-                        } else if *n > 0 && *n <= 8192 {
+                        if n > 0 && n <= 8192 && (n % 128 == 0) {
+                            vocab_tile = Some(n as u32);
+                        } else if n > 0 && n <= 8192 {
                             // Same invariant as FusedLinearCEConfig::validate:
                             // the v1 kernel's inner fill is 128-thread-wide;
                             // a non-128-aligned tile leaves the tail
@@ -361,10 +364,10 @@ pub fn validate_fused_ce_decorator(
                         .with_label(arg.span, "expected integer"),
                     ),
                 },
-                "vocab_size" => match &arg.value.kind {
+                "vocab_size" => match *arena.expr_kind(arg.value) {
                     ExprKind::IntLiteral(n) => {
-                        if *n > 0 && *n <= 262_144 {
-                            vocab_size = Some(*n as u32);
+                        if n > 0 && n <= 262_144 {
+                            vocab_size = Some(n as u32);
                         } else {
                             diagnostics.push(
                                 Diagnostic::error(format!(
@@ -381,11 +384,11 @@ pub fn validate_fused_ce_decorator(
                         .with_label(arg.span, "expected integer"),
                     ),
                 },
-                "hidden_size" => match &arg.value.kind {
+                "hidden_size" => match *arena.expr_kind(arg.value) {
                     ExprKind::IntLiteral(n) => {
-                        if *n > 0 && *n <= 65536 && (*n % 32 == 0) {
-                            hidden_size = Some(*n as u32);
-                        } else if *n > 0 && *n <= 65536 {
+                        if n > 0 && n <= 65536 && (n % 32 == 0) {
+                            hidden_size = Some(n as u32);
+                        } else if n > 0 && n <= 65536 {
                             diagnostics.push(
                                 Diagnostic::error(format!(
                                     "@fused_lm_ce: hidden_size {n} must be divisible by 32"
@@ -408,10 +411,10 @@ pub fn validate_fused_ce_decorator(
                         .with_label(arg.span, "expected integer"),
                     ),
                 },
-                "batch_size" => match &arg.value.kind {
+                "batch_size" => match *arena.expr_kind(arg.value) {
                     ExprKind::IntLiteral(n) => {
-                        if *n > 0 && *n <= 65536 {
-                            batch_size = Some(*n as u32);
+                        if n > 0 && n <= 65536 {
+                            batch_size = Some(n as u32);
                         } else {
                             diagnostics.push(
                                 Diagnostic::error(format!(
@@ -428,8 +431,8 @@ pub fn validate_fused_ce_decorator(
                         .with_label(arg.span, "expected integer"),
                     ),
                 },
-                "dtype" => match &arg.value.kind {
-                    ExprKind::StringLiteral(s) => match s.as_str() {
+                "dtype" => match *arena.expr_kind(arg.value) {
+                    ExprKind::StringLiteral(sid) => match arena.str(sid) {
                         "f32" | "fp32" => dtype = Some(FusedCeDtypeHint::F32),
                         "f16" | "fp16" => dtype = Some(FusedCeDtypeHint::F16),
                         "bf16" => dtype = Some(FusedCeDtypeHint::Bf16),
@@ -448,10 +451,10 @@ pub fn validate_fused_ce_decorator(
                         .with_label(arg.span, "expected string literal"),
                     ),
                 },
-                "seq_len" => match &arg.value.kind {
+                "seq_len" => match *arena.expr_kind(arg.value) {
                     ExprKind::IntLiteral(n) => {
-                        if *n > 0 && *n <= 65536 {
-                            seq_len = Some(*n as u32);
+                        if n > 0 && n <= 65536 {
+                            seq_len = Some(n as u32);
                         } else {
                             diagnostics.push(
                                 Diagnostic::error(format!(

@@ -15,7 +15,7 @@
 
 use std::collections::{HashMap, HashSet};
 
-use crate::wengert::{PrimalOp, VarId, WengertList};
+use crate::wengert::{PrimalOp, VarId, WengertTape};
 use crate::wggo_graph::layer_prefix;
 
 /// Why a parameter cannot be updated layer-locally.
@@ -94,13 +94,13 @@ pub struct LayerwisePlan {
 /// param's true last backward use, and an earlier in-place θ update would
 /// corrupt it (Stage-1 originally shipped without this; Stage-2's per-layer
 /// update guard made it load-bearing).
-fn adjoint_use_ranges(adjoint: &WengertList) -> (HashMap<VarId, usize>, HashMap<VarId, usize>) {
+fn adjoint_use_ranges(adjoint: &WengertTape) -> (HashMap<VarId, usize>, HashMap<VarId, usize>) {
     let mut first: HashMap<VarId, usize> = HashMap::new();
     let mut last: HashMap<VarId, usize> = HashMap::new();
-    for (idx, op) in adjoint.ops.iter().enumerate() {
-        for &input in &op.inputs {
-            first.entry(input).or_insert(idx);
-            last.insert(input, idx); // monotonic -> ends at the last consuming index
+    for op in adjoint.iter() {
+        for &input in op.inputs {
+            first.entry(input).or_insert(op.idx);
+            last.insert(input, op.idx); // monotonic -> ends at the last consuming index
         }
     }
     crate::ccr::extend_last_use_through_lists(adjoint, &mut last);
@@ -114,7 +114,7 @@ fn adjoint_use_ranges(adjoint: &WengertList) -> (HashMap<VarId, usize>, HashMap<
 /// known (the caller supplies it from type info; `|_| None` is acceptable and
 /// simply yields an unquantified projection).
 pub fn analyze(
-    adjoint: &WengertList,
+    adjoint: &WengertTape,
     named_params: &[(String, VarId)],
     param_elems: &dyn Fn(&str) -> Option<u64>,
 ) -> LayerwisePlan {
@@ -249,20 +249,19 @@ pub fn analyze(
 ///
 /// Sorted by VarId so buffer slot indices are deterministic across builds.
 pub fn adjoint_primal_imports(
-    primal: &WengertList,
-    adjoint: &WengertList,
+    primal: &WengertTape,
+    adjoint: &WengertTape,
     forward_defined: &HashSet<VarId>,
 ) -> Vec<VarId> {
     let mut loop_invariant: HashSet<VarId> = HashSet::new();
     let mut primal_results: HashSet<VarId> = HashSet::new();
-    for op in &primal.ops {
+    for op in primal.iter() {
         primal_results.insert(op.result);
         if matches!(op.op, PrimalOp::Param(_) | PrimalOp::Constant(_)) {
             loop_invariant.insert(op.result);
         }
     }
     let import_set: HashSet<VarId> = adjoint
-        .ops
         .iter()
         .flat_map(|op| op.inputs.iter().copied())
         .filter(|v| {
@@ -424,7 +423,7 @@ pub fn ws_view_rooted_params(
 /// Params never read in the primal are absent (the window backward is
 /// their only device consumer).
 pub fn forward_touch_slices(
-    primal: &WengertList,
+    primal: &WengertTape,
     slices: &[(usize, usize)],
     param_vids: &HashSet<VarId>,
     view_of: &HashMap<VarId, VarId>,
@@ -436,8 +435,8 @@ pub fn forward_touch_slices(
             .unwrap_or(slices.len().saturating_sub(1))
     };
     let mut touch: HashMap<VarId, (usize, usize)> = HashMap::new();
-    for (idx, op) in primal.ops.iter().enumerate() {
-        for input in &op.inputs {
+    for op in primal.iter() {
+        for input in op.inputs {
             let root = if param_vids.contains(input) {
                 *input
             } else {
@@ -446,7 +445,7 @@ pub fn forward_touch_slices(
                     _ => continue,
                 }
             };
-            let si = slice_of_pos(idx);
+            let si = slice_of_pos(op.idx);
             touch
                 .entry(root)
                 .and_modify(|(f, l)| {
@@ -522,13 +521,8 @@ mod tests {
         }
     }
 
-    fn adjoint(ops: Vec<WengertOp>) -> WengertList {
-        WengertList {
-            ops,
-            output: 0,
-            var_names: HashMap::new(),
-            var_types: HashMap::new(),
-        }
+    fn adjoint(ops: Vec<WengertOp>) -> WengertTape {
+        WengertTape::from_ops(ops, 0)
     }
 
     fn elems_of(map: &[(&str, u64)]) -> impl Fn(&str) -> Option<u64> + use<> {
@@ -736,7 +730,7 @@ mod tests {
             read_op(2, vec![11]),
             read_op(3, vec![1000]),    // consumes the LIST (op 0's result)
         ]);
-        adj.var_types.insert(1000, crate::wengert::WengertType::List);
+        adj.set_var_type(1000, crate::wengert::WengertType::List);
         let params = vec![
             ("m.blocks.1.w".to_string(), 10u32),
             ("m.blocks.0.w".to_string(), 11u32),

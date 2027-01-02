@@ -16,7 +16,7 @@ use super::reports::{capture_wrga_plan, check_wrga_report_preconditions};
 /// Check if a file has any import statements or train blocks by quick-scanning.
 /// Train blocks need multi-file compilation because optimizer stdlib modules
 /// are auto-imported.
-pub(super) fn needs_multi_file(file: &PathBuf) -> bool {
+pub(crate) fn needs_multi_file(file: &PathBuf) -> bool {
     if let Ok(source) = std::fs::read_to_string(file) {
         source.lines().any(|line| {
             let trimmed = line.trim();
@@ -28,11 +28,19 @@ pub(super) fn needs_multi_file(file: &PathBuf) -> bool {
                 || (trimmed.starts_with("import ") && trimmed.contains(" as "))
                 || trimmed.starts_with("train(")
                 || trimmed.starts_with("train (")
+                || trimmed == "train"
+                || trimmed.starts_with("train:")
+                || trimmed.contains(" train(")
+                || trimmed.contains(" train (")
                 // CPKD: distill blocks auto-import optimizer stdlib modules
                 // exactly like train blocks, so they must take the
                 // multi-file path too.
                 || trimmed.starts_with("distill(")
                 || trimmed.starts_with("distill (")
+                || trimmed == "distill"
+                || trimmed.starts_with("distill:")
+                || trimmed.contains(" distill(")
+                || trimmed.contains(" distill (")
         })
     } else {
         false
@@ -151,6 +159,46 @@ fn run_build_single(
         }
     }
 
+    // Incremental split per-definition codegen fast path (single-file builds)
+    if wrga_report.is_none() && !emit_obj && !dump_ir && !options.fusion.report {
+        match crate::incremental_cache::prepare_split_objects(
+            file,
+            &parse_result.module,
+            &interner,
+            &analysis.type_map,
+            options,
+            nsl_codegen::incremental::HarnessMode::Build,
+            dump_ir,
+        ) {
+            Ok(Some(split)) => {
+                if split.rebuilt_harness {
+                    crate::activation_enforce::enforce_from_argv(entry);
+                }
+                let exe_path = if let Some(out) = output {
+                    out
+                } else {
+                    nsl_codegen::linker::default_output_path(file)
+                };
+                crate::commands::build::emit_pass_trace();
+                match nsl_codegen::linker::link_multi(&split.obj_paths, &exe_path) {
+                    Ok(()) => {
+                        split.save_meta(&[]);
+                        if !quiet {
+                            println!("Built {}", exe_path.display());
+                        }
+                        return;
+                    }
+                    Err(e) => {
+                        nsl_log::nsl_log!(ERROR, "cli", "link error: {e}");
+                        process::exit(1);
+                    }
+                }
+            }
+            Ok(None) => {}
+            Err(e) => crate::pipeline::exit_on_codegen_error(&source_map, &e, None),
+        }
+    }
+
     // Codegen
     let (obj_bytes, wrga_plan) = match nsl_codegen::compile_returning_plan(
         &parse_result.module,
@@ -174,7 +222,13 @@ fn run_build_single(
     if let Some(report_path) = wrga_report {
         match &wrga_plan {
             Some(p) => {
+                #[cfg(feature = "experimental-wrga")]
                 let report = p.render_report();
+                #[cfg(not(feature = "experimental-wrga"))]
+                let report = {
+                    let _ = p;
+                    "WRGA report requires `--features experimental-wrga`\n".to_string()
+                };
                 if report_path == std::path::Path::new("-") {
                     print!("{}", report);
                 } else if let Err(e) = std::fs::write(report_path, &report) {
@@ -371,16 +425,17 @@ fn run_build_multi(
                 let dep_data = &graph.modules[dep_path];
 
                 // Build function signatures and struct layouts using a temporary compiler
-                let mut temp_compiler = match nsl_codegen::compiler::Compiler::new(&interner, &dep_data.type_map, &layout_options) {
+                let mut temp_compiler = match nsl_codegen::compiler::Compiler::new(&dep_data.ast.arena, &interner, &dep_data.type_map, &layout_options) {
                     Ok(c) => c,
                     Err(e) => crate::pipeline::exit_on_codegen_error_in(&source_map, &e, dep_path),
                 };
 
-                for stmt in &dep_data.ast.stmts {
-                    if let Some(fn_def) = crate::loader::exported_fn(stmt, &interner) {
+                let dep_stmts = dep_data.ast.arena.stmts(dep_data.ast.stmts);
+                for &stmt in dep_stmts {
+                    if let Some(fn_def) = crate::loader::exported_fn(&dep_data.ast.arena, stmt, &interner) {
                         let raw_name = interner.resolve(fn_def.name.0).unwrap_or("<unknown>").to_string();
                         let mangled_name = crate::mangling::mangle(&dep_data.module_prefix, &raw_name);
-                        let sig = temp_compiler.build_fn_signature(fn_def);
+                        let sig = temp_compiler.build_fn_signature(&fn_def);
                         imported_fns.push((raw_name, mangled_name, sig));
                     }
                 }
@@ -393,14 +448,14 @@ fn run_build_multi(
                 }
 
                 // Extract struct layouts from dependency (structs first, then models which may reference structs)
-                if let Err(e) = temp_compiler.collect_structs(&dep_data.ast.stmts) {
+                if let Err(e) = temp_compiler.collect_structs(dep_stmts) {
                     crate::pipeline::exit_on_codegen_error(
                         &source_map,
                         &e,
                         Some(&format!("collecting structs from '{}'", dep_path.display())),
                     );
                 }
-                if let Err(e) = temp_compiler.collect_models(&dep_data.ast.stmts) {
+                if let Err(e) = temp_compiler.collect_models(dep_stmts) {
                     crate::pipeline::exit_on_codegen_error(
                         &source_map,
                         &e,
@@ -409,12 +464,12 @@ fn run_build_multi(
                 }
 
                 // Import model constructor and method signatures
-                let model_sigs = temp_compiler.build_model_signatures(&dep_data.ast.stmts);
+                let model_sigs = temp_compiler.build_model_signatures(dep_stmts);
                 imported_fns.extend(model_sigs);
 
                 // Collect model names from dep (so entry module won't generate struct ctors for them)
-                for stmt in &dep_data.ast.stmts {
-                    if let nsl_ast::stmt::StmtKind::ModelDef(md) = &stmt.kind {
+                for &stmt in dep_stmts {
+                    if let nsl_ast::stmt::StmtKind::ModelDef(md) = *dep_data.ast.arena.stmt_kind(stmt) {
                         let model_name = interner.resolve(md.name.0).unwrap_or("<unknown>").to_string();
                         imported_model_names.insert(model_name);
                     }
@@ -448,14 +503,14 @@ fn run_build_multi(
                 // Extract model method bodies directly from AST (not from temp compiler,
                 // because model_method_bodies is only populated by declare_user_functions
                 // which is not called on temp compilers).
-                for stmt in &dep_data.ast.stmts {
-                    if let nsl_ast::stmt::StmtKind::ModelDef(md) = &stmt.kind {
+                for &stmt in dep_stmts {
+                    if let nsl_ast::stmt::StmtKind::ModelDef(md) = *dep_data.ast.arena.stmt_kind(stmt) {
                         let model_name = interner.resolve(md.name.0).unwrap_or("<unknown>").to_string();
                         let mut body_map = HashMap::new();
-                        for member in &md.members {
-                            if let nsl_ast::decl::ModelMember::Method(fn_def, _) = member {
+                        for member in dep_data.ast.arena.model_members(md.members) {
+                            if let nsl_ast::decl::ModelMember::Method(fn_def, _) = *member {
                                 let method_name = interner.resolve(fn_def.name.0).unwrap_or("<unknown>").to_string();
-                                body_map.insert(method_name, fn_def.clone());
+                                body_map.insert(method_name, fn_def);
                             }
                         }
                         if !body_map.is_empty() {
@@ -471,6 +526,7 @@ fn run_build_multi(
 
             // WRGA Milestone B.1: forward entry-module decorator configs to codegen.
             // Task 3: fail fast if --wrga-report is used without --source-ad.
+            #[cfg(feature = "experimental-wrga")]
             if wrga_report.is_some() && !options.source_ad {
                 let has_wrga_decorators = !mod_data.wrga_configs.is_empty()
                     || !mod_data.freeze_configs.is_empty()
@@ -550,6 +606,13 @@ fn run_build_multi(
             if !mod_data.model_modules.is_empty() {
                 // Its bodies are read with what the program declares.
                 lib_options.imported_model.functions = graph.imported_functions(&interner, path);
+            } else if !lib.model_method_bodies.is_empty() {
+                // Even without specialized model modules, imported model method
+                // bodies need their defining module's AstArena for body traversal.
+                let imp = graph.imported_functions(&interner, path);
+                lib_options.imported_model.functions.model_arenas = imp.model_arenas;
+                lib_options.imported_model.functions.module_arenas = imp.module_arenas;
+                lib_options.imported_model.functions.model_modules = imp.model_modules;
             }
             lib_options.imported_model.functions.facts = proved();
             lib_options.imported_model.facts_out = Some(facts.clone());
@@ -588,7 +651,13 @@ fn run_build_multi(
     if let Some(report_path) = wrga_report {
         match &entry_wrga_plan {
             Some(p) => {
+                #[cfg(feature = "experimental-wrga")]
                 let report = p.render_report();
+                #[cfg(not(feature = "experimental-wrga"))]
+                let report = {
+                    let _ = p;
+                    "WRGA report requires `--features experimental-wrga`\n".to_string()
+                };
                 if report_path == std::path::Path::new("-") {
                     print!("{}", report);
                 } else if let Err(e) = std::fs::write(report_path, &report) {
@@ -680,8 +749,8 @@ pub(super) fn library_imports(
 ) -> LibraryImports {
     let mod_data = &graph.modules[path];
     let mut out = LibraryImports::default();
-    let has_imports = mod_data.ast.stmts.iter().any(|s| {
-        matches!(s.kind, nsl_ast::stmt::StmtKind::FromImport(_) | nsl_ast::stmt::StmtKind::Import(_))
+    let has_imports = mod_data.ast.arena.stmts(mod_data.ast.stmts).iter().any(|&s| {
+        matches!(*mod_data.ast.arena.stmt_kind(s), nsl_ast::stmt::StmtKind::FromImport(_) | nsl_ast::stmt::StmtKind::Import(_))
     });
     let needs_models = !mod_data.model_modules.is_empty();
     if !has_imports && !needs_models {
@@ -701,18 +770,19 @@ pub(super) fn library_imports(
         }
 
         let dep_data = &graph.modules[dep_path];
-        let mut temp_compiler = match nsl_codegen::compiler::Compiler::new(interner, &dep_data.type_map, layout_options) {
+        let mut temp_compiler = match nsl_codegen::compiler::Compiler::new(&dep_data.ast.arena, interner, &dep_data.type_map, layout_options) {
             Ok(c) => c,
             Err(e) => crate::pipeline::exit_on_codegen_error_in(source_map, &e, dep_path),
         };
 
+        let dep_stmts = dep_data.ast.arena.stmts(dep_data.ast.stmts);
         // Only a module before this one can be called into by name.
         if earlier {
-            for stmt in &dep_data.ast.stmts {
-                if let Some(fn_def) = crate::loader::exported_fn(stmt, interner) {
+            for &stmt in dep_stmts {
+                if let Some(fn_def) = crate::loader::exported_fn(&dep_data.ast.arena, stmt, interner) {
                     let raw_name = interner.resolve(fn_def.name.0).unwrap_or("<unknown>").to_string();
                     let mangled_name = crate::mangling::mangle(&dep_data.module_prefix, &raw_name);
-                    let sig = temp_compiler.build_fn_signature(fn_def);
+                    let sig = temp_compiler.build_fn_signature(&fn_def);
                     out.fns.push((raw_name, mangled_name, sig));
                 }
             }
@@ -722,14 +792,14 @@ pub(super) fn library_imports(
         for (name, layout) in &known {
             temp_compiler.types.struct_layouts.insert(name.clone(), layout.clone());
         }
-        if let Err(e) = temp_compiler.collect_structs(&dep_data.ast.stmts) {
+        if let Err(e) = temp_compiler.collect_structs(dep_stmts) {
             crate::pipeline::exit_on_codegen_error(
                 source_map,
                 &e,
                 Some(&format!("collecting structs from '{}'", dep_path.display())),
             );
         }
-        if let Err(e) = temp_compiler.collect_models(&dep_data.ast.stmts) {
+        if let Err(e) = temp_compiler.collect_models(dep_stmts) {
             crate::pipeline::exit_on_codegen_error(
                 source_map,
                 &e,
@@ -743,14 +813,14 @@ pub(super) fn library_imports(
         }
 
         temp_compiler.types.struct_layouts = layouts.clone();
-        out.fns.extend(temp_compiler.build_model_signatures(&dep_data.ast.stmts));
+        out.fns.extend(temp_compiler.build_model_signatures(dep_stmts));
 
-        for stmt in &dep_data.ast.stmts {
+        for &stmt in dep_stmts {
             // Unwrap `@decorator`-wrapped model defs too — a decorated
             // model is still an imported model.
-            let md = match &stmt.kind {
+            let md = match *dep_data.ast.arena.stmt_kind(stmt) {
                 nsl_ast::stmt::StmtKind::ModelDef(md) => Some(md),
-                nsl_ast::stmt::StmtKind::Decorated { stmt: inner, .. } => match &inner.kind {
+                nsl_ast::stmt::StmtKind::Decorated { stmt: inner, .. } => match *dep_data.ast.arena.stmt_kind(inner) {
                     nsl_ast::stmt::StmtKind::ModelDef(md) => Some(md),
                     _ => None,
                 },
@@ -768,10 +838,10 @@ pub(super) fn library_imports(
             // `declare_user_functions_with_linkage`, which the dep
             // pre-scan above never runs.
             let mut methods = HashMap::new();
-            for member in &md.members {
-                if let nsl_ast::decl::ModelMember::Method(fn_def, _) = member {
+            for member in dep_data.ast.arena.model_members(md.members) {
+                if let nsl_ast::decl::ModelMember::Method(fn_def, _) = *member {
                     let mname = interner.resolve(fn_def.name.0).unwrap_or("<unknown>").to_string();
-                    methods.insert(mname, fn_def.clone());
+                    methods.insert(mname, fn_def);
                 }
             }
             if !methods.is_empty() {
@@ -782,4 +852,318 @@ pub(super) fn library_imports(
         out.struct_layouts.extend(layouts);
     }
     out
+}
+
+/// Multi-file compilation + linking for `nsl test` when the test file has
+/// imports or `train(...)` / `distill(...)` blocks.
+/// Returns `(exe_path, temp_dir, test_fn_names)`.
+pub(crate) fn build_multi_test_exe(
+    file: &PathBuf,
+    options: &nsl_codegen::CompileOptions,
+    format: nsl_errors::OutputFormat,
+) -> (PathBuf, PathBuf, Vec<String>) {
+    let mut source_map = SourceMap::new();
+    let mut interner = Interner::new();
+
+    let graph = match crate::loader::load_all_modules(file, &mut source_map, &mut interner) {
+        Ok(g) => g,
+        Err(e) => {
+            if format == nsl_errors::OutputFormat::Json {
+                println!(
+                    "{{\"ok\":false,\"status\":\"error\",\"message\":{}}}",
+                    serde_json::to_string(&e).unwrap_or_default()
+                );
+            } else {
+                nsl_log::nsl_log!(ERROR, "cli", "error: {e}");
+            }
+            process::exit(1);
+        }
+    };
+
+    let temp_dir = super::create_scratch_dir(&format!("nsl_test_{}", std::process::id()))
+        .unwrap_or_else(|e| {
+            nsl_log::nsl_log!(ERROR, "cli", "error: could not create temp dir: {e}");
+            process::exit(1);
+        });
+
+    let bound_options = {
+        let mut bound = options.clone();
+        let all_modules: Vec<&nsl_ast::Module> =
+            graph.dep_order.iter().map(|p| &graph.modules[p].ast).collect();
+        crate::pipeline::bind_weights_file(
+            &mut bound,
+            &all_modules,
+            &interner,
+            nsl_codegen::pass_registry::Subcommand::Build,
+        );
+        bound.imported_model.stored_fields =
+            nsl_codegen::stored_field_names(&all_modules, &interner);
+        bound
+    };
+    let options = &bound_options;
+
+    let entry_data = &graph.modules[&graph.entry];
+    let mut imported_options = crate::pipeline::options_for_imported_module(options, entry_data);
+    imported_options.imported_model.functions.stored_fields = graph.stored_fields(&interner);
+    let layout_options = crate::pipeline::options_for_imported_module(
+        &nsl_codegen::CompileOptions::default(),
+        entry_data,
+    );
+
+    let facts = std::sync::Arc::<std::sync::Mutex<nsl_codegen::OwnershipFacts>>::default();
+    let proved = || facts.lock().unwrap_or_else(|e| e.into_inner()).clone();
+
+    let mut obj_files: Vec<PathBuf> = Vec::new();
+    let mut test_fns_out: Vec<String> = Vec::new();
+
+    for path in &graph.dep_order {
+        let mod_data = &graph.modules[path];
+        let is_entry = *path == graph.entry;
+
+        let obj_bytes = if is_entry {
+            let mut imported_fns = Vec::new();
+            let mut imported_struct_layouts: HashMap<String, nsl_codegen::context::StructLayout> =
+                HashMap::new();
+            let mut imported_model_names = std::collections::HashSet::new();
+            let mut imported_enum_variants = HashMap::new();
+            let mut imported_enum_defs = HashMap::new();
+            let mut imported_model_method_bodies: HashMap<
+                String,
+                HashMap<String, nsl_ast::decl::FnDef>,
+            > = HashMap::new();
+            let mut imported_model_field_types: HashMap<String, HashMap<String, String>> =
+                HashMap::new();
+            let mut imported_model_field_dims: HashMap<String, HashMap<String, Vec<i64>>> =
+                HashMap::new();
+            let mut imported_model_field_ranks: HashMap<String, HashMap<String, usize>> =
+                HashMap::new();
+            let mut imported_tensor_fields_without_dims: std::collections::HashSet<String> =
+                std::collections::HashSet::new();
+            let mut imported_model_field_values: HashMap<String, HashMap<String, f64>> =
+                HashMap::new();
+
+            for dep_path in &graph.dep_order {
+                if dep_path == &graph.entry {
+                    continue;
+                }
+                let dep_data = &graph.modules[dep_path];
+                let mut temp_compiler = match nsl_codegen::compiler::Compiler::new(
+                    &dep_data.ast.arena,
+                    &interner,
+                    &dep_data.type_map,
+                    &layout_options,
+                ) {
+                    Ok(c) => c,
+                    Err(e) => crate::pipeline::exit_on_codegen_error_with_format(
+                        &source_map,
+                        &e,
+                        Some(&dep_path.display().to_string()),
+                        format,
+                    ),
+                };
+
+                let dep_stmts = dep_data.ast.arena.stmts(dep_data.ast.stmts);
+                for &stmt in dep_stmts {
+                    if let Some(fn_def) =
+                        crate::loader::exported_fn(&dep_data.ast.arena, stmt, &interner)
+                    {
+                        let raw_name = interner
+                            .resolve(fn_def.name.0)
+                            .unwrap_or("<unknown>")
+                            .to_string();
+                        let mangled_name =
+                            crate::mangling::mangle(&dep_data.module_prefix, &raw_name);
+                        let sig = temp_compiler.build_fn_signature(&fn_def);
+                        imported_fns.push((raw_name, mangled_name, sig));
+                    }
+                }
+
+                for (name, layout) in &imported_struct_layouts {
+                    temp_compiler
+                        .types
+                        .struct_layouts
+                        .insert(name.clone(), layout.clone());
+                }
+
+                if let Err(e) = temp_compiler.collect_structs(dep_stmts) {
+                    crate::pipeline::exit_on_codegen_error_with_format(
+                        &source_map,
+                        &e,
+                        Some(&dep_path.display().to_string()),
+                        format,
+                    );
+                }
+                if let Err(e) = temp_compiler.collect_models(dep_stmts) {
+                    crate::pipeline::exit_on_codegen_error_with_format(
+                        &source_map,
+                        &e,
+                        Some(&dep_path.display().to_string()),
+                        format,
+                    );
+                }
+
+                imported_fns.extend(temp_compiler.build_model_signatures(dep_stmts));
+
+                for &stmt in dep_stmts {
+                    if let nsl_ast::stmt::StmtKind::ModelDef(md) = *dep_data.ast.arena.stmt_kind(stmt) {
+                        let model_name = interner
+                            .resolve(md.name.0)
+                            .unwrap_or("<unknown>")
+                            .to_string();
+                        imported_model_names.insert(model_name);
+                    }
+                }
+
+                for (name, layout) in std::mem::take(&mut temp_compiler.types.struct_layouts) {
+                    imported_struct_layouts.insert(name, layout);
+                }
+                for (name, fields) in temp_compiler.models.model_field_types.drain() {
+                    imported_model_field_types.entry(name).or_insert(fields);
+                }
+                for (name, dims) in temp_compiler.models.model_field_dims.drain() {
+                    imported_model_field_dims.entry(name).or_insert(dims);
+                }
+                for (name, ranks) in temp_compiler.models.model_field_ranks.drain() {
+                    imported_model_field_ranks.entry(name).or_insert(ranks);
+                }
+                imported_tensor_fields_without_dims
+                    .extend(temp_compiler.models.tensor_fields_without_dims.drain());
+
+                for &stmt in dep_stmts {
+                    if let nsl_ast::stmt::StmtKind::ModelDef(md) = *dep_data.ast.arena.stmt_kind(stmt) {
+                        let model_name = interner
+                            .resolve(md.name.0)
+                            .unwrap_or("<unknown>")
+                            .to_string();
+                        let mut body_map = HashMap::new();
+                        for member in dep_data.ast.arena.model_members(md.members) {
+                            if let nsl_ast::decl::ModelMember::Method(fn_def, _) = *member {
+                                let method_name = interner
+                                    .resolve(fn_def.name.0)
+                                    .unwrap_or("<unknown>")
+                                    .to_string();
+                                body_map.insert(method_name, fn_def);
+                            }
+                        }
+                        if !body_map.is_empty() {
+                            imported_model_method_bodies
+                                .entry(model_name)
+                                .or_insert(body_map);
+                        }
+                    }
+                }
+
+                imported_enum_variants.extend(dep_data.enum_variants.clone());
+                imported_enum_defs.extend(dep_data.enum_defs.clone());
+            }
+
+            let mut entry_options = options.clone();
+            let all_asts: Vec<&nsl_ast::Module> = graph
+                .dep_order
+                .iter()
+                .map(|p| &graph.modules[p].ast)
+                .collect();
+            nsl_codegen::ctor_fold::fold_constructor_dims(&all_asts, &interner).merge_into(
+                &mut imported_model_field_dims,
+                &mut imported_model_field_values,
+                &mut imported_tensor_fields_without_dims,
+            );
+            entry_options.imported_model.field_dims = imported_model_field_dims;
+            entry_options.imported_model.field_ranks = imported_model_field_ranks;
+            entry_options.imported_model.tensor_fields_without_dims =
+                imported_tensor_fields_without_dims;
+            entry_options.imported_model.field_values = imported_model_field_values;
+            entry_options.imported_model.functions =
+                graph.imported_functions(&interner, &graph.entry);
+            entry_options.imported_model.functions.facts = proved();
+            entry_options.export.model_symbols = graph.lends_models(&graph.entry);
+
+            match nsl_codegen::compile_test_with_imports(
+                &mod_data.ast,
+                &interner,
+                &mod_data.type_map,
+                &imported_fns,
+                imported_struct_layouts,
+                imported_model_names,
+                imported_enum_variants,
+                imported_enum_defs,
+                imported_model_method_bodies,
+                imported_model_field_types,
+                false,
+                &entry_options,
+            ) {
+                Ok((bytes, fns)) => {
+                    test_fns_out = fns;
+                    bytes
+                }
+                Err(e) => crate::pipeline::exit_on_codegen_error_with_format(
+                    &source_map,
+                    &e,
+                    Some(&path.display().to_string()),
+                    format,
+                ),
+            }
+        } else {
+            let lib = library_imports(&graph, path, &interner, &source_map, &layout_options);
+            let mut lib_options = imported_options.clone();
+            if !mod_data.model_modules.is_empty() {
+                lib_options.imported_model.functions = graph.imported_functions(&interner, path);
+            } else if !lib.model_method_bodies.is_empty() {
+                let imp = graph.imported_functions(&interner, path);
+                lib_options.imported_model.functions.model_arenas = imp.model_arenas;
+                lib_options.imported_model.functions.module_arenas = imp.module_arenas;
+                lib_options.imported_model.functions.model_modules = imp.model_modules;
+            }
+            lib_options.imported_model.functions.facts = proved();
+            lib_options.imported_model.facts_out = Some(facts.clone());
+            match nsl_codegen::compile_module_with_imports(
+                &mod_data.ast,
+                &interner,
+                &mod_data.type_map,
+                &mod_data.module_prefix,
+                &lib.fns,
+                lib.struct_layouts,
+                lib.model_names,
+                lib.model_method_bodies,
+                false,
+                &lib_options,
+            ) {
+                Ok(bytes) => bytes,
+                Err(e) => crate::pipeline::exit_on_codegen_error_with_format(
+                    &source_map,
+                    &e,
+                    Some(&path.display().to_string()),
+                    format,
+                ),
+            }
+        };
+
+        let stem = path.file_stem().unwrap_or_default().to_string_lossy();
+        let obj_path = temp_dir.join(format!("{stem}_{}.o", obj_files.len()));
+        if let Err(e) = std::fs::write(&obj_path, &obj_bytes) {
+            nsl_log::nsl_log!(
+                ERROR,
+                "cli",
+                "error: could not write object file '{}': {e}",
+                obj_path.display()
+            );
+            process::exit(1);
+        }
+        obj_files.push(obj_path);
+    }
+
+    let stem = file.file_stem().and_then(|s| s.to_str()).unwrap_or("test");
+    let exe_name = if cfg!(target_os = "windows") {
+        format!("{stem}.exe")
+    } else {
+        stem.to_string()
+    };
+    let exe_path = temp_dir.join(&exe_name);
+    crate::commands::build::emit_pass_trace();
+    if let Err(e) = nsl_codegen::linker::link_multi(&obj_files, &exe_path) {
+        nsl_log::nsl_log!(ERROR, "cli", "link error: {e}");
+        process::exit(1);
+    }
+
+    (exe_path, temp_dir, test_fns_out)
 }

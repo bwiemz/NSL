@@ -1246,7 +1246,7 @@ fn record_softmax(tensor_ptr: i64, result: i64, dim: i64) {
             dim,
         });
     }
-    #[cfg(feature = "interop")]
+    #[cfg(feature = "interop-onnx")]
     crate::trace::record(crate::trace::OpType::Softmax, &[tensor_ptr], result, vec![("axis".to_string(), crate::trace::AttrValue::Int(dim))]);
 }
 

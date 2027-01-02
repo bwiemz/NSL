@@ -119,3 +119,11 @@ crates/nsl-cli/tests/fixtures/*.generated.nsl
 # tools/refcheck: the Python environment and working directory its README sets up.
 /.venv
 /refcheck-work/
+
+# Local overhaul verification lock, NVMe caches, and regenerated 125M token binary
+# (regenerate llama125m_init.safetensors + tokens_seq1024.bin via:
+#  python benchmarks/bench_pytorch_ref.py --generate-fixtures)
+/.heavy_job.lock
+/.cache/
+/.tmp_work/
+/benchmarks/fixtures/tokens_seq1024.bin

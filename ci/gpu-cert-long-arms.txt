@@ -51,13 +51,13 @@
 
 # Three trainings of the 10.1M model (128 + 128 + 32 micro-batches) in one
 # test, each a separate `cargo run --features cuda` subprocess.
-crates/nsl-cli/tests/pretrain_loss_decrease_gpu_e2e.rs	1800
+crates/nsl-cli/tests/gpu_suite/pretrain_loss_decrease_gpu_e2e.rs	1800
 
 # Three 48-step runs compared for allocator drift; the file's own header
 # budgets ~5 minutes, which leaves no headroom on a cold target.
-crates/nsl-cli/tests/long_run_drift_gpu_gate.rs	1800
+crates/nsl-cli/tests/core_suite/long_run_drift_gpu_gate.rs	1800
 
 # Eleven gates in one batch, each spawning ~2 nested `nsl run` compilations
 # of the CSLA layerwise fixture. The batch, not any single gate, is what
 # exceeds the default.
-crates/nsl-cli/tests/csla_layerwise_gate.rs	1800
+crates/nsl-cli/tests/experimental_suite/csla_layerwise_gate.rs	1800

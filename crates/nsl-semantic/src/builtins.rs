@@ -9,6 +9,36 @@ use crate::types::{Type, Shape, DType, Device};
 pub fn register_builtins(scopes: &mut ScopeMap, interner: &mut Interner) {
     let root = ScopeId::ROOT;
 
+    let msg_sym = Symbol(interner.get_or_intern("message"));
+    for err_name in &[
+        "Error",
+        "IoError",
+        "ShapeMismatch",
+        "ParseError",
+        "KeyError",
+        "ValueError",
+        "RuntimeError",
+        "GradError",
+        "DeviceError",
+    ] {
+        let sym = Symbol(interner.get_or_intern(err_name));
+        let _ = scopes.declare(
+            root,
+            sym,
+            SymbolInfo {
+                ty: Type::Struct {
+                    name: sym,
+                    fields: vec![(msg_sym, Type::Str)],
+                },
+                def_span: Span::DUMMY,
+                is_const: true,
+                is_param: false,
+                is_used: true,
+                is_builtin: true,
+            },
+        );
+    }
+
     let mut def = |name: &str, ty: Type| {
         let sym = Symbol(interner.get_or_intern(name));
         let _ = scopes.declare(
@@ -243,6 +273,14 @@ pub fn register_builtins(scopes: &mut ScopeMap, interner: &mut Interner) {
             },
         );
     }
+    // matmul(a, b) -> tensor (free-function form of a @ b)
+    def(
+        "matmul",
+        Type::Function {
+            params: vec![tensor_ret.clone(), tensor_ret.clone()],
+            ret: Box::new(tensor_ret.clone()),
+        },
+    );
     // softmax(tensor, dim) -> tensor
     def(
         "softmax",
@@ -493,11 +531,46 @@ pub fn register_builtins(scopes: &mut ScopeMap, interner: &mut Interner) {
             ret: Box::new(tensor_ret.clone()),
         },
     );
+    def(
+        "slice",
+        Type::Function {
+            params: vec![tensor_ret.clone(), Type::Int, Type::Int, Type::Int],
+            ret: Box::new(tensor_ret.clone()),
+        },
+    );
     // tensor_cat(list_of_tensors, dim) -> tensor
     def(
         "tensor_cat",
         Type::Function {
             params: vec![Type::List(Box::new(tensor_ret.clone())), Type::Int],
+            ret: Box::new(tensor_ret.clone()),
+        },
+    );
+    def(
+        "cat",
+        Type::Function {
+            params: vec![Type::List(Box::new(tensor_ret.clone())), Type::Int],
+            ret: Box::new(tensor_ret.clone()),
+        },
+    );
+    def(
+        "reshape",
+        Type::Function {
+            params: vec![tensor_ret.clone(), Type::List(Box::new(Type::Int))],
+            ret: Box::new(tensor_ret.clone()),
+        },
+    );
+    def(
+        "transpose",
+        Type::Function {
+            params: vec![tensor_ret.clone(), Type::Int, Type::Int],
+            ret: Box::new(tensor_ret.clone()),
+        },
+    );
+    def(
+        "squeeze",
+        Type::Function {
+            params: vec![tensor_ret.clone(), Type::Int],
             ret: Box::new(tensor_ret.clone()),
         },
     );
@@ -1316,6 +1389,79 @@ pub fn register_builtins(scopes: &mut ScopeMap, interner: &mut Interner) {
     );
 }
 
+/// Structured signature + effect + doc record for built-in NSL functions.
+/// Shared by `nsl map --sig`, `nsl show --docs`, `nsl doc skill`, and `nsl doc llms`.
+#[derive(Debug, Clone, Copy)]
+pub struct BuiltinDoc {
+    pub name: &'static str,
+    pub category: &'static str,
+    pub signature: &'static str,
+    pub effects: &'static str,
+    pub summary: &'static str,
+}
+
+const BUILTIN_DOCS: &[BuiltinDoc] = &[
+    BuiltinDoc { name: "zeros", category: "tensor", signature: "fn zeros(shape: list<int>) -> Tensor<_, f32>", effects: "Pure", summary: "Create a zero-initialized tensor on CPU." },
+    BuiltinDoc { name: "ones", category: "tensor", signature: "fn ones(shape: list<int>) -> Tensor<_, f32>", effects: "Pure", summary: "Create a one-initialized tensor on CPU." },
+    BuiltinDoc { name: "full", category: "tensor", signature: "fn full(shape: list<int>, value: float) -> Tensor<_, f32>", effects: "Pure", summary: "Create a tensor filled with `value`." },
+    BuiltinDoc { name: "empty", category: "tensor", signature: "fn empty(shape: list<int>) -> Tensor<_, f32>", effects: "Pure", summary: "Allocate an uninitialized tensor." },
+    BuiltinDoc { name: "rand", category: "tensor", signature: "fn rand(shape: list<int>) -> Tensor<_, f32>", effects: "Random", summary: "Create a uniform [0, 1) random tensor." },
+    BuiltinDoc { name: "randn", category: "tensor", signature: "fn randn(shape: list<int>) -> Tensor<_, f32>", effects: "Random", summary: "Create a standard normal random tensor." },
+    BuiltinDoc { name: "arange", category: "tensor", signature: "fn arange(start: int, stop: int, step: int) -> Tensor<_, f32>", effects: "Pure", summary: "Create a 1D arithmetic sequence tensor." },
+    BuiltinDoc { name: "matmul", category: "linalg", signature: "fn matmul(a: Tensor, b: Tensor) -> Tensor", effects: "Pure", summary: "Matrix multiplication (supports batched 3D/4D broadcasting)." },
+    BuiltinDoc { name: "sum", category: "reduce", signature: "fn sum(x: Tensor, dim: int, keepdim: bool) -> Tensor", effects: "Pure", summary: "Sum tensor elements globally or along `dim`." },
+    BuiltinDoc { name: "mean", category: "reduce", signature: "fn mean(x: Tensor, dim: int, keepdim: bool) -> Tensor", effects: "Pure", summary: "Arithmetic mean globally or along `dim`." },
+    BuiltinDoc { name: "max", category: "reduce", signature: "fn max(x: Tensor, dim: int) -> Tensor", effects: "Pure", summary: "Maximum value across tensor or dimension." },
+    BuiltinDoc { name: "min", category: "reduce", signature: "fn min(x: Tensor, dim: int) -> Tensor", effects: "Pure", summary: "Minimum value across tensor or dimension." },
+    BuiltinDoc { name: "argmax", category: "reduce", signature: "fn argmax(x: Tensor, dim: int) -> Tensor<_, i64>", effects: "Pure", summary: "Indices of maximum values along `dim`." },
+    BuiltinDoc { name: "reshape", category: "shape", signature: "fn reshape(x: Tensor, shape: list<int>) -> Tensor", effects: "Pure", summary: "Reshape tensor to `shape` (one `-1` dimension allowed); also `x.reshape(shape)`." },
+    BuiltinDoc { name: "transpose", category: "shape", signature: "fn transpose(x: Tensor, d0: int, d1: int) -> Tensor", effects: "Pure", summary: "Swap dimensions `d0` and `d1`; also `x.transpose(d0, d1)`." },
+    BuiltinDoc { name: "cat", category: "shape", signature: "fn cat(tensors: list<Tensor>, dim: int) -> Tensor", effects: "Pure", summary: "Concatenate tensors along `dim` (alias `tensor_cat`)." },
+    BuiltinDoc { name: "stack", category: "shape", signature: "fn stack(tensors: list<Tensor>, dim: int) -> Tensor", effects: "Pure", summary: "Stack tensors along a new dimension `dim`." },
+    BuiltinDoc { name: "slice", category: "shape", signature: "fn slice(x: Tensor, dim: int, start: int, end: int) -> Tensor", effects: "Pure", summary: "Slice `x` along `dim` from `start` to `end` (alias `tensor_slice`; also `x.slice(dim, start, end)`)." },
+    BuiltinDoc { name: "unsqueeze", category: "shape", signature: "fn unsqueeze(x: Tensor, dim: int) -> Tensor", effects: "Pure", summary: "Insert size-1 axis at `dim`; also `x.unsqueeze(dim)`." },
+    BuiltinDoc { name: "squeeze", category: "shape", signature: "fn squeeze(x: Tensor, dim: int) -> Tensor", effects: "Pure", summary: "Remove size-1 axis at `dim` (or all size-1 axes via `squeeze(x)` / `x.squeeze(...)`)." },
+    BuiltinDoc { name: "contiguous", category: "shape", signature: "fn contiguous(x: Tensor) -> Tensor", effects: "Pure", summary: "Return contiguous tensor copy if strided; also `x.contiguous()`." },
+    BuiltinDoc { name: "relu", category: "nn", signature: "fn relu(x: Tensor) -> Tensor", effects: "Pure", summary: "Rectified linear unit activation." },
+    BuiltinDoc { name: "gelu", category: "nn", signature: "fn gelu(x: Tensor) -> Tensor", effects: "Pure", summary: "Gaussian error linear unit activation." },
+    BuiltinDoc { name: "silu", category: "nn", signature: "fn silu(x: Tensor) -> Tensor", effects: "Pure", summary: "Sigmoid linear unit (Swish) activation." },
+    BuiltinDoc { name: "sigmoid", category: "nn", signature: "fn sigmoid(x: Tensor) -> Tensor", effects: "Pure", summary: "Logistic sigmoid activation." },
+    BuiltinDoc { name: "tanh", category: "nn", signature: "fn tanh(x: Tensor) -> Tensor", effects: "Pure", summary: "Hyperbolic tangent activation." },
+    BuiltinDoc { name: "softmax", category: "nn", signature: "fn softmax(x: Tensor, dim: int) -> Tensor", effects: "Pure", summary: "Normalized exponential softmax along `dim`." },
+    BuiltinDoc { name: "log_softmax", category: "nn", signature: "fn log_softmax(x: Tensor, dim: int) -> Tensor", effects: "Pure", summary: "Logarithm of softmax along `dim`." },
+    BuiltinDoc { name: "layernorm", category: "nn", signature: "fn layernorm(x: Tensor, weight: Tensor, bias: Tensor, eps: float) -> Tensor", effects: "Pure", summary: "Layer normalization." },
+    BuiltinDoc { name: "rmsnorm", category: "nn", signature: "fn rmsnorm(x: Tensor, weight: Tensor, eps: float) -> Tensor", effects: "Pure", summary: "Root mean square layer normalization." },
+    BuiltinDoc { name: "embedding_lookup", category: "nn", signature: "fn embedding_lookup(table: Tensor, indices: Tensor) -> Tensor", effects: "Pure", summary: "Lookup embeddings by integer token IDs." },
+    BuiltinDoc { name: "exp", category: "math", signature: "fn exp(x: Tensor) -> Tensor", effects: "Pure", summary: "Element-wise natural exponential." },
+    BuiltinDoc { name: "log", category: "math", signature: "fn log(x: Tensor) -> Tensor", effects: "Pure", summary: "Element-wise natural logarithm." },
+    BuiltinDoc { name: "sqrt", category: "math", signature: "fn sqrt(x: Tensor) -> Tensor", effects: "Pure", summary: "Element-wise square root." },
+    BuiltinDoc { name: "sin", category: "math", signature: "fn sin(x: Tensor) -> Tensor", effects: "Pure", summary: "Element-wise sine." },
+    BuiltinDoc { name: "cos", category: "math", signature: "fn cos(x: Tensor) -> Tensor", effects: "Pure", summary: "Element-wise cosine." },
+    BuiltinDoc { name: "abs", category: "math", signature: "fn abs(x: Tensor) -> Tensor", effects: "Pure", summary: "Element-wise absolute value." },
+    BuiltinDoc { name: "sign", category: "math", signature: "fn sign(x: Tensor) -> Tensor", effects: "Pure", summary: "Element-wise sign (-1, 0, +1)." },
+    BuiltinDoc { name: "clamp", category: "math", signature: "fn clamp(x: Tensor, min: float, max: float) -> Tensor", effects: "Pure", summary: "Clamp tensor values into [min, max]." },
+    BuiltinDoc { name: "print", category: "io", signature: "fn print(value: _) -> void needs { Io }", effects: "Io", summary: "Write formatted value to stdout." },
+    BuiltinDoc { name: "read_file", category: "fs", signature: "fn read_file(path: str) -> str needs { Fs } fails { IoError }", effects: "Fs", summary: "Read UTF-8 text file from disk." },
+    BuiltinDoc { name: "write_file", category: "fs", signature: "fn write_file(path: str, content: str) -> void needs { Fs } fails { IoError }", effects: "Fs", summary: "Write UTF-8 text file to disk." },
+    BuiltinDoc { name: "model_save", category: "fs", signature: "fn model_save(model: Model, path: str) -> void needs { Fs } fails { IoError }", effects: "Fs", summary: "Save model checkpoint/safetensors to `path`." },
+    BuiltinDoc { name: "model_load", category: "fs", signature: "fn model_load(model: Model, path: str) -> void needs { Fs, Mutation } fails { IoError }", effects: "Fs, Mutation", summary: "Load model weights from `path` into `model` in place." },
+    BuiltinDoc { name: "save_safetensors", category: "fs", signature: "fn save_safetensors(weights: dict<str, Tensor>, path: str) -> void needs { Fs } fails { IoError }", effects: "Fs", summary: "Save tensor dictionary to a `.safetensors` file at `path`." },
+    BuiltinDoc { name: "load_safetensors", category: "fs", signature: "fn load_safetensors(path: str, device: int = 0) -> dict<str, Tensor> needs { Fs } fails { IoError }", effects: "Fs", summary: "Load tensor dictionary from a `.safetensors` file (`0` = CPU, `1` = CUDA)." },
+    BuiltinDoc { name: "load_mmap", category: "fs", signature: "fn load_mmap(path: str, dtype: int) -> Tensor needs { Fs } fails { IoError }", effects: "Fs", summary: "Memory-map a flat binary token/tensor shard (`0` = f32, `1` = i32/tokens)." },
+    BuiltinDoc { name: "DataLoader", category: "data", signature: "fn DataLoader(data: Tensor, batch_size: int = 32, seq_len: int = 128, shuffle: bool = false, drop_last: bool = true) -> list<dict<str, Tensor>>", effects: "Pure", summary: "Create streaming batch iterator over tokenized/packed tensor data." },
+    BuiltinDoc { name: "len", category: "core", signature: "fn len(x: _) -> int", effects: "Pure", summary: "Length of list, dict, or string (use `x.shape` for tensors)." },
+    BuiltinDoc { name: "range", category: "core", signature: "fn range(start: int, stop: int) -> list<int>", effects: "Pure", summary: "Integer sequence." },
+    BuiltinDoc { name: "assert", category: "test", signature: "fn assert(cond: bool, msg: str = \"assertion failed\") -> void", effects: "Pure", summary: "Abort if `cond` is false (`assert(cond, \"msg\")`, `assert cond`, or `assert cond, \"msg\"`)." },
+    BuiltinDoc { name: "assert_eq", category: "test", signature: "fn assert_eq(a: _, b: _) -> void", effects: "Pure", summary: "Assert two scalars, strings, or containers are equal (use `assert_close` for tensors)." },
+    BuiltinDoc { name: "assert_close", category: "test", signature: "fn assert_close(a: Tensor, b: Tensor, tol: float = 1e-5, atol: float = 1e-5) -> void", effects: "Pure", summary: "Assert tensors `a` and `b` are close (`assert_close(a, b, tol)` or `assert_close(a, b, rtol, atol)`)." },
+    BuiltinDoc { name: "clock", category: "bench", signature: "fn clock() -> float", effects: "Pure", summary: "Monotonic wall-clock time in seconds." },
+    BuiltinDoc { name: "gpu_peak_bytes", category: "bench", signature: "fn gpu_peak_bytes() -> int needs { Gpu }", effects: "Gpu", summary: "Peak allocated CUDA VRAM in bytes." },
+];
+
+pub fn builtin_docs() -> &'static [BuiltinDoc] {
+    BUILTIN_DOCS
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -1353,6 +1499,40 @@ mod tests {
                 );
             }
             other => panic!("`sign` must be a Function type, got {:?}", other),
+        }
+    }
+
+    #[test]
+    fn builtin_docs_match_classify_builtin_effects() {
+        for doc in builtin_docs() {
+            let eff = crate::effects::classify_builtin_effects(doc.name);
+            let names = eff.canonical_names();
+            let actual = if names.is_empty() {
+                "Pure".to_string()
+            } else {
+                names.join(", ")
+            };
+            assert_eq!(
+                doc.effects, actual,
+                "BuiltinDoc `{}` says effects=`{}`, but classify_builtin_effects returns `{actual}`",
+                doc.name, doc.effects
+            );
+        }
+    }
+
+    #[test]
+    fn every_builtin_doc_is_registered_in_root_scope() {
+        let mut scopes = ScopeMap::new();
+        let mut interner = Interner::new();
+        register_builtins(&mut scopes, &mut interner);
+
+        for doc in builtin_docs() {
+            let sym = Symbol(interner.get_or_intern(doc.name));
+            assert!(
+                scopes.lookup(ScopeId::ROOT, sym).is_some(),
+                "BuiltinDoc `{}` is documented in SKILL.md / BUILTIN_DOCS but not registered in register_builtins()",
+                doc.name
+            );
         }
     }
 }

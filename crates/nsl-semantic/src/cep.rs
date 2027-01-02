@@ -9,7 +9,7 @@
 
 use nsl_ast::decl::Decorator;
 use nsl_ast::expr::ExprKind;
-use nsl_ast::{Span, Symbol};
+use nsl_ast::{AstArena, Span, Symbol};
 use nsl_errors::Diagnostic;
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -74,47 +74,48 @@ fn is_valid_preserve_pattern(p: &str) -> bool {
 }
 
 fn parse_cep_constraints(
+    arena: &AstArena,
     arg: &nsl_ast::expr::Arg,
     deco_label: &str,
     resolve_sym: &dyn Fn(Symbol) -> String,
     diagnostics: &mut Vec<Diagnostic>,
 ) -> CepConstraints {
     let mut constraints = CepConstraints::default();
-    match &arg.value.kind {
+    match *arena.expr_kind(arg.value) {
         ExprKind::DictLiteral(pairs) => {
-            for (k, v) in pairs {
-                let key = match &k.kind {
-                    ExprKind::Ident(sym) => resolve_sym(*sym),
-                    ExprKind::StringLiteral(s) => s.clone(),
+            for &(k, v) in arena.pair_exprs(pairs) {
+                let key = match *arena.expr_kind(k) {
+                    ExprKind::Ident(sym) => resolve_sym(sym),
+                    ExprKind::StringLiteral(s) => arena.str(s).to_owned(),
                     _ => continue,
                 };
                 match key.as_str() {
-                    "peak_memory_bytes" => match &v.kind {
-                        ExprKind::IntLiteral(n) if *n >= 0 => {
-                            constraints.peak_memory_bytes = Some(*n as u64)
+                    "peak_memory_bytes" => match *arena.expr_kind(v) {
+                        ExprKind::IntLiteral(n) if n >= 0 => {
+                            constraints.peak_memory_bytes = Some(n as u64)
                         }
                         _ => diagnostics.push(
                             Diagnostic::error(format!(
                                 "{deco_label}: peak_memory_bytes must be a non-negative integer (bytes)"
                             ))
-                            .with_label(v.span, "expected integer bytes"),
+                            .with_label(arena.expr_span(v), "expected integer bytes"),
                         ),
                     },
-                    "latency_us" => match &v.kind {
-                        ExprKind::FloatLiteral(f) => constraints.latency_us = Some(*f),
-                        ExprKind::IntLiteral(n) => constraints.latency_us = Some(*n as f64),
+                    "latency_us" => match *arena.expr_kind(v) {
+                        ExprKind::FloatLiteral(f) => constraints.latency_us = Some(f),
+                        ExprKind::IntLiteral(n) => constraints.latency_us = Some(n as f64),
                         _ => diagnostics.push(
                             Diagnostic::error(format!(
                                 "{deco_label}: latency_us must be a number (microseconds)"
                             ))
-                            .with_label(v.span, "expected number"),
+                            .with_label(arena.expr_span(v), "expected number"),
                         ),
                     },
                     other => diagnostics.push(
                         Diagnostic::error(format!(
                             "{deco_label}: unknown constraint '{other}' (expected peak_memory_bytes or latency_us)"
                         ))
-                        .with_label(k.span, "unknown constraint"),
+                        .with_label(arena.expr_span(k), "unknown constraint"),
                     ),
                 }
             }
@@ -130,6 +131,7 @@ fn parse_cep_constraints(
 }
 
 pub fn validate_cep_prune_decorator(
+    arena: &AstArena,
     deco: &Decorator,
     resolve_sym: &dyn Fn(Symbol) -> String,
     diagnostics: &mut Vec<Diagnostic>,
@@ -140,9 +142,9 @@ pub fn validate_cep_prune_decorator(
     let mut preserve: Vec<String> = Vec::new();
     let mut constraints = CepConstraints::default();
 
-    if let Some(ref args) = deco.args {
-        for arg in args {
-            let Some(ref name_sym) = arg.name else {
+    if let Some(args) = deco.args {
+        for arg in arena.args(args) {
+            let Some(name_sym) = arg.name else {
                 diagnostics.push(
                     Diagnostic::error(
                         "@cep_prune: positional arguments are not allowed".to_string(),
@@ -151,11 +153,11 @@ pub fn validate_cep_prune_decorator(
                 );
                 continue;
             };
-            let aname = resolve_sym(*name_sym);
+            let aname = resolve_sym(name_sym);
             match aname.as_str() {
-                "target" => match &arg.value.kind {
-                    ExprKind::Ident(sym) => target = Some(*sym),
-                    ExprKind::StringLiteral(_) => target = Some(*name_sym),
+                "target" => match *arena.expr_kind(arg.value) {
+                    ExprKind::Ident(sym) => target = Some(sym),
+                    ExprKind::StringLiteral(_) => target = Some(name_sym),
                     _ => diagnostics.push(
                         Diagnostic::error(
                             "@cep_prune: target must be an identifier (e.g. h100)".to_string(),
@@ -163,9 +165,9 @@ pub fn validate_cep_prune_decorator(
                         .with_label(arg.span, "expected ident"),
                     ),
                 },
-                "sparsity" => match &arg.value.kind {
+                "sparsity" => match *arena.expr_kind(arg.value) {
                     ExprKind::FloatLiteral(f) => {
-                        if *f < 0.0 || *f > 1.0 {
+                        if !(0.0..=1.0).contains(&f) {
                             diagnostics.push(
                                 Diagnostic::error(
                                     "@cep_prune: sparsity must be in [0, 1]".to_string(),
@@ -173,10 +175,10 @@ pub fn validate_cep_prune_decorator(
                                 .with_label(arg.span, "out of range"),
                             );
                         } else {
-                            sparsity = *f;
+                            sparsity = f;
                         }
                     }
-                    ExprKind::IntLiteral(n) => sparsity = *n as f64,
+                    ExprKind::IntLiteral(n) => sparsity = n as f64,
                     _ => diagnostics.push(
                         Diagnostic::error(
                             "@cep_prune: sparsity must be a numeric literal".to_string(),
@@ -185,9 +187,9 @@ pub fn validate_cep_prune_decorator(
                     ),
                 },
                 "granularity" => {
-                    let s = match &arg.value.kind {
-                        ExprKind::Ident(sym) => Some(resolve_sym(*sym)),
-                        ExprKind::StringLiteral(s) => Some(s.clone()),
+                    let s = match *arena.expr_kind(arg.value) {
+                        ExprKind::Ident(sym) => Some(resolve_sym(sym)),
+                        ExprKind::StringLiteral(s) => Some(arena.str(s).to_owned()),
                         _ => None,
                     };
                     match s.as_deref().and_then(Granularity::parse) {
@@ -201,11 +203,12 @@ pub fn validate_cep_prune_decorator(
                         ),
                     }
                 }
-                "preserve" => match &arg.value.kind {
+                "preserve" => match *arena.expr_kind(arg.value) {
                     ExprKind::ListLiteral(items) => {
-                        for item in items {
-                            match &item.kind {
-                                ExprKind::StringLiteral(s) => {
+                        for &item in arena.exprs(items) {
+                            match *arena.expr_kind(item) {
+                                ExprKind::StringLiteral(sid) => {
+                                    let s = arena.str(sid);
                                     if !is_valid_preserve_pattern(s) {
                                         diagnostics.push(
                                             Diagnostic::error(format!(
@@ -213,17 +216,17 @@ pub fn validate_cep_prune_decorator(
                                                 use a layer index (e.g. '7') or 'blocks.<n>' / 'blocks.<n>.*' \
                                                 (e.g. 'blocks.0.*')"
                                             ))
-                                            .with_label(item.span, "unrecognized preserve pattern"),
+                                            .with_label(arena.expr_span(item), "unrecognized preserve pattern"),
                                         );
                                     }
-                                    preserve.push(s.clone());
+                                    preserve.push(s.to_owned());
                                 }
                                 _ => diagnostics.push(
                                     Diagnostic::error(
                                         "@cep_prune: preserve entries must be strings"
                                             .to_string(),
                                     )
-                                    .with_label(item.span, "expected string"),
+                                    .with_label(arena.expr_span(item), "expected string"),
                                 ),
                             }
                         }
@@ -236,7 +239,7 @@ pub fn validate_cep_prune_decorator(
                     ),
                 },
                 "constraints" => {
-                    constraints = parse_cep_constraints(arg, "@cep_prune", resolve_sym, diagnostics);
+                    constraints = parse_cep_constraints(arena, arg, "@cep_prune", resolve_sym, diagnostics);
                 }
                 _ => diagnostics.push(
                     Diagnostic::error(format!("@cep_prune: unknown argument '{aname}'"))
@@ -287,6 +290,7 @@ pub struct CepSearchConfig {
 }
 
 pub fn validate_cep_search_decorator(
+    arena: &AstArena,
     deco: &Decorator,
     resolve_sym: &dyn Fn(Symbol) -> String,
     diagnostics: &mut Vec<Diagnostic>,
@@ -300,9 +304,9 @@ pub fn validate_cep_search_decorator(
     let mut objective_given = false;
     let mut constraints = CepConstraints::default();
 
-    if let Some(ref args) = deco.args {
-        for arg in args {
-            let Some(ref name_sym) = arg.name else {
+    if let Some(args) = deco.args {
+        for arg in arena.args(args) {
+            let Some(name_sym) = arg.name else {
                 diagnostics.push(
                     Diagnostic::error(
                         "@cep_search: positional arguments are not allowed".to_string(),
@@ -311,11 +315,11 @@ pub fn validate_cep_search_decorator(
                 );
                 continue;
             };
-            let aname = resolve_sym(*name_sym);
+            let aname = resolve_sym(name_sym);
             match aname.as_str() {
-                "target" => match &arg.value.kind {
-                    ExprKind::Ident(sym) => target = Some(*sym),
-                    ExprKind::StringLiteral(_) => target = Some(*name_sym),
+                "target" => match *arena.expr_kind(arg.value) {
+                    ExprKind::Ident(sym) => target = Some(sym),
+                    ExprKind::StringLiteral(_) => target = Some(name_sym),
                     _ => diagnostics.push(
                         Diagnostic::error(
                             "@cep_search: target must be an identifier".to_string(),
@@ -324,9 +328,9 @@ pub fn validate_cep_search_decorator(
                     ),
                 },
                 "objective" => {
-                    let s = match &arg.value.kind {
-                        ExprKind::Ident(sym) => Some(resolve_sym(*sym)),
-                        ExprKind::StringLiteral(s) => Some(s.clone()),
+                    let s = match *arena.expr_kind(arg.value) {
+                        ExprKind::Ident(sym) => Some(resolve_sym(sym)),
+                        ExprKind::StringLiteral(s) => Some(arena.str(s).to_owned()),
                         _ => None,
                     };
                     objective_given = true;
@@ -343,7 +347,7 @@ pub fn validate_cep_search_decorator(
                     }
                 }
                 "constraints" => {
-                    constraints = parse_cep_constraints(arg, "@cep_search", resolve_sym, diagnostics);
+                    constraints = parse_cep_constraints(arena, arg, "@cep_search", resolve_sym, diagnostics);
                 }
                 _ => diagnostics.push(
                     Diagnostic::error(format!("@cep_search: unknown argument '{aname}'"))
@@ -432,15 +436,16 @@ model M:\n    fn forward(self) -> f32:\n        return 0.0\n";
         );
 
         // Pull the single decorator out of the Decorated statement.
-        let stmt = parse_result.module.stmts.first().expect("expected one stmt");
-        let nsl_ast::stmt::StmtKind::Decorated { ref decorators, .. } = stmt.kind else {
-            panic!("expected Decorated stmt, got {:?}", stmt.kind);
+        let arena = &parse_result.module.arena;
+        let stmt = *parse_result.module.stmts().first().expect("expected one stmt");
+        let nsl_ast::stmt::StmtKind::Decorated { decorators, .. } = *arena.stmt_kind(stmt) else {
+            panic!("expected Decorated stmt, got {:?}", arena.stmt_kind(stmt));
         };
-        let deco = decorators.first().expect("expected one decorator");
+        let deco = arena.decorators(decorators).first().expect("expected one decorator");
 
         let resolve_sym = |s: Symbol| interner.resolve(s.0).unwrap_or("").to_string();
         let mut diagnostics = Vec::new();
-        let cfg = validate_cep_prune_decorator(deco, &resolve_sym, &mut diagnostics)
+        let cfg = validate_cep_prune_decorator(arena, deco, &resolve_sym, &mut diagnostics)
             .expect("validate_cep_prune_decorator returned None");
 
         assert!(
@@ -501,15 +506,16 @@ model M:\n    fn forward(self) -> f32:\n        return 0.0\n";
             parse_result.diagnostics
         );
 
-        let stmt = parse_result.module.stmts.first().expect("expected one stmt");
-        let nsl_ast::stmt::StmtKind::Decorated { ref decorators, .. } = stmt.kind else {
-            panic!("expected Decorated stmt, got {:?}", stmt.kind);
+        let arena = &parse_result.module.arena;
+        let stmt = *parse_result.module.stmts().first().expect("expected one stmt");
+        let nsl_ast::stmt::StmtKind::Decorated { decorators, .. } = *arena.stmt_kind(stmt) else {
+            panic!("expected Decorated stmt, got {:?}", arena.stmt_kind(stmt));
         };
-        let deco = decorators.first().expect("expected one decorator");
+        let deco = arena.decorators(decorators).first().expect("expected one decorator");
 
         let resolve_sym = |s: Symbol| interner.resolve(s.0).unwrap_or("").to_string();
         let mut diagnostics = Vec::new();
-        let _cfg = validate_cep_prune_decorator(deco, &resolve_sym, &mut diagnostics);
+        let _cfg = validate_cep_prune_decorator(arena, deco, &resolve_sym, &mut diagnostics);
 
         // Both "foo" and "blocks.*" should each produce a diagnostic.
         assert!(
@@ -545,15 +551,16 @@ model M:\n    fn forward(self) -> f32:\n        return 0.0\n";
             parse_result.diagnostics
         );
 
-        let stmt = parse_result.module.stmts.first().expect("expected one stmt");
-        let nsl_ast::stmt::StmtKind::Decorated { ref decorators, .. } = stmt.kind else {
-            panic!("expected Decorated stmt, got {:?}", stmt.kind);
+        let arena = &parse_result.module.arena;
+        let stmt = *parse_result.module.stmts().first().expect("expected one stmt");
+        let nsl_ast::stmt::StmtKind::Decorated { decorators, .. } = *arena.stmt_kind(stmt) else {
+            panic!("expected Decorated stmt, got {:?}", arena.stmt_kind(stmt));
         };
-        let deco = decorators.first().expect("expected one decorator");
+        let deco = arena.decorators(decorators).first().expect("expected one decorator");
 
         let resolve_sym = |s: Symbol| interner.resolve(s.0).unwrap_or("").to_string();
         let mut diagnostics = Vec::new();
-        let cfg = validate_cep_prune_decorator(deco, &resolve_sym, &mut diagnostics)
+        let cfg = validate_cep_prune_decorator(arena, deco, &resolve_sym, &mut diagnostics)
             .expect("validate_cep_prune_decorator returned None");
 
         assert!(
@@ -583,15 +590,16 @@ model M:\n    fn forward(self) -> f32:\n        return 0.0\n";
             parse_result.diagnostics
         );
 
-        let stmt = parse_result.module.stmts.first().expect("expected one stmt");
-        let nsl_ast::stmt::StmtKind::Decorated { ref decorators, .. } = stmt.kind else {
-            panic!("expected Decorated stmt, got {:?}", stmt.kind);
+        let arena = &parse_result.module.arena;
+        let stmt = *parse_result.module.stmts().first().expect("expected one stmt");
+        let nsl_ast::stmt::StmtKind::Decorated { decorators, .. } = *arena.stmt_kind(stmt) else {
+            panic!("expected Decorated stmt, got {:?}", arena.stmt_kind(stmt));
         };
-        let deco = decorators.first().expect("expected one decorator");
+        let deco = arena.decorators(decorators).first().expect("expected one decorator");
 
         let resolve_sym = |s: Symbol| interner.resolve(s.0).unwrap_or("").to_string();
         let mut diagnostics = Vec::new();
-        let _cfg = validate_cep_prune_decorator(deco, &resolve_sym, &mut diagnostics);
+        let _cfg = validate_cep_prune_decorator(arena, deco, &resolve_sym, &mut diagnostics);
 
         assert!(
             !diagnostics.is_empty(),

@@ -51,16 +51,17 @@
 
 use std::collections::{HashMap, HashSet};
 
+use nsl_ast::arena::{AstArena, ExprId, PatternId, StmtId, SubscriptId};
 use nsl_ast::decl::FnDef;
-use nsl_ast::expr::{Arg, CompGenerator, Expr, ExprKind, FStringPart, SubscriptKind};
+use nsl_ast::expr::{Arg, CompGenerator, ExprKind, FStringPart, SubscriptKind};
 use nsl_ast::operator::{AssignOp, BinOp, UnaryOp};
-use nsl_ast::pattern::{Pattern, PatternKind};
-use nsl_ast::stmt::{Stmt, StmtKind};
+use nsl_ast::pattern::{PatternKind};
+use nsl_ast::stmt::StmtKind;
 use nsl_ast::visitor::{Visitor, walk_expr, walk_stmt};
 use nsl_ast::{NodeId, Symbol};
 use nsl_semantic::types::Type;
 
-use super::Facts;
+use super::{for_each_subscript_expr, Facts};
 use crate::dict_lifetime::collect_pattern_syms;
 use crate::expr::{builtin_returns_owned_ref, tensor_method_returns_owned_ref};
 use crate::new_tensors::{Rests, always_returns};
@@ -104,10 +105,13 @@ fn may_hand_back(name: &str) -> bool {
 }
 
 /// The parts of `expr`, when it reads one element: `xs[i]`.
-fn element_read(expr: &Expr) -> Option<(&Expr, &Expr, &SubscriptKind)> {
-    match &unparen(expr).kind {
-        ExprKind::Subscript { object, index } if matches!(**index, SubscriptKind::Index(_)) => {
-            Some((unparen(expr), object, index))
+fn element_read(arena: &AstArena, expr: ExprId) -> Option<(ExprId, ExprId, SubscriptId)> {
+    let u = unparen(arena, expr);
+    match *arena.expr_kind(u) {
+        ExprKind::Subscript { object, index }
+            if matches!(arena.subscript(index), SubscriptKind::Index(_)) =>
+        {
+            Some((u, object, index))
         }
         _ => None,
     }
@@ -118,21 +122,21 @@ fn element_read(expr: &Expr) -> Option<(&Expr, &Expr, &SubscriptKind)> {
 struct Candidates(HashSet<Symbol>);
 
 impl Visitor for Candidates {
-    fn visit_stmt(&mut self, stmt: &Stmt) {
+    fn visit_stmt(&mut self, arena: &AstArena, stmt: StmtId) {
         if let StmtKind::VarDecl {
             pattern,
             value: Some(value),
             ..
-        } = &stmt.kind
-            && let PatternKind::Ident(name) = pattern.kind
+        } = *arena.stmt_kind(stmt)
+            && let PatternKind::Ident(name) = *arena.pattern_kind(pattern)
             && matches!(
-                unparen(value).kind,
+                arena.expr_kind(unparen(arena, value)),
                 ExprKind::ListLiteral(_) | ExprKind::ListComp { .. }
             )
         {
             self.0.insert(name);
         }
-        walk_stmt(self, stmt);
+        walk_stmt(self, arena, stmt);
     }
 }
 
@@ -205,13 +209,14 @@ impl Walk<'_, '_> {
         *self.bound.entry(name).or_default() += 1;
     }
 
-    fn is_tensor(&self, expr: &Expr) -> bool {
+    fn is_tensor(&self, expr: ExprId) -> bool {
         self.facts.ty(expr).is_tensor()
     }
 
     /// The candidate list `expr` names. One named from a closure is refused.
-    fn candidate(&mut self, expr: &Expr) -> Option<Symbol> {
-        let ExprKind::Ident(name) = unparen(expr).kind else {
+    fn candidate(&mut self, expr: ExprId) -> Option<Symbol> {
+        let arena = self.facts.arena;
+        let ExprKind::Ident(name) = *arena.expr_kind(unparen(arena, expr)) else {
             return None;
         };
         if !self.candidates.contains(&name) {
@@ -233,31 +238,33 @@ impl Walk<'_, '_> {
         found.map(|(list, _)| *list)
     }
 
-    fn is_element(&self, expr: &Expr) -> bool {
-        match &unparen(expr).kind {
+    fn is_element(&self, expr: ExprId) -> bool {
+        let arena = self.facts.arena;
+        match *arena.expr_kind(unparen(arena, expr)) {
             ExprKind::Subscript { object, index } => {
-                matches!(**index, SubscriptKind::Index(_))
-                    && matches!(unparen(object).kind, ExprKind::Ident(name) if self.candidates.contains(&name))
+                matches!(arena.subscript(index), SubscriptKind::Index(_))
+                    && matches!(arena.expr_kind(unparen(arena, object)), ExprKind::Ident(name) if self.candidates.contains(name))
             }
-            ExprKind::Ident(name) => self.loop_binding(*name).is_some(),
+            ExprKind::Ident(name) => self.loop_binding(name).is_some(),
             _ => false,
         }
     }
 
     /// `value` put into a dict by a literal or `d[k] = value`.
-    fn put_into_dict(&mut self, value: &Expr) {
+    fn put_into_dict(&mut self, value: ExprId) {
+        let arena = self.facts.arena;
         match self.plain_name(value) {
             Some(name) if self.dicts_count && self.capturing == 0 => {
                 self.stray.insert(name);
                 self.in_dicts.insert(name);
             }
-            _ => self.visit_expr(value),
+            _ => self.visit_expr(arena, value),
         }
     }
 
     /// The name `expr` is, when it is neither a candidate nor an element.
-    fn plain_name(&self, expr: &Expr) -> Option<Symbol> {
-        match expr.kind {
+    fn plain_name(&self, expr: ExprId) -> Option<Symbol> {
+        match *self.facts.arena.expr_kind(expr) {
             ExprKind::Ident(name)
                 if !self.candidates.contains(&name) && self.loop_binding(name).is_none() =>
             {
@@ -268,37 +275,35 @@ impl Walk<'_, '_> {
     }
 
     /// `expr` in a place where its value is read and its address is not kept.
-    fn operand(&mut self, expr: &Expr) {
+    fn operand(&mut self, expr: ExprId) {
+        let arena = self.facts.arena;
         if self.capturing > 0 {
-            return self.visit_expr(expr);
+            return self.visit_expr(arena, expr);
         }
         if let Some(name) = self.plain_name(expr) {
             self.stray.insert(name);
         } else if let (Some(slots), Some((read, object, index))) =
-            (&mut self.slots, element_read(expr))
+            (&mut self.slots, element_read(arena, expr))
         {
-            slots.transient.insert(read.id);
-            self.visit_expr(object);
-            for part in index.exprs() {
-                self.visit_expr(part);
-            }
+            slots.transient.insert(arena.expr_id(read));
+            self.visit_expr(arena, object);
+            for_each_subscript_expr(arena, index, &mut |part| self.visit_expr(arena, part));
         } else if !self.is_element(expr) {
-            self.visit_expr(expr);
-        } else if let ExprKind::Subscript { index, .. } = &unparen(expr).kind {
-            for part in index.exprs() {
-                self.visit_expr(part);
-            }
+            self.visit_expr(arena, expr);
+        } else if let ExprKind::Subscript { index, .. } = *arena.expr_kind(unparen(arena, expr)) {
+            for_each_subscript_expr(arena, index, &mut |part| self.visit_expr(arena, part));
         }
     }
 
     /// Whether `expr` is a read [`list_slots`] may find done with.
-    fn slot_read(&self, expr: &Expr) -> bool {
-        self.slots.is_some() && element_read(expr).is_some()
+    fn slot_read(&self, expr: ExprId) -> bool {
+        self.slots.is_some() && element_read(self.facts.arena, expr).is_some()
     }
 
     /// `value` put into a list by `append` or `xs[i] = value`, which takes a
     /// reference of its own to a name's tensor.
-    fn put_into_slot(&mut self, value: &Expr) {
+    fn put_into_slot(&mut self, value: ExprId) {
+        let arena = self.facts.arena;
         match self.plain_name(value) {
             Some(name) if self.capturing == 0 && self.slots.is_some() => {
                 self.stray.insert(name);
@@ -306,24 +311,25 @@ impl Walk<'_, '_> {
                     slots.listed.insert(name);
                 }
             }
-            _ => self.visit_expr(value),
+            _ => self.visit_expr(arena, value),
         }
     }
 
     /// `value` put into the candidate `list`, which takes a reference of its
     /// own to it: by a literal, a comprehension, `append` or `xs[i] = value`.
-    fn put_into(&mut self, list: Symbol, value: &Expr) {
+    fn put_into(&mut self, list: Symbol, value: ExprId) {
+        let arena = self.facts.arena;
         if !self.is_tensor(value) || self.capturing > 0 {
             self.refuse(list);
-            return self.visit_expr(value);
+            return self.visit_expr(arena, value);
         }
         if self.is_element(value) {
-            let source = match &unparen(value).kind {
-                ExprKind::Subscript { object, .. } => match unparen(object).kind {
+            let source = match *arena.expr_kind(unparen(arena, value)) {
+                ExprKind::Subscript { object, .. } => match *arena.expr_kind(unparen(arena, object)) {
                     ExprKind::Ident(source) => Some(source),
                     _ => None,
                 },
-                ExprKind::Ident(variable) => self.loop_binding(*variable),
+                ExprKind::Ident(variable) => self.loop_binding(variable),
                 _ => None,
             };
             match source {
@@ -338,17 +344,18 @@ impl Walk<'_, '_> {
             return;
         }
         if self.is_field_read(value) {
-            return self.visit_expr(value);
+            return self.visit_expr(arena, value);
         }
         match self.new_value(value) {
             Some(functions) => self.needs.push((list, functions)),
             None => self.refuse(list),
         }
-        self.visit_expr(value);
+        self.visit_expr(arena, value);
     }
 
-    fn is_field_read(&self, expr: &Expr) -> bool {
-        matches!(&unparen(expr).kind, ExprKind::MemberAccess { object, .. }
+    fn is_field_read(&self, expr: ExprId) -> bool {
+        let arena = self.facts.arena;
+        matches!(*arena.expr_kind(unparen(arena, expr)), ExprKind::MemberAccess { object, .. }
             if matches!(
                 self.facts.ty(object).strip_borrow(),
                 Type::Model { .. } | Type::Struct { .. }
@@ -356,17 +363,17 @@ impl Walk<'_, '_> {
     }
 
     /// The functions `value` rests on, when it is a new tensor.
-    fn new_value(&mut self, value: &Expr) -> Option<Vec<String>> {
+    fn new_value(&mut self, value: ExprId) -> Option<Vec<String>> {
         let mut rests = Rests::default();
-        let new = self.is_tensor(value) && (self.facts.new_value)(value, &mut rests);
+        let new = self.is_tensor(value) && (self.facts.new_value)(self.facts.arena, value, &mut rests);
         self.named.extend(rests.names);
         new.then_some(rests.functions)
     }
 
     /// `name` bound or assigned `value`, when that is another name's tensor
     /// and this walk follows such aliases: the value is then accounted for.
-    fn holds_alias(&mut self, name: Symbol, value: Option<&Expr>) -> bool {
-        let Some(value) = value.filter(|value| self.capturing == 0 && self.is_tensor(value)) else {
+    fn holds_alias(&mut self, name: Symbol, value: Option<ExprId>) -> bool {
+        let Some(value) = value.filter(|value| self.capturing == 0 && self.is_tensor(*value)) else {
             return false;
         };
         let Some(source) = self.plain_name(value) else {
@@ -381,15 +388,16 @@ impl Walk<'_, '_> {
     }
 
     /// `name` bound or assigned `value`, or something this walk does not see.
-    fn holds(&mut self, name: Symbol, value: Option<&Expr>) {
+    fn holds(&mut self, name: Symbol, value: Option<ExprId>) {
+        let arena = self.facts.arena;
         let new = value.and_then(|value| {
             if self.is_tensor(value)
                 && self.capturing == 0
-                && let Some((read, ..)) = element_read(value)
+                && let Some((read, ..)) = element_read(arena, value)
                 && let Some(slots) = &mut self.slots
             {
                 // The name takes a reference of its own, as to a new tensor.
-                slots.reads.entry(name).or_default().push(read.id);
+                slots.reads.entry(name).or_default().push(arena.expr_id(read));
                 return Some(Vec::new());
             }
             self.new_value(value)
@@ -408,26 +416,27 @@ impl Walk<'_, '_> {
 
     /// The key of the function or method `value` calls, when `parts` take the
     /// tensors of the tuple it returns apart: each may then be new.
-    fn tuple_call(&mut self, parts: &[Pattern], value: &Expr) -> Option<String> {
+    fn tuple_call(&mut self, parts: &[PatternId], value: ExprId) -> Option<String> {
+        let arena = self.facts.arena;
         if (self.slots.is_none() && self.tuples.is_none())
             || self.capturing > 0
-            || parts.iter().any(|part| matches!(part.kind, PatternKind::Rest(_)))
+            || parts.iter().any(|&part| matches!(arena.pattern_kind(part), PatternKind::Rest(_)))
             || !matches!(self.facts.ty(value).strip_borrow(), Type::Tuple(items) if items.len() == parts.len())
             || !crate::tuple_ownership::settled(&self.facts.ty(value))
         {
             return None;
         }
-        let ExprKind::Call { callee, .. } = &unparen(value).kind else {
+        let ExprKind::Call { callee, .. } = *arena.expr_kind(unparen(arena, value)) else {
             return None;
         };
-        let (key, function) = match &unparen(callee).kind {
-            ExprKind::Ident(name) => ((self.facts.name)(*name), Some(*name)),
+        let (key, function) = match *arena.expr_kind(unparen(arena, callee)) {
+            ExprKind::Ident(name) => ((self.facts.name)(name), Some(name)),
             ExprKind::MemberAccess { object, member } => {
                 let Type::Model { name, .. } = self.facts.ty(object).strip_borrow().clone() else {
                     return None;
                 };
                 let model = (self.facts.name)(name);
-                let method = (self.facts.name)(*member);
+                let method = (self.facts.name)(member);
                 (crate::escape::method_key(&model, &method), None)
             }
             _ => return None,
@@ -440,32 +449,34 @@ impl Walk<'_, '_> {
     }
 
     /// `let (a, b) = f()`, where `key` is `f`.
-    fn destructure(&mut self, parts: &[Pattern], value: &Expr, key: &str) {
+    fn destructure(&mut self, parts: &[PatternId], value: ExprId, key: &str) {
+        let arena = self.facts.arena;
         let ty = self.facts.ty(value);
         let Type::Tuple(items) = ty.strip_borrow() else {
             return;
         };
-        for (i, (part, item)) in parts.iter().zip(items).enumerate() {
-            match part.kind {
+        for (i, (&part, item)) in parts.iter().zip(items).enumerate() {
+            match *arena.pattern_kind(part) {
                 PatternKind::Ident(name) if item.is_tensor() => {
                     self.bind(name);
                     *self.lets.entry(name).or_default() += 1;
                     let needs = HashSet::from([format!("{key}#{i}")]);
                     self.hold(name, Some(needs.into_iter().collect()));
                 }
-                _ => self.visit_pattern(part),
+                _ => self.visit_pattern(arena, part),
             }
         }
     }
 
     /// One item of a returned tuple literal: a name it holds once leaves with
     /// it as a returned name does.
-    fn returned_item(&mut self, items: &[Expr], item: &Expr) -> Returned {
+    fn returned_item(&mut self, items: &[ExprId], item: ExprId) -> Returned {
+        let arena = self.facts.arena;
         match self.plain_name(item) {
             Some(name)
                 if items
                     .iter()
-                    .filter(|other| matches!(unparen(other).kind, ExprKind::Ident(n) if n == name))
+                    .filter(|&&other| matches!(*arena.expr_kind(unparen(arena, other)), ExprKind::Ident(n) if n == name))
                     .count()
                     == 1 =>
             {
@@ -474,19 +485,20 @@ impl Walk<'_, '_> {
             }
             _ => {
                 let new = self.new_value(item);
-                self.visit_expr(item);
+                self.visit_expr(arena, item);
                 new.map_or(Returned::Other, Returned::New)
             }
         }
     }
 
     /// The value the candidate `list` is bound or assigned.
-    fn list_value(&mut self, list: Symbol, value: &Expr) {
-        let value = unparen(value);
-        match &value.kind {
+    fn list_value(&mut self, list: Symbol, value: ExprId) {
+        let arena = self.facts.arena;
+        let value = unparen(arena, value);
+        match *arena.expr_kind(value) {
             ExprKind::ListLiteral(items) => {
-                self.values.push((list, value.id));
-                for item in items {
+                self.values.push((list, arena.expr_id(value)));
+                for &item in arena.exprs(items) {
                     self.put_into(list, item);
                 }
             }
@@ -494,20 +506,21 @@ impl Walk<'_, '_> {
                 element,
                 generators,
             } => {
-                self.values.push((list, value.id));
-                self.comprehension(element, generators, Some(list));
+                self.values.push((list, arena.expr_id(value)));
+                self.comprehension(element, arena.comp_gens(generators), Some(list));
             }
             _ => {
                 self.refuse(list);
-                self.visit_expr(value);
+                self.visit_expr(arena, value);
             }
         }
     }
 
     /// The head of a `for` or of a comprehension's generator.
-    fn loop_over(&mut self, iterable: &Expr, pattern: &Pattern) {
+    fn loop_over(&mut self, iterable: ExprId, pattern: PatternId) {
+        let arena = self.facts.arena;
         match self.candidate(iterable) {
-            Some(list) => match pattern.kind {
+            Some(list) => match *arena.pattern_kind(pattern) {
                 PatternKind::Ident(variable) => {
                     self.bind(variable);
                     self.variables.push((list, variable));
@@ -516,32 +529,33 @@ impl Walk<'_, '_> {
                 PatternKind::Wildcard => self.loops.push((list, None)),
                 _ => {
                     self.refuse(list);
-                    self.visit_pattern(pattern);
+                    self.visit_pattern(arena, pattern);
                 }
             },
             None => {
-                self.visit_expr(iterable);
-                self.visit_pattern(pattern);
+                self.visit_expr(arena, iterable);
+                self.visit_pattern(arena, pattern);
             }
         }
     }
 
     fn comprehension(
         &mut self,
-        element: &Expr,
+        element: ExprId,
         generators: &[CompGenerator],
         into: Option<Symbol>,
     ) {
+        let arena = self.facts.arena;
         let outside = self.loops.len();
         for generator in generators {
-            self.loop_over(&generator.iterable, &generator.pattern);
-            for condition in &generator.conditions {
-                self.visit_expr(condition);
+            self.loop_over(generator.iterable, generator.pattern);
+            for &condition in arena.exprs(generator.conditions) {
+                self.visit_expr(arena, condition);
             }
         }
         match into {
             Some(list) => self.put_into(list, element),
-            None => self.visit_expr(element),
+            None => self.visit_expr(arena, element),
         }
         self.loops.truncate(outside);
     }
@@ -560,15 +574,16 @@ impl Walk<'_, '_> {
         found
     }
 
-    fn call(&mut self, callee: &Expr, args: &[Arg]) {
-        match &unparen(callee).kind {
+    fn call(&mut self, callee: ExprId, args: &[Arg]) {
+        let arena = self.facts.arena;
+        match *arena.expr_kind(unparen(arena, callee)) {
             ExprKind::MemberAccess { object, member } => {
-                let method = (self.facts.name)(*member);
+                let method = (self.facts.name)(member);
                 let appends = matches!(method.as_str(), "append" | "push");
                 if let Some(list) = self.candidate(object) {
                     if appends {
                         for arg in args {
-                            self.put_into(list, &arg.value);
+                            self.put_into(list, arg.value);
                         }
                         return;
                     }
@@ -585,15 +600,15 @@ impl Walk<'_, '_> {
                     if reads {
                         self.operand(object);
                     } else {
-                        self.visit_expr(object);
+                        self.visit_expr(arena, object);
                     }
                 } else {
-                    self.visit_expr(object);
+                    self.visit_expr(arena, object);
                 }
                 match self.facts.ty(object).strip_borrow() {
                     Type::List(_) if appends => {
                         for arg in args {
-                            self.put_into_slot(&arg.value);
+                            self.put_into_slot(arg.value);
                         }
                     }
                     Type::Model { name, .. } => {
@@ -602,28 +617,28 @@ impl Walk<'_, '_> {
                     }
                     _ => {
                         for arg in args {
-                            self.visit_expr(&arg.value);
+                            self.visit_expr(arena, arg.value);
                         }
                     }
                 }
             }
-            ExprKind::Ident(name) if self.builtin(*name, &["print", "len"]) => {
+            ExprKind::Ident(name) if self.builtin(name, &["print", "len"]) => {
                 for arg in args {
-                    if self.candidate(&arg.value).is_none() {
-                        self.operand(&arg.value);
+                    if self.candidate(arg.value).is_none() {
+                        self.operand(arg.value);
                     }
                 }
             }
-            ExprKind::Ident(name) if self.builtin(*name, &["stack", "tensor_cat"]) => {
+            ExprKind::Ident(name) if self.builtin(name, &["stack", "tensor_cat", "cat"]) => {
                 for (i, arg) in args.iter().enumerate() {
                     if i > 0 {
-                        self.visit_expr(&arg.value);
-                    } else if let ExprKind::ListLiteral(items) = &arg.value.kind {
-                        for item in items {
+                        self.visit_expr(arena, arg.value);
+                    } else if let ExprKind::ListLiteral(items) = *arena.expr_kind(arg.value) {
+                        for &item in arena.exprs(items) {
                             self.operand(item);
                         }
-                    } else if self.candidate(&arg.value).is_none() {
-                        self.visit_expr(&arg.value);
+                    } else if self.candidate(arg.value).is_none() {
+                        self.visit_expr(arena, arg.value);
                     }
                 }
             }
@@ -634,38 +649,38 @@ impl Walk<'_, '_> {
             // before.)
             ExprKind::Ident(name)
                 if self.slots.is_some()
-                    && self.builtin(*name, &["half_to_f32", "cast_like"]) =>
+                    && self.builtin(name, &["half_to_f32", "cast_like"]) =>
             {
                 for (i, arg) in args.iter().enumerate() {
                     if i == 0 {
-                        self.visit_expr(&arg.value);
+                        self.visit_expr(arena, arg.value);
                     } else {
-                        self.operand(&arg.value);
+                        self.operand(arg.value);
                     }
                 }
             }
             ExprKind::Ident(name) => {
-                let text = (self.facts.name)(*name);
+                let text = (self.facts.name)(name);
                 let reads = builtin_returns_owned_ref(&text)
                     && !may_hand_back(&text)
                     && !(self.facts.is_user_function)(&text);
                 if reads {
-                    self.named.insert(*name);
+                    self.named.insert(name);
                     for arg in args {
-                        self.operand(&arg.value);
+                        self.operand(arg.value);
                     }
                     return;
                 }
-                self.visit_expr(callee);
+                self.visit_expr(arena, callee);
                 if self.slots.is_some() && (self.facts.is_plain_function)(&text) {
-                    self.named.insert(*name);
+                    self.named.insert(name);
                 }
                 self.arguments(&text, args);
             }
             _ => {
-                self.visit_expr(callee);
+                self.visit_expr(arena, callee);
                 for arg in args {
-                    self.visit_expr(&arg.value);
+                    self.visit_expr(arena, arg.value);
                 }
             }
         }
@@ -675,35 +690,37 @@ impl Walk<'_, '_> {
     /// [`list_slots`], an element or name passed to a parameter that a plain
     /// function is known not to keep is only read.
     fn arguments(&mut self, key: &str, args: &[Arg]) {
+        let arena = self.facts.arena;
         let plain = self.slots.is_some()
             && (self.facts.is_plain_function)(key)
             && args.iter().all(|arg| arg.name.is_none());
         for (i, arg) in args.iter().enumerate() {
             if plain && (self.facts.reads_slot_argument)(key, i) {
-                self.operand(&arg.value);
+                self.operand(arg.value);
             } else {
-                self.visit_expr(&arg.value);
+                self.visit_expr(arena, arg.value);
             }
         }
     }
 
-    fn assign(&mut self, target: &Expr, op: AssignOp, value: &Expr) {
-        match &target.kind {
+    fn assign(&mut self, target: ExprId, op: AssignOp, value: ExprId) {
+        let arena = self.facts.arena;
+        match *arena.expr_kind(target) {
             ExprKind::Ident(name) => {
-                self.bind(*name);
-                *self.assigns.entry(*name).or_default() += 1;
-                if self.candidates.contains(name) {
-                    if op != AssignOp::Assign || self.walking(*name) || self.capturing > 0 {
-                        self.refuse(*name);
+                self.bind(name);
+                *self.assigns.entry(name).or_default() += 1;
+                if self.candidates.contains(&name) {
+                    if op != AssignOp::Assign || self.walking(name) || self.capturing > 0 {
+                        self.refuse(name);
                     }
-                    self.list_value(*name, value);
+                    self.list_value(name, value);
                 } else if op != AssignOp::Assign && self.is_tensor(target) {
                     // `total += v` is `total = total + v`.
-                    self.holds(*name, None);
+                    self.holds(name, None);
                     self.operand(value);
-                } else if op != AssignOp::Assign || !self.holds_alias(*name, Some(value)) {
-                    self.holds(*name, (op == AssignOp::Assign).then_some(value));
-                    self.visit_expr(value);
+                } else if op != AssignOp::Assign || !self.holds_alias(name, Some(value)) {
+                    self.holds(name, (op == AssignOp::Assign).then_some(value));
+                    self.visit_expr(arena, value);
                 }
             }
             ExprKind::Subscript { object, index } => {
@@ -712,52 +729,50 @@ impl Walk<'_, '_> {
                     // is a new tensor, and only reads `g`.
                     let update = op != AssignOp::Assign;
                     if (update && !self.is_tensor(target))
-                        || !matches!(**index, SubscriptKind::Index(_))
+                        || !matches!(arena.subscript(index), SubscriptKind::Index(_))
                         || self.walking(list)
                     {
                         self.refuse(list);
                     }
-                    for part in index.exprs() {
-                        self.visit_expr(part);
-                    }
+                    for_each_subscript_expr(arena, index, &mut |part| self.visit_expr(arena, part));
                     if update {
                         self.operand(value);
                     } else {
                         self.put_into(list, value);
                     }
                 } else {
-                    self.visit_expr(target);
+                    self.visit_expr(arena, target);
                     match self.facts.ty(object).strip_borrow() {
                         Type::Dict { .. } if op == AssignOp::Assign => self.put_into_dict(value),
                         Type::List(_) if op == AssignOp::Assign => self.put_into_slot(value),
                         // `xs[i] += v` only reads `v`.
                         _ if op != AssignOp::Assign && self.slots.is_some() => self.operand(value),
-                        _ => self.visit_expr(value),
+                        _ => self.visit_expr(arena, value),
                     }
                 }
             }
             _ => {
-                self.visit_expr(target);
-                self.visit_expr(value);
+                self.visit_expr(arena, target);
+                self.visit_expr(arena, value);
             }
         }
     }
 }
 
 impl Visitor for Walk<'_, '_> {
-    fn visit_stmt(&mut self, stmt: &Stmt) {
-        match &stmt.kind {
-            StmtKind::VarDecl { pattern, value, .. } => match pattern.kind {
+    fn visit_stmt(&mut self, arena: &AstArena, stmt: StmtId) {
+        match *arena.stmt_kind(stmt) {
+            StmtKind::VarDecl { pattern, value, .. } => match *arena.pattern_kind(pattern) {
                 PatternKind::Ident(name) => {
                     self.bind(name);
                     *self.lets.entry(name).or_default() += 1;
                     if !self.candidates.contains(&name) {
-                        if self.holds_alias(name, value.as_ref()) {
+                        if self.holds_alias(name, value) {
                             return;
                         }
-                        self.holds(name, value.as_ref());
+                        self.holds(name, value);
                         if let Some(value) = value {
-                            self.visit_expr(value);
+                            self.visit_expr(arena, value);
                         }
                         return;
                     }
@@ -769,19 +784,18 @@ impl Visitor for Walk<'_, '_> {
                         None => self.refuse(name),
                     }
                 }
-                PatternKind::Tuple(ref parts) => match value
-                    .as_ref()
-                    .and_then(|value| Some((value, self.tuple_call(parts, value)?)))
+                PatternKind::Tuple(parts) => match value
+                    .and_then(|value| Some((value, self.tuple_call(arena.patterns(parts), value)?)))
                 {
                     Some((value, key)) => {
-                        self.destructure(parts, value, &key);
-                        self.visit_expr(value);
+                        self.destructure(arena.patterns(parts), value, &key);
+                        self.visit_expr(arena, value);
                     }
-                    None => walk_stmt(self, stmt),
+                    None => walk_stmt(self, arena, stmt),
                 },
-                _ => walk_stmt(self, stmt),
+                _ => walk_stmt(self, arena, stmt),
             },
-            StmtKind::Assign { target, op, value } => self.assign(target, *op, value),
+            StmtKind::Assign { target, op, value } => self.assign(target, op, value),
             StmtKind::For {
                 pattern,
                 iterable,
@@ -789,20 +803,20 @@ impl Visitor for Walk<'_, '_> {
             } => {
                 let outside = self.loops.len();
                 self.loop_over(iterable, pattern);
-                self.visit_block(body);
+                self.visit_block(arena, &body);
                 self.loops.truncate(outside);
             }
             StmtKind::Return(value) if self.tuples.is_some() => {
-                let items = value.as_ref().and_then(|value| match &unparen(value).kind {
-                    ExprKind::TupleLiteral(items) => Some(items),
+                let items = value.and_then(|value| match *arena.expr_kind(unparen(arena, value)) {
+                    ExprKind::TupleLiteral(items) => Some(arena.exprs(items)),
                     _ => None,
                 });
                 let returned = match items {
                     Some(items) if self.capturing == 0 => {
-                        Some(items.iter().map(|item| self.returned_item(items, item)).collect())
+                        Some(items.iter().map(|&item| self.returned_item(items, item)).collect())
                     }
                     _ => {
-                        walk_stmt(self, stmt);
+                        walk_stmt(self, arena, stmt);
                         None
                     }
                 };
@@ -812,7 +826,7 @@ impl Visitor for Walk<'_, '_> {
             }
             StmtKind::Return(value) => {
                 // Returning takes a reference for the caller.
-                let value = value.as_ref().filter(|_| self.capturing == 0);
+                let value = value.filter(|_| self.capturing == 0);
                 let returned = match value.and_then(|value| self.plain_name(value)) {
                     Some(name) => {
                         self.stray.insert(name);
@@ -820,7 +834,7 @@ impl Visitor for Walk<'_, '_> {
                     }
                     None => {
                         let new = value.and_then(|value| self.new_value(value));
-                        walk_stmt(self, stmt);
+                        walk_stmt(self, arena, stmt);
                         new.map_or(Returned::Other, Returned::New)
                     }
                 };
@@ -828,47 +842,45 @@ impl Visitor for Walk<'_, '_> {
             }
             StmtKind::FnDef(def) => {
                 self.bind(def.name);
-                for param in &def.params {
+                for param in arena.params(def.params) {
                     self.bind(param.name);
                 }
                 self.capturing += 1;
-                walk_stmt(self, stmt);
+                walk_stmt(self, arena, stmt);
                 self.capturing -= 1;
             }
-            _ => walk_stmt(self, stmt),
+            _ => walk_stmt(self, arena, stmt),
         }
     }
 
-    fn visit_pattern(&mut self, pattern: &Pattern) {
+    fn visit_pattern(&mut self, arena: &AstArena, pattern: PatternId) {
         let mut names = HashSet::new();
-        collect_pattern_syms(pattern, &mut names);
+        collect_pattern_syms(arena, pattern, &mut names);
         for name in names {
             self.bind(name);
         }
     }
 
-    fn visit_expr(&mut self, expr: &Expr) {
-        match &expr.kind {
+    fn visit_expr(&mut self, arena: &AstArena, expr: ExprId) {
+        match *arena.expr_kind(expr) {
             // A use none of the other arms claimed.
             ExprKind::Ident(name) => {
-                if self.candidates.contains(name) {
-                    self.refuse(*name);
-                } else if let Some(list) = self.loop_binding(*name) {
+                if self.candidates.contains(&name) {
+                    self.refuse(name);
+                } else if let Some(list) = self.loop_binding(name) {
                     self.refuse(list);
                 } else {
-                    self.stray.insert(*name);
-                    self.shared.insert(*name);
+                    self.stray.insert(name);
+                    self.shared.insert(name);
                 }
             }
             // Likewise an element or a slice.
             ExprKind::Subscript { object, index } => {
                 match self.candidate(object) {
                     Some(list) => self.refuse(list),
-                    None => self.visit_expr(object),
+                    None => self.visit_expr(arena, object),
                 }
-                for part in index.exprs() {
-                    self.visit_expr(part);
-                }
+                for_each_subscript_expr(arena, index, &mut |part| self.visit_expr(arena, part));
             }
             // Not `and` / `or`, which can hand an operand back.
             ExprKind::BinaryOp {
@@ -900,24 +912,24 @@ impl Visitor for Walk<'_, '_> {
                 self.operand(operand);
             }
             ExprKind::MemberAccess { object, member } => {
-                if matches!((self.facts.name)(*member).as_str(), "shape" | "ndim") {
+                if matches!((self.facts.name)(member).as_str(), "shape" | "ndim") {
                     self.operand(object);
                 } else {
-                    self.visit_expr(object);
+                    self.visit_expr(arena, object);
                 }
             }
-            ExprKind::Call { callee, args } => self.call(callee, args),
+            ExprKind::Call { callee, args } => self.call(callee, arena.args(args)),
             ExprKind::DictLiteral(pairs) if self.dicts_count => {
-                for (key, value) in pairs {
+                for &(key, value) in arena.pair_exprs(pairs) {
                     // A bare name as a key is a string, not a use of it.
-                    if !matches!(key.kind, ExprKind::Ident(_)) {
-                        self.visit_expr(key);
+                    if !matches!(arena.expr_kind(key), ExprKind::Ident(_)) {
+                        self.visit_expr(arena, key);
                     }
                     self.put_into_dict(value);
                 }
             }
             ExprKind::FString(parts) => {
-                for part in parts {
+                for &part in arena.fstring_parts(parts) {
                     if let FStringPart::Expr(value) = part {
                         self.operand(value);
                     }
@@ -926,28 +938,28 @@ impl Visitor for Walk<'_, '_> {
             ExprKind::ListComp {
                 element,
                 generators,
-            } => self.comprehension(element, generators, None),
+            } => self.comprehension(element, arena.comp_gens(generators), None),
             ExprKind::Lambda { params, .. } => {
-                for param in params {
+                for param in arena.lambda_params(params) {
                     self.bind(param.name);
                 }
                 self.capturing += 1;
-                walk_expr(self, expr);
+                walk_expr(self, arena, expr);
                 self.capturing -= 1;
             }
             ExprKind::BlockExpr(_) => {
                 self.capturing += 1;
-                walk_expr(self, expr);
+                walk_expr(self, arena, expr);
                 self.capturing -= 1;
             }
-            _ => walk_expr(self, expr),
+            _ => walk_expr(self, arena, expr),
         }
     }
 }
 
 /// Everything the walk of `body` finds.
 fn walk<'a, 'f>(
-    body: &[Stmt],
+    body: &[StmtId],
     facts: &'a Facts<'f>,
     candidates: HashSet<Symbol>,
     dicts_count: bool,
@@ -955,6 +967,7 @@ fn walk<'a, 'f>(
     tuples: Option<Vec<Option<Vec<Returned>>>>,
     aliases: Option<Vec<(Symbol, Symbol)>>,
 ) -> Walk<'a, 'f> {
+    let arena = facts.arena;
     let mut walk = Walk {
         facts,
         candidates,
@@ -979,16 +992,16 @@ fn walk<'a, 'f>(
         slots,
         tuples,
     };
-    for stmt in body {
-        walk.visit_stmt(stmt);
+    for &stmt in body {
+        walk.visit_stmt(arena, stmt);
     }
     walk
 }
 
-fn candidates(body: &[Stmt]) -> HashSet<Symbol> {
+fn candidates(arena: &AstArena, body: &[StmtId]) -> HashSet<Symbol> {
     let mut candidates = Candidates::default();
-    for stmt in body {
-        candidates.visit_stmt(stmt);
+    for &stmt in body {
+        candidates.visit_stmt(arena, stmt);
     }
     candidates.0
 }
@@ -1175,12 +1188,12 @@ impl Walk<'_, '_> {
 /// The lists of `body` that are freed with their tensors. `blocks` are the
 /// names a block's lowering reaches ([`super::names_in_lowered_blocks`]).
 pub(super) fn find(
-    body: &[Stmt],
+    body: &[StmtId],
     params: &HashSet<Symbol>,
     facts: &Facts,
     blocks: &HashSet<Symbol>,
 ) -> TensorLists {
-    let candidates = candidates(body);
+    let candidates = candidates(facts.arena, body);
     if candidates.is_empty() {
         return TensorLists::default();
     }
@@ -1203,12 +1216,12 @@ pub(super) fn find(
 /// to: each is alone in the sense of a list's names, and is neither returned
 /// nor put into a list.
 pub(super) fn given_to_dicts(
-    body: &[Stmt],
+    body: &[StmtId],
     params: &HashSet<Symbol>,
     facts: &Facts,
     blocks: &HashSet<Symbol>,
 ) -> HashSet<Symbol> {
-    let mut walk = walk(body, facts, candidates(body), true, None, None, None);
+    let mut walk = walk(body, facts, candidates(facts.arena, body), true, None, None, None);
     walk.used_in_blocks(blocks);
     if walk.shadowed(params) {
         return HashSet::new();
@@ -1239,7 +1252,7 @@ pub(super) fn given_to_dicts(
 
 /// What the slots of the lists in `body` may release.
 pub(super) fn list_slots(
-    body: &[Stmt],
+    body: &[StmtId],
     params: &HashSet<Symbol>,
     facts: &Facts,
     blocks: &HashSet<Symbol>,
@@ -1284,12 +1297,13 @@ pub(super) fn list_slots(
 /// The functions that must return new tensors for every `return` of this
 /// function's body to, or `None` when one does not whatever they do.
 pub(super) fn returns(def: &FnDef, facts: &Facts) -> Option<Vec<String>> {
-    if !always_returns(&def.body) {
+    let arena = facts.arena;
+    if !always_returns(arena, &def.body) {
         return None;
     }
-    let body = &def.body.stmts;
-    let params: HashSet<Symbol> = def.params.iter().map(|param| param.name).collect();
-    let walk = walk(body, facts, candidates(body), false, None, None, Some(Vec::new()));
+    let body = arena.stmts(def.body.stmts);
+    let params: HashSet<Symbol> = arena.params(def.params).iter().map(|param| param.name).collect();
+    let walk = walk(body, facts, candidates(arena, body), false, None, None, Some(Vec::new()));
     if walk.shadowed(&params) {
         return None;
     }
@@ -1314,13 +1328,14 @@ pub(super) fn returns(def: &FnDef, facts: &Facts) -> Option<Vec<String>> {
 /// For a body that returns a tuple literal on every path: what each position
 /// rests on to be a new tensor of its own every time, or `None`.
 pub(super) fn tuple_returns(def: &FnDef, facts: &Facts) -> Option<Vec<Option<Vec<String>>>> {
-    if !always_returns(&def.body) {
+    let arena = facts.arena;
+    if !always_returns(arena, &def.body) {
         return None;
     }
-    let body = &def.body.stmts;
-    let params: HashSet<Symbol> = def.params.iter().map(|param| param.name).collect();
+    let body = arena.stmts(def.body.stmts);
+    let params: HashSet<Symbol> = arena.params(def.params).iter().map(|param| param.name).collect();
     let tuples = Some(Vec::new());
-    let mut walk = walk(body, facts, candidates(body), false, None, tuples, Some(Vec::new()));
+    let mut walk = walk(body, facts, candidates(arena, body), false, None, tuples, Some(Vec::new()));
     if walk.shadowed(&params) {
         return None;
     }

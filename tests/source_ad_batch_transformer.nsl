@@ -1,8 +1,8 @@
 from nsl.nn.losses import cross_entropy
 
 model TinyTransformer:
-    embed: Tensor = randn([64, 16])
-    w_out: Tensor = randn([16, 64])
+    param embed: Tensor = randn([64, 16])
+    param w_out: Tensor = randn([16, 64])
 
     fn forward(self, input_ids: Tensor) -> Tensor:
         let ids_shape = input_ids.shape

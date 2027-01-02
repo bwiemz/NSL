@@ -16,10 +16,11 @@
 
 use std::collections::{HashMap, HashSet, VecDeque};
 
+use nsl_ast::arena::{AstArena, ExprId, StmtId, TypeExprId};
 use nsl_ast::decl::FnDef;
-use nsl_ast::expr::{Expr, ExprKind};
-use nsl_ast::stmt::{Stmt, StmtKind};
-use nsl_ast::types::{TypeExpr, TypeExprKind};
+use nsl_ast::expr::ExprKind;
+use nsl_ast::stmt::StmtKind;
+use nsl_ast::types::TypeExprKind;
 use nsl_ast::visitor::{walk_expr, walk_stmt, Visitor};
 use nsl_ast::Symbol;
 
@@ -46,10 +47,11 @@ impl CallFacts {
     }
 
     /// The facts of `functions`, each of them called as written.
-    fn of(functions: &[(String, &FnDef)], facts: &Facts) -> Self {
+    fn of(functions: &[(String, FnDef)], facts: &Facts) -> Self {
+        let arena = facts.arena;
         let has = |def: &FnDef| {
-            declared(facts, def.return_type.as_ref()).is_some()
-                || def.params.iter().any(|p| declared(facts, p.type_ann.as_ref()).is_some())
+            declared(facts, def.return_type).is_some()
+                || arena.params(def.params).iter().any(|p| declared(facts, p.type_ann).is_some())
         };
         let candidates: Vec<_> = functions.iter().filter(|(_, def)| has(def)).collect();
         let by_name: HashMap<&str, usize> =
@@ -60,8 +62,8 @@ impl CallFacts {
         let mut callers = vec![Vec::new(); candidates.len()];
         for (i, (_, def)) in candidates.iter().enumerate() {
             let mut callees = Callees(HashSet::new());
-            for stmt in &def.body.stmts {
-                callees.visit_stmt(stmt);
+            for &stmt in arena.stmts(def.body.stmts) {
+                callees.visit_stmt(arena, stmt);
             }
             let callee = |sym| by_name.get((facts.name)(sym).as_str()).copied();
             calls[i] = callees.0.into_iter().filter_map(callee).collect();
@@ -132,49 +134,53 @@ fn callees_first(calls: &[Vec<usize>]) -> Vec<usize> {
 struct Callees(HashSet<Symbol>);
 
 impl Visitor for Callees {
-    fn visit_expr(&mut self, expr: &Expr) {
-        if let ExprKind::Call { callee, .. } = &expr.kind
-            && let ExprKind::Ident(name) = callee.kind
+    fn visit_expr(&mut self, arena: &AstArena, expr: ExprId) {
+        if let ExprKind::Call { callee, .. } = *arena.expr_kind(expr)
+            && let ExprKind::Ident(name) = *arena.expr_kind(callee)
         {
             self.0.insert(name);
         }
-        walk_expr(self, expr);
+        walk_expr(self, arena, expr);
     }
 }
 
 /// The list or dict of plain values a type written so is: `list<int>`, not
 /// `&list<int>`, `list<_>` or a list of anything that holds more.
-fn declared(facts: &Facts, ty: Option<&TypeExpr>) -> Option<Heap> {
-    let TypeExprKind::Generic { name, args } = &ty?.kind else {
+fn declared(facts: &Facts, ty: Option<TypeExprId>) -> Option<Heap> {
+    let arena = facts.arena;
+    let TypeExprKind::Generic { name, args } = *arena.type_kind(ty?) else {
         return None;
     };
-    let is = |ty: &TypeExpr, names: &[&str]| {
-        matches!(&ty.kind, TypeExprKind::Named(name) if names.contains(&(facts.name)(*name).as_str()))
+    let is = |ty: TypeExprId, names: &[&str]| {
+        matches!(*arena.type_kind(ty), TypeExprKind::Named(name) if names.contains(&(facts.name)(name).as_str()))
     };
     let plain = ["int", "float", "bool", "str"];
-    match ((facts.name)(*name).as_str(), args.as_slice()) {
-        ("list", [element]) if is(element, &plain) => Some(Heap::List),
-        ("dict", [key, value]) if is(key, &["str"]) && is(value, &plain) => Some(Heap::Dict),
+    match ((facts.name)(name).as_str(), arena.types(args)) {
+        ("list", [element]) if is(*element, &plain) => Some(Heap::List),
+        ("dict", [key, value]) if is(*key, &["str"]) && is(*value, &plain) => Some(Heap::Dict),
         _ => None,
     }
 }
 
 /// What the body of `def` shows, given `known`. `None` where it shows nothing.
 fn summarize(def: &FnDef, facts: &Facts, known: &CallFacts) -> Option<Summary> {
+    let arena = facts.arena;
+    let stmts = arena.stmts(def.body.stmts);
     let refused = HashSet::new();
-    let mut scan = Scan::new(&def.body.stmts, facts, &refused, false);
+    let mut scan = Scan::new(stmts, facts, &refused, false);
     scan.shares = false;
     scan.calls = Some(known);
-    let mut scan = scan.walk(&def.body.stmts);
+    let mut scan = scan.walk(stmts);
     // A block the walk does not follow frees and keeps in ways of its own.
     if scan.opaque || scan.lowered {
         return None;
     }
-    let params: HashSet<Symbol> = def.params.iter().map(|p| p.name).collect();
-    let result = declared(facts, def.return_type.as_ref()).filter(|&kind| {
+    let params_slice = arena.params(def.params);
+    let params: HashSet<Symbol> = params_slice.iter().map(|p| p.name).collect();
+    let result = declared(facts, def.return_type).filter(|&kind| {
         let mut returns = Returns { scan: &mut scan, params: &params, kind, any: false, new: true };
-        for stmt in &def.body.stmts {
-            returns.visit_stmt(stmt);
+        for &stmt in stmts {
+            returns.visit_stmt(arena, stmt);
         }
         returns.any && returns.new
     });
@@ -184,14 +190,13 @@ fn summarize(def: &FnDef, facts: &Facts, known: &CallFacts) -> Option<Summary> {
     if scan.named_callees.iter().chain(&scan.relied).any(shadowed) {
         return None;
     }
-    let lends = def
-        .params
+    let lends = params_slice
         .iter()
         .map(|param| {
             let name = &param.name;
             // A variadic parameter's star is not heeded.
             !param.is_variadic
-                && declared(facts, param.type_ann.as_ref()).is_some()
+                && declared(facts, param.type_ann).is_some()
                 && !scan.escaped.contains(name)
                 && !scan.captured.contains(name)
                 && !scan.returned.contains(name)
@@ -213,8 +218,9 @@ struct Returns<'s, 'a, 'f> {
 }
 
 impl Returns<'_, '_, '_> {
-    fn hands_over(&mut self, value: &Expr) -> bool {
-        let ExprKind::Ident(name) = unparen(value).kind else {
+    fn hands_over(&mut self, value: ExprId) -> bool {
+        let arena = self.scan.facts.arena;
+        let ExprKind::Ident(name) = *arena.expr_kind(unparen(arena, value)) else {
             return self.scan.allocates(value) == Some(self.kind);
         };
         // A name: one that only ever holds what was made for it, and that
@@ -231,16 +237,16 @@ impl Returns<'_, '_, '_> {
 }
 
 impl Visitor for Returns<'_, '_, '_> {
-    fn visit_stmt(&mut self, stmt: &Stmt) {
-        match &stmt.kind {
+    fn visit_stmt(&mut self, arena: &AstArena, stmt: StmtId) {
+        match *arena.stmt_kind(stmt) {
             // Its returns are its own.
             StmtKind::FnDef(_) => {}
             StmtKind::Return(value) => {
                 self.any = true;
-                self.new &= value.as_ref().is_some_and(|value| self.hands_over(value));
-                walk_stmt(self, stmt);
+                self.new &= value.is_some_and(|value| self.hands_over(value));
+                walk_stmt(self, arena, stmt);
             }
-            _ => walk_stmt(self, stmt),
+            _ => walk_stmt(self, arena, stmt),
         }
     }
 }
@@ -248,16 +254,16 @@ impl Visitor for Returns<'_, '_, '_> {
 impl Compiler<'_> {
     /// Before any body is compiled, and after the escape facts it asks: what
     /// calls of this module's functions do with lists and dicts.
-    pub(crate) fn find_call_facts(&mut self, stmts: &[Stmt]) {
+    pub(crate) fn find_call_facts(&mut self, stmts: &[StmtId]) {
         // Under these no body frees a list for a call's sake (see
         // `containers_release_here`).
         if self.features.linear_types_enabled || self.features.source_ad_enabled {
             return;
         }
         // Undecorated, and not shadowed by a nested function.
-        let functions: Vec<(String, &FnDef)> = stmts
+        let functions: Vec<(String, FnDef)> = stmts
             .iter()
-            .filter_map(|stmt| match &stmt.kind {
+            .filter_map(|&stmt| match *self.arena.stmt_kind(stmt) {
                 StmtKind::FnDef(def) => Some((self.resolve_sym(def.name).to_string(), def)),
                 _ => None,
             })
@@ -288,10 +294,10 @@ mod tests {
             .collect();
         assert!(errors.is_empty(), "{errors:?}");
         let options = crate::CompileOptions::default();
-        let mut compiler = Compiler::new(&interner, &analysis.type_map, &options).unwrap();
+        let mut compiler = Compiler::new(&parsed.module.arena, &interner, &analysis.type_map, &options).unwrap();
         compiler.declare_runtime_functions().unwrap();
-        compiler.declare_user_functions(&parsed.module.stmts).unwrap();
-        compiler.build_escape_analysis(&parsed.module.stmts);
+        compiler.declare_user_functions(parsed.module.stmts()).unwrap();
+        compiler.build_escape_analysis(parsed.module.stmts());
         names
             .iter()
             .map(|name| match compiler.call_facts.get(name) {
@@ -521,7 +527,7 @@ fn decorated(p: list<int>) -> list<int>:
 
 fn graded(p: list<int>, x: Tensor) -> list<int>:
     let grads = grad(x):
-        let y = x.sum()
+        x.sum()
     return [len(p)]
 ",
             &["decorated", "graded"],

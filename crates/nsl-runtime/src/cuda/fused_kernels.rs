@@ -26,6 +26,17 @@ pub(crate) fn embedding_i32idx_ptx() -> &'static str {
     lookup_module(nsl_kir::kernels::lookup::LookupOp::Embedding, nsl_kir::kernels::lookup::IndexDtype::I32)
 }
 
+pub(crate) fn embedding_v4_ptx(idx: nsl_kir::kernels::lookup::IndexDtype) -> &'static str {
+    use nsl_kir::kernels::lookup::{IndexDtype, embedding_v4_ptx as kir_v4_ptx};
+    use std::sync::OnceLock;
+    static MODULES: [OnceLock<String>; 2] = [OnceLock::new(), OnceLock::new()];
+    let slot = match idx {
+        IndexDtype::F32 => 0,
+        IndexDtype::I32 => 1,
+    };
+    MODULES[slot].get_or_init(|| String::from_utf8(kir_v4_ptx(idx)).expect("PTX must be ASCII"))
+}
+
 /// The KIR-built row-lookup module for `(op, idx)`, built once.
 fn lookup_module(op: nsl_kir::kernels::lookup::LookupOp, idx: nsl_kir::kernels::lookup::IndexDtype) -> &'static str {
     use nsl_kir::kernels::lookup::{lookup_ptx, IndexDtype, LookupOp};
@@ -83,11 +94,10 @@ fn embedding_bwd_module(
     MODULES[slot].get_or_init(|| String::from_utf8(ptx(op, idx)).expect("PTX must be ASCII"))
 }
 
-/// The accumulating atomic scatter `nsl_embedding_bwd_acc_{f32,i32idx}`
-/// (`nsl_kir::kernels::embedding_bwd::build_accumulate`): adds `scale ·
-/// grad` rows into an output that keeps what it held — a tied embedding's
-/// gradient accumulation buffer. Built once per index dtype; NUL-terminated.
-pub(crate) fn embedding_bwd_acc_ptx(idx: nsl_kir::kernels::lookup::IndexDtype) -> &'static str {
+/// The coalesced accumulating atomic scatter `nsl_embedding_bwd_acc_{f32,i32idx}_coal`
+/// (`nsl_kir::kernels::embedding_bwd::build_accumulate_coalesced`): adds `scale ·
+/// grad` rows into an output that keeps what it held. Built once per index dtype; NUL-terminated.
+pub(crate) fn embedding_bwd_acc_coal_ptx(idx: nsl_kir::kernels::lookup::IndexDtype) -> &'static str {
     use nsl_kir::kernels::lookup::IndexDtype;
     use std::sync::OnceLock;
     static MODULES: [OnceLock<String>; 2] = [OnceLock::new(), OnceLock::new()];
@@ -96,7 +106,7 @@ pub(crate) fn embedding_bwd_acc_ptx(idx: nsl_kir::kernels::lookup::IndexDtype) -
         IndexDtype::I32 => 1,
     };
     MODULES[slot].get_or_init(|| {
-        String::from_utf8(nsl_kir::kernels::embedding_bwd::accumulate_ptx(idx))
+        String::from_utf8(nsl_kir::kernels::embedding_bwd::accumulate_coalesced_ptx(idx))
             .expect("PTX must be ASCII")
     })
 }
@@ -380,6 +390,31 @@ pub(crate) fn rmsnorm_bwd_fused_module(
         (
             String::from_utf8(ptx(add, slots)).expect("PTX must be ASCII"),
             CString::new(kernel_name(add, slots)).expect("kernel names have no NUL"),
+        )
+    });
+    (p.as_str(), n.as_c_str())
+}
+
+/// Fast warp-butterfly variant of [`rmsnorm_bwd_fused_module`] (`build_fast`,
+/// 80 B SMEM/CTA, zero thread-0 serial loop).
+pub(crate) fn rmsnorm_bwd_fused_fast_module(
+    add: bool,
+    slots: u32,
+) -> (&'static str, &'static std::ffi::CStr) {
+    use nsl_kir::kernels::rmsnorm_bwd::{MAX_SLOTS, fast_kernel_name, ptx_fast};
+    use std::ffi::CString;
+    use std::sync::OnceLock;
+    const N: usize = 2 * MAX_SLOTS as usize;
+    static MODULES: [OnceLock<(String, CString)>; N] = [const { OnceLock::new() }; N];
+    assert!(
+        (1..=MAX_SLOTS).contains(&slots),
+        "rmsnorm_bwd: {slots} slots"
+    );
+    let at = usize::from(add) * MAX_SLOTS as usize + (slots - 1) as usize;
+    let (p, n) = MODULES[at].get_or_init(|| {
+        (
+            String::from_utf8(ptx_fast(add, slots)).expect("PTX must be ASCII"),
+            CString::new(fast_kernel_name(add, slots)).expect("kernel names have no NUL"),
         )
     });
     (p.as_str(), n.as_c_str())
@@ -766,6 +801,24 @@ pub(crate) fn sum_sq_f64_acc_f32_ptx() -> &'static str {
     MODULE.get_or_init(|| String::from_utf8(nsl_kir::kernels::sum_sq::ptx()).expect("PTX must be ASCII"))
 }
 
+pub(crate) fn multi_sum_sq_f64_f32_ptx() -> &'static str {
+    use std::sync::OnceLock;
+    static MODULE: OnceLock<String> = OnceLock::new();
+    MODULE.get_or_init(|| String::from_utf8(nsl_kir::kernels::sum_sq::multi_ptx()).expect("PTX must be ASCII"))
+}
+
+pub(crate) fn multi_sum_sq_v4_f64_f32_ptx() -> &'static str {
+    use std::sync::OnceLock;
+    static MODULE: OnceLock<String> = OnceLock::new();
+    MODULE.get_or_init(|| String::from_utf8(nsl_kir::kernels::sum_sq::multi_v4_ptx()).expect("PTX must be ASCII"))
+}
+
+pub(crate) fn clip_scale_from_partials_f64_ptx() -> &'static str {
+    use std::sync::OnceLock;
+    static MODULE: OnceLock<String> = OnceLock::new();
+    MODULE.get_or_init(|| String::from_utf8(nsl_kir::kernels::sum_sq::clip_scale_ptx()).expect("PTX must be ASCII"))
+}
+
 // ---------------------------------------------------------------------------
 // M42b: KV-cache dequantization kernels (GPU)
 // ---------------------------------------------------------------------------
@@ -950,5 +1003,13 @@ pub(crate) fn lce_rows_grad_bf16_ptx() -> &'static str {
             nsl_kir::kernels::storage::Storage::Bf16,
         ))
         .expect("PTX must be ASCII")
+    })
+}
+
+pub(crate) fn lce_rows_grad_bf16_fast_ptx() -> &'static str {
+    use std::sync::OnceLock;
+    static MODULE: OnceLock<String> = OnceLock::new();
+    MODULE.get_or_init(|| {
+        String::from_utf8(nsl_kir::kernels::lce_rows::ptx_fast_bf16()).expect("PTX must be ASCII")
     })
 }

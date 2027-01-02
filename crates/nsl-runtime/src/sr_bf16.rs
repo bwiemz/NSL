@@ -503,7 +503,7 @@ pub extern "C" fn nsl_sr_bf16_teardown() {
 /// `nsl_sr_bf16_step_count()` and the teardown line report 0 for composed
 /// runs — a false "stochastic rounding never ran" for every certification
 /// consumer that keys off the SR backend's own counters.
-#[cfg(feature = "cuda")]
+#[cfg(all(feature = "cuda", feature = "experimental-cpdt"))]
 pub(crate) fn note_external_sr_step() {
     SRBF16_STEPS.fetch_add(1, Ordering::Relaxed);
 }

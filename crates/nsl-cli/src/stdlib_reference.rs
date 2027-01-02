@@ -41,24 +41,24 @@ use nsl_lexer::{Interner, TokenKind};
 
 /// One documented item: a free function, or a model with its layers and
 /// methods.
-struct Entry {
+pub(crate) struct Entry {
     /// Rendered signature, e.g. `fn clamp(x: float, lo: float, hi: float) -> float`.
-    signature: String,
+    pub(crate) signature: String,
     /// The `##` block above it, one string per line, already stripped.
-    docs: Vec<String>,
+    pub(crate) docs: Vec<String>,
     /// Nested entries — a model's layer fields and methods.
-    children: Vec<Entry>,
+    pub(crate) children: Vec<Entry>,
 }
 
 /// One stdlib module: `nsl.nn.losses` and everything it declares.
-struct ModuleDoc {
+pub(crate) struct ModuleDoc {
     /// Dotted import path, e.g. `nsl.nn.losses`.
-    path: String,
+    pub(crate) path: String,
     /// Path relative to the stdlib root, e.g. `nsl/nn/losses.nsl`.
-    file: String,
+    pub(crate) file: String,
     /// The leading `##` block, if the file opens with one.
-    docs: Vec<String>,
-    entries: Vec<Entry>,
+    pub(crate) docs: Vec<String>,
+    pub(crate) entries: Vec<Entry>,
 }
 
 /// Collect every `##` run in the token stream, keyed by the line the run ENDS
@@ -109,7 +109,7 @@ fn take_docs_above(runs: &mut Vec<(usize, usize, Vec<String>)>, line: usize) -> 
 /// PARSED modules rather than about the rendered text. A gate that greps the
 /// output can only see what the renderer chose to emit, which is exactly the
 /// blind spot that let a dropped item through.
-fn collect_modules(stdlib_root: &Path) -> Result<Vec<ModuleDoc>, String> {
+pub(crate) fn collect_modules(stdlib_root: &Path) -> Result<Vec<ModuleDoc>, String> {
     let mut files: Vec<PathBuf> = Vec::new();
     collect_nsl_files(stdlib_root, &mut files)?;
     files.sort();
@@ -308,16 +308,16 @@ fn document_file(root: &Path, file: &Path) -> Result<ModuleDoc, String> {
     // files open with `from … import …`, and requiring line 0 silently denied
     // those files a module header. The run must also not be adjacent to the
     // first item, or it is that item's doc, not the module's.
-    let first_item_line = parsed
-        .module
-        .stmts
+    let arena = &parsed.module.arena;
+    let first_item_line = arena
+        .stmts(parsed.module.stmts)
         .iter()
-        .map(|st| {
+        .map(|&st| {
             let mut st = st;
-            while let StmtKind::Decorated { stmt: inner, .. } = &st.kind {
-                st = inner.as_ref();
+            while let StmtKind::Decorated { stmt: inner, .. } = *arena.stmt_kind(st) {
+                st = inner;
             }
-            st.span.start
+            arena.stmt_span(st).start
         })
         .map(|p| line_of(p.0 as usize))
         .min();
@@ -328,7 +328,7 @@ fn document_file(root: &Path, file: &Path) -> Result<ModuleDoc, String> {
     };
 
     let mut entries = Vec::new();
-    for stmt in &parsed.module.stmts {
+    for &stmt_id in arena.stmts(parsed.module.stmts) {
         // A decorated item (`@no_grad fn generate`) is wrapped, so unwrap
         // before matching — otherwise it falls through the catch-all and the
         // page silently omits it while claiming the module declares nothing.
@@ -343,39 +343,45 @@ fn document_file(root: &Path, file: &Path) -> Result<ModuleDoc, String> {
         // Rendered INLINE, not on their own lines: the signature becomes a
         // `###` heading, and a newline inside one breaks both the heading and
         // the anchor the index links to.
-        let mut stmt = stmt;
+        let mut stmt_id = stmt_id;
         let mut decorators: Vec<String> = Vec::new();
-        while let StmtKind::Decorated { decorators: d, stmt: inner } = &stmt.kind {
-            for dec in d {
-                let path: Vec<String> = dec.name.iter().map(|s| sym(&interner, *s)).collect();
+        while let StmtKind::Decorated { decorators: d, stmt: inner } = *arena.stmt_kind(stmt_id) {
+            for dec in arena.decorators(d) {
+                let path: Vec<String> = arena.symbols(dec.name).iter().map(|s| sym(&interner, *s)).collect();
                 decorators.push(format!("@{}", path.join(".")));
             }
-            stmt = inner.as_ref();
+            stmt_id = inner;
         }
         let prefix = if decorators.is_empty() {
             String::new()
         } else {
             format!("{} ", decorators.join(" "))
         };
-        let line = line_of(stmt.span.start.0 as usize);
-        match &stmt.kind {
+        let line = line_of(arena.stmt_span(stmt_id).start.0 as usize);
+        let stmt_kind = *arena.stmt_kind(stmt_id);
+        match &stmt_kind {
             StmtKind::FnDef(f) => entries.push(Entry {
-                signature: format!("{prefix}{}", render_fn_signature(f, &interner)),
+                signature: format!("{prefix}{}", render_fn_signature(arena, f, &interner)),
                 docs: take_docs_above(&mut runs, line),
                 children: Vec::new(),
             }),
             StmtKind::ModelDef(m) => {
                 let docs = take_docs_above(&mut runs, line);
                 let mut children = Vec::new();
-                for member in &m.members {
+                for member in arena.model_members(m.members) {
                     match member {
-                        ModelMember::LayerDecl { name, type_ann, span, .. } => {
+                        ModelMember::LayerDecl { modifier, name, type_ann, span, .. } => {
                             let l = line_of(span.start.0 as usize);
+                            let mod_prefix = match modifier {
+                                nsl_ast::decl::FieldModifier::Param => "param ",
+                                nsl_ast::decl::FieldModifier::Buffer => "buffer ",
+                                nsl_ast::decl::FieldModifier::Plain => "",
+                            };
                             children.push(Entry {
                                 signature: format!(
-                                    "{}: {}",
+                                    "{mod_prefix}{}: {}",
                                     sym(&interner, *name),
-                                    render_type(type_ann, &interner)
+                                    render_type(arena, *type_ann, &interner)
                                 ),
                                 docs: take_docs_above(&mut runs, l),
                                 children: Vec::new(),
@@ -384,7 +390,7 @@ fn document_file(root: &Path, file: &Path) -> Result<ModuleDoc, String> {
                         ModelMember::Method(f, _) => {
                             let l = line_of(f.span.start.0 as usize);
                             children.push(Entry {
-                                signature: render_fn_signature(f, &interner),
+                                signature: render_fn_signature(arena, f, &interner),
                                 docs: take_docs_above(&mut runs, l),
                                 children: Vec::new(),
                             });
@@ -392,7 +398,7 @@ fn document_file(root: &Path, file: &Path) -> Result<ModuleDoc, String> {
                     }
                 }
                 entries.push(Entry {
-                    signature: format!("{prefix}{}", render_model_signature(m, &interner)),
+                    signature: format!("{prefix}{}", render_model_signature(arena, m, &interner)),
                     docs,
                     children,
                 });
@@ -414,6 +420,9 @@ fn document_file(root: &Path, file: &Path) -> Result<ModuleDoc, String> {
             | StmtKind::DistillBlock(_)
             | StmtKind::GradBlock(_)
             | StmtKind::QuantBlock(_)
+            | StmtKind::Fail(_)
+            | StmtKind::Provide { .. }
+            | StmtKind::WithGrad { .. }
             | StmtKind::Expr(_) => {}
 
             // Declaration forms this renderer does not yet know how to show.
@@ -437,7 +446,7 @@ fn document_file(root: &Path, file: &Path) -> Result<ModuleDoc, String> {
                      Teach `stdlib_reference.rs` to render it rather than letting the page \
                      omit it silently.",
                     file.display(),
-                    stmt_kind_name(&stmt.kind),
+                    stmt_kind_name(&stmt_kind),
                 ));
             }
 
@@ -462,32 +471,52 @@ fn stmt_kind_name(kind: &StmtKind) -> &'static str {
     }
 }
 
-fn render_fn_signature(f: &nsl_ast::decl::FnDef, interner: &Interner) -> String {
-    let params: Vec<String> = f
-        .params
+fn render_fn_signature(arena: &nsl_ast::AstArena, f: &nsl_ast::decl::FnDef, interner: &Interner) -> String {
+    let params: Vec<String> = arena
+        .params(f.params)
         .iter()
-        .map(|p| match &p.type_ann {
-            Some(t) => format!("{}: {}", sym(interner, p.name), render_type(t, interner)),
+        .map(|p| match p.type_ann {
+            Some(t) => format!("{}: {}", sym(interner, p.name), render_type(arena, t, interner)),
             None => sym(interner, p.name).to_string(),
         })
         .collect();
-    let ret = match &f.return_type {
-        Some(t) => format!(" -> {}", render_type(t, interner)),
+    let ret = match f.return_type {
+        Some(t) => format!(" -> {}", render_type(arena, t, interner)),
         None => String::new(),
     };
+    let needs = if f.needs_span.is_some() {
+        let items: Vec<String> = arena
+            .symbols(f.needs)
+            .iter()
+            .map(|&s| sym(interner, s))
+            .collect();
+        format!(" needs {{ {} }}", items.join(", "))
+    } else {
+        String::new()
+    };
+    let fails = if f.fails_span.is_some() {
+        let items: Vec<String> = arena
+            .types(f.fails)
+            .iter()
+            .map(|&t| render_type(arena, t, interner))
+            .collect();
+        format!(" fails {{ {} }}", items.join(", "))
+    } else {
+        String::new()
+    };
     format!(
-        "fn {}({}){ret}",
+        "fn {}({}){ret}{needs}{fails}",
         sym(interner, f.name),
         params.join(", "),
     )
 }
 
-fn render_model_signature(m: &nsl_ast::decl::ModelDef, interner: &Interner) -> String {
-    let params: Vec<String> = m
-        .params
+fn render_model_signature(arena: &nsl_ast::AstArena, m: &nsl_ast::decl::ModelDef, interner: &Interner) -> String {
+    let params: Vec<String> = arena
+        .params(m.params)
         .iter()
-        .map(|p| match &p.type_ann {
-            Some(t) => format!("{}: {}", sym(interner, p.name), render_type(t, interner)),
+        .map(|p| match p.type_ann {
+            Some(t) => format!("{}: {}", sym(interner, p.name), render_type(arena, t, interner)),
             None => sym(interner, p.name).to_string(),
         })
         .collect();
@@ -497,28 +526,65 @@ fn render_model_signature(m: &nsl_ast::decl::ModelDef, interner: &Interner) -> S
 /// Render a type annotation the way the source spells it. Deliberately
 /// structural rather than `Debug`: a reference page shows `Tensor`, not
 /// `TypeExpr { kind: Named(...) }`.
-fn render_type(t: &nsl_ast::types::TypeExpr, interner: &Interner) -> String {
+fn render_type(arena: &nsl_ast::AstArena, t: nsl_ast::TypeExprId, interner: &Interner) -> String {
     use nsl_ast::types::TypeExprKind as K;
-    match &t.kind {
-        K::Named(name) => sym(interner, *name),
+    match *arena.type_kind(t) {
+        K::Named(name) => sym(interner, name),
+        K::Tensor { shape, dtype, device } => {
+            let dims: Vec<String> = arena
+                .dims(shape)
+                .iter()
+                .map(|d| match d {
+                    nsl_ast::types::DimExpr::Concrete(n) => n.to_string(),
+                    nsl_ast::types::DimExpr::Symbolic(s) => sym(interner, *s),
+                    nsl_ast::types::DimExpr::Named { name, value } => {
+                        let nsl_ast::types::DimValue::Int(v) = value;
+                        format!("{}={v}", sym(interner, *name))
+                    }
+                    nsl_ast::types::DimExpr::Bounded { name, upper_bound } => {
+                        format!("{} < {upper_bound}", sym(interner, *name))
+                    }
+                    nsl_ast::types::DimExpr::Wildcard => "_".to_string(),
+                })
+                .collect();
+            let shape_s = format!("[{}]", dims.join(", "));
+            let dtype_s = sym(interner, dtype);
+            if let Some(dev) = device {
+                let dev_s = match dev {
+                    nsl_ast::types::DeviceExpr::Cpu => "cpu".to_string(),
+                    nsl_ast::types::DeviceExpr::Cuda(None) => "cuda".to_string(),
+                    nsl_ast::types::DeviceExpr::Cuda(Some(idx)) => match *arena.expr_kind(idx) {
+                        nsl_ast::expr::ExprKind::IntLiteral(n) => format!("cuda({n})"),
+                        _ => "cuda(...)".to_string(),
+                    },
+                    nsl_ast::types::DeviceExpr::Metal => "metal".to_string(),
+                    nsl_ast::types::DeviceExpr::Rocm(_) => "rocm".to_string(),
+                    nsl_ast::types::DeviceExpr::Npu(s) => sym(interner, s),
+                };
+                format!("Tensor<{shape_s}, {dtype_s}, {dev_s}>")
+            } else {
+                format!("Tensor<{shape_s}, {dtype_s}>")
+            }
+        }
+        K::Borrow(inner) => format!("&{}", render_type(arena, inner, interner)),
+        K::FixedArray { element_type, size } => {
+            format!("[{}; {size}]", render_type(arena, element_type, interner))
+        }
+        K::Wildcard => "_".to_string(),
         K::Generic { name, args } => format!(
             "{}<{}>",
-            sym(interner, *name),
-            args.iter().map(|a| render_type(a, interner)).collect::<Vec<_>>().join(", ")
+            sym(interner, name),
+            arena.types(args).iter().map(|&a| render_type(arena, a, interner)).collect::<Vec<_>>().join(", ")
         ),
         K::Tuple(elems) => format!(
             "({})",
-            elems.iter().map(|e| render_type(e, interner)).collect::<Vec<_>>().join(", ")
+            arena.types(elems).iter().map(|&e| render_type(arena, e, interner)).collect::<Vec<_>>().join(", ")
         ),
         K::Function { params, ret } => format!(
             "({}) -> {}",
-            params.iter().map(|p| render_type(p, interner)).collect::<Vec<_>>().join(", "),
-            render_type(ret, interner)
+            arena.types(params).iter().map(|&p| render_type(arena, p, interner)).collect::<Vec<_>>().join(", "),
+            render_type(arena, ret, interner)
         ),
-        // Tensor types with shape/dtype/device and the rest are rare in the
-        // stdlib; render them structurally rather than inventing a spelling
-        // that might not round-trip through the parser.
-        other => format!("{other:?}"),
     }
 }
 

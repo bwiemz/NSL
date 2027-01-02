@@ -8,7 +8,8 @@ use cranelift_codegen::ir::types as cl_types;
 use cranelift_codegen::ir::{InstBuilder, Value};
 use cranelift_frontend::FunctionBuilder;
 
-use nsl_ast::expr::{Arg, Expr, ExprKind};
+use nsl_ast::arena::{AstArena, ExprId};
+use nsl_ast::expr::{Arg, ExprKind};
 use nsl_ast::operator::BinOp;
 use nsl_semantic::array_args::{bind_array_args, is_array_builtin, is_array_constructor};
 use nsl_semantic::types::Type;
@@ -25,8 +26,8 @@ const LEAF_FLOAT: i64 = 0;
 const LEAF_INT: i64 = 1;
 const LEAF_BOOL: i64 = 2;
 
-pub(super) fn is_none_literal(expr: &Expr) -> bool {
-    matches!(unparen(expr).kind, ExprKind::NoneLiteral)
+pub(super) fn is_none_literal(arena: &AstArena, expr: ExprId) -> bool {
+    matches!(arena.expr_kind(unparen(arena, expr)), ExprKind::NoneLiteral)
 }
 
 pub(super) fn is_number(ty: &Type) -> bool {
@@ -129,8 +130,8 @@ impl Compiler<'_> {
     pub(crate) fn check_tensor_operands(
         &self,
         op: BinOp,
-        left: &Expr,
-        right: &Expr,
+        left: ExprId,
+        right: ExprId,
         left_is_tensor: bool,
         right_is_tensor: bool,
         left_is_float: bool,
@@ -139,11 +140,18 @@ impl Compiler<'_> {
         if !(left_is_tensor || right_is_tensor) || !is_tensor_operator(op, !left_is_tensor) {
             return Ok(());
         }
-        let (lty, rty) = (self.node_type(left.id), self.node_type(right.id));
-        let literal =
-            |e: &Expr| matches!(e.kind, ExprKind::IntLiteral(_) | ExprKind::FloatLiteral(_));
+        let (lty, rty) = (
+            self.node_type(self.arena.expr_id(left)),
+            self.node_type(self.arena.expr_id(right)),
+        );
+        let literal = |e: ExprId| {
+            matches!(
+                self.arena.expr_kind(e),
+                ExprKind::IntLiteral(_) | ExprKind::FloatLiteral(_)
+            )
+        };
         // `float`: the value in hand is one, whatever its type says.
-        let usable = |is_tensor: bool, float: bool, ty: &Type, e: &Expr| {
+        let usable = |is_tensor: bool, float: bool, ty: &Type, e: ExprId| {
             is_tensor || float || is_number(ty) || literal(e)
         };
         if (lty.is_tensor() || rty.is_tensor())
@@ -164,7 +172,7 @@ impl Compiler<'_> {
         builder: &mut FunctionBuilder,
         state: &mut FuncState,
         name: &str,
-        call: &Expr,
+        call: ExprId,
         args: &[Arg],
     ) -> Result<Option<Value>, CodegenError> {
         if !is_array_builtin(name, false) {
@@ -172,7 +180,7 @@ impl Compiler<'_> {
         }
         // As in the checker (`check_array_builtin`).
         let of_a_tensor = args.first().is_some_and(|a| {
-            let ty = self.node_type(a.value.id);
+            let ty = self.node_type(self.arena.expr_id(a.value));
             ty.is_tensor() || (matches!(name, "argmax" | "argmin") && ty.is_indeterminate())
         });
         let always = is_array_constructor(name)
@@ -194,7 +202,7 @@ impl Compiler<'_> {
                 return Ok(None);
             };
             return self
-                .compile_tensor_from_data(builder, state, call, &data.value)
+                .compile_tensor_from_data(builder, state, call, data.value)
                 .map(Some);
         }
 
@@ -204,20 +212,26 @@ impl Compiler<'_> {
         )
         .then(|| bound.get(1).copied().flatten())
         .flatten()
-        .map(|arg| &arg.value);
+        .map(|arg| arg.value);
         let listed = self.listed_dims(state, dim);
+        let bound_size_expr = bound.get(2).copied().flatten().map(|arg| arg.value);
+        let bound_indices: Vec<Option<usize>> = bound
+            .iter()
+            .map(|slot| {
+                slot.and_then(|arg| args.iter().position(|a| std::ptr::eq(a, arg)))
+            })
+            .collect();
         // Each argument's value, in the order written.
         let mut values = Vec::with_capacity(args.len());
         for arg in args {
-            values.push(self.compile_nested_expr(builder, state, &arg.value)?);
+            values.push(self.compile_nested_expr(builder, state, arg.value)?);
         }
-        let value_of = |slot: Option<&Arg>| {
-            slot.and_then(|arg| args.iter().position(|a| std::ptr::eq(a, arg)))
-                .map(|i| values[i])
-        };
-        let mut slots: Vec<Option<Value>> = bound.iter().map(|slot| value_of(*slot)).collect();
+        let mut slots: Vec<Option<Value>> = bound_indices
+            .iter()
+            .map(|idx| idx.map(|i| values[i]))
+            .collect();
         // `dim=none` is no dim at all, as in NumPy and PyTorch.
-        if dim.is_some_and(is_none_literal) {
+        if dim.is_some_and(|d| is_none_literal(&self.arena, d)) {
             slots[1] = None;
         }
         let needed = |i: usize| {
@@ -261,8 +275,8 @@ impl Compiler<'_> {
                 let size = needed(2)?;
                 let result =
                     self.compile_call_by_name(builder, "nsl_tensor_randint", &[low, high, size])?;
-                if let Some(arg) = bound[2] {
-                    self.free_shape_literal(builder, &arg.value, size)?;
+                if let Some(arg_expr) = bound_size_expr {
+                    self.free_shape_literal(builder, arg_expr, size)?;
                 }
                 result
             }
@@ -309,24 +323,29 @@ impl Compiler<'_> {
         let dim = (!matches!(method, "floor" | "ceil" | "round"))
             .then(|| bound.first().copied().flatten())
             .flatten()
-            .map(|arg| &arg.value);
+            .map(|arg| arg.value);
         let listed = self.listed_dims(state, dim);
+        let bound_indices: Vec<Option<usize>> = bound
+            .iter()
+            .map(|slot| {
+                slot.and_then(|arg| args.iter().position(|a| std::ptr::eq(a, arg)))
+            })
+            .collect();
         let mut values = Vec::with_capacity(args.len());
         for arg in args {
-            values.push(self.compile_nested_expr(builder, state, &arg.value)?);
+            values.push(self.compile_nested_expr(builder, state, arg.value)?);
         }
         let slot = |i: usize| {
-            bound
+            bound_indices
                 .get(i)
                 .copied()
                 .flatten()
-                .and_then(|arg| args.iter().position(|a| std::ptr::eq(a, arg)))
-                .map(|i| values[i])
+                .map(|idx| values[idx])
         };
         match method {
             "floor" | "ceil" | "round" => self.compile_rounding(builder, method, obj),
             _ => {
-                let at = slot(0).filter(|_| !dim.is_some_and(is_none_literal));
+                let at = slot(0).filter(|_| !dim.is_some_and(|d| is_none_literal(&self.arena, d)));
                 self.compile_reduction(builder, method, true, obj, at, listed, slot(1))
             }
         }
@@ -354,7 +373,7 @@ impl Compiler<'_> {
         method: bool,
         tensor: Value,
         dim: Option<Value>,
-        listed: Option<&Expr>,
+        listed: Option<ExprId>,
         keepdim: Option<Value>,
     ) -> Result<Value, CodegenError> {
         if let (Some(dims), Some(written)) = (dim, listed) {
@@ -428,19 +447,19 @@ impl Compiler<'_> {
 
     /// `dim`, when it is a list or a tuple of dims. A tuple that lives
     /// somewhere else is only read by the reduction.
-    pub(crate) fn listed_dims<'e>(
+    pub(crate) fn listed_dims(
         &self,
         state: &mut FuncState,
-        dim: Option<&'e Expr>,
-    ) -> Option<&'e Expr> {
-        let dim = dim.filter(|e| {
+        dim: Option<ExprId>,
+    ) -> Option<ExprId> {
+        let dim = dim.filter(|&e| {
             matches!(
-                self.node_type(e.id).strip_borrow(),
+                self.node_type(self.arena.expr_id(e)).strip_borrow(),
                 Type::List(_) | Type::Tuple(_)
             )
         })?;
-        if is_place(dim) {
-            Self::read_tuple(state, dim);
+        if is_place(&self.arena, dim) {
+            Self::read_tuple(&self.arena, state, dim);
         }
         Some(dim)
     }
@@ -452,7 +471,7 @@ impl Compiler<'_> {
         builder: &mut FunctionBuilder,
         name: &str,
         tensor: Value,
-        (written, dims): (&Expr, Value),
+        (written, dims): (ExprId, Value),
         keepdim: Option<Value>,
     ) -> Result<Value, CodegenError> {
         let kind = match name {
@@ -477,7 +496,7 @@ impl Compiler<'_> {
         )?;
         // The runtime reads the dims and keeps nothing: what was made for
         // this call goes with it.
-        if !is_place(written) && self.is_tuple(written) {
+        if !is_place(&self.arena, written) && self.is_tuple(written) {
             self.compile_call_by_name(builder, "nsl_tuple_release", &[dims])?;
         } else {
             self.free_shape_literal(builder, written, dims)?;
@@ -500,8 +519,8 @@ impl Compiler<'_> {
         &mut self,
         builder: &mut FunctionBuilder,
         state: &mut FuncState,
-        call: &Expr,
-        data: &Expr,
+        call: ExprId,
+        data: ExprId,
     ) -> Result<Value, CodegenError> {
         let dtype = i64::from(!self.creation_is_f64(call));
         let dtype = self.int_const(builder, dtype);
@@ -510,7 +529,7 @@ impl Compiler<'_> {
         if self.literal_leaves(data, 0, &mut shape, &mut leaves) {
             let types: Vec<Type> = leaves
                 .iter()
-                .map(|e| self.node_type(e.id).strip_borrow().clone())
+                .map(|&e| self.node_type(self.arena.expr_id(e)).strip_borrow().clone())
                 .collect();
             let kind = if types.iter().any(is_float_type) {
                 LEAF_FLOAT
@@ -549,7 +568,7 @@ impl Compiler<'_> {
             return Ok(result);
         }
 
-        let mut leaf = self.node_type(data.id).strip_borrow().clone();
+        let mut leaf = self.node_type(self.arena.expr_id(data)).strip_borrow().clone();
         let mut depth = 0;
         while let Type::List(elem) = leaf {
             leaf = elem.strip_borrow().clone();
@@ -587,18 +606,19 @@ impl Compiler<'_> {
     /// The numbers of a list literal nested to any depth, in row-major order,
     /// and its shape. False when `data` is not numbers all the way down, so
     /// that its shape is only known at run time.
-    fn literal_leaves<'e>(
+    fn literal_leaves(
         &self,
-        data: &'e Expr,
+        data: ExprId,
         depth: usize,
         shape: &mut Vec<i64>,
-        leaves: &mut Vec<&'e Expr>,
+        leaves: &mut Vec<ExprId>,
     ) -> bool {
-        let ExprKind::ListLiteral(elements) = &data.kind else {
+        let ExprKind::ListLiteral(elements) = *self.arena.expr_kind(data) else {
             // A number at the bottom of the shape.
             leaves.push(data);
-            return depth == shape.len() && is_number(self.node_type(data.id));
+            return depth == shape.len() && is_number(self.node_type(self.arena.expr_id(data)));
         };
+        let elements = self.arena.exprs(elements);
         let len = elements.len() as i64;
         match shape.get(depth) {
             None if leaves.is_empty() => shape.push(len),
@@ -607,6 +627,6 @@ impl Compiler<'_> {
         }
         elements
             .iter()
-            .all(|e| self.literal_leaves(e, depth + 1, shape, leaves))
+            .all(|&e| self.literal_leaves(e, depth + 1, shape, leaves))
     }
 }

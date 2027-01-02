@@ -10,8 +10,8 @@
 from nsl.nn.losses import cross_entropy
 
 model EmbedLM:
-    embed: Tensor = randn([32, 32]) * 0.1
-    norm_out: Tensor = ones([32])
+    param embed: Tensor = randn([32, 32]) * 0.1
+    param norm_out: Tensor = ones([32])
 
     fn forward_train(self, input_ids: Tensor) -> Tensor:
         let ids_shape = input_ids.shape

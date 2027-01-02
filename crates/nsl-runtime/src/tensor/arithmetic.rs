@@ -146,7 +146,7 @@ pub extern "C" fn nsl_tensor_add(a: i64, b: i64, flags: u8) -> i64 {
         let b_shape = autodiff::tape_shape(NslTensor::from_ptr(b));
         autodiff::maybe_record(autodiff::TapeOp::Add { a, b, out: result, a_shape, b_shape });
     }
-    #[cfg(feature = "interop")]
+    #[cfg(feature = "interop-onnx")]
     crate::trace::record(crate::trace::OpType::Add, &[a, b], result, vec![]);
     // FBIP-3: out-of-place fallback — honor caller relinquish flags.
     if relinq_a {
@@ -230,7 +230,7 @@ pub extern "C" fn nsl_tensor_sub(a: i64, b: i64, flags: u8) -> i64 {
         let b_shape = autodiff::tape_shape(NslTensor::from_ptr(b));
         autodiff::maybe_record(autodiff::TapeOp::Sub { a, b, out: result, a_shape, b_shape });
     }
-    #[cfg(feature = "interop")]
+    #[cfg(feature = "interop-onnx")]
     crate::trace::record(crate::trace::OpType::Sub, &[a, b], result, vec![]);
     // FBIP-3: out-of-place fallback — honor caller relinquish flags.
     if relinq_a { nsl_tensor_free(a); }
@@ -323,7 +323,7 @@ pub extern "C" fn nsl_tensor_mul(a: i64, b: i64, flags: u8) -> i64 {
             b_shape,
         });
     }
-    #[cfg(feature = "interop")]
+    #[cfg(feature = "interop-onnx")]
     crate::trace::record(crate::trace::OpType::Mul, &[a, b], result, vec![]);
     // FBIP-3: out-of-place fallback — honor caller relinquish flags.
     if relinq_a { nsl_tensor_free(a); }
@@ -415,7 +415,7 @@ pub extern "C" fn nsl_tensor_div(a: i64, b: i64, flags: u8) -> i64 {
             b_shape,
         });
     }
-    #[cfg(feature = "interop")]
+    #[cfg(feature = "interop-onnx")]
     crate::trace::record(crate::trace::OpType::Div, &[a, b], result, vec![]);
     // FBIP-3: out-of-place fallback — honor caller relinquish flags.
     if relinq_a { nsl_tensor_free(a); }
@@ -471,7 +471,7 @@ pub extern "C" fn nsl_tensor_neg(a_ptr: i64) -> i64 {
     if autodiff::is_recording() {
         autodiff::maybe_record(autodiff::TapeOp::Neg { a: a_ptr, out: result });
     }
-    #[cfg(feature = "interop")]
+    #[cfg(feature = "interop-onnx")]
     crate::trace::record(crate::trace::OpType::Neg, &[a_ptr], result, vec![]);
     result
 }
@@ -509,7 +509,7 @@ pub extern "C" fn nsl_tensor_add_scalar(a_ptr: i64, s: f64, flags: u8) -> i64 {
     if int_ops::host_int(a_ptr) {
         let whole = int_ops::is_whole(s);
         let result = int_ops::map_f32(a_ptr, "tensor + number", whole, move |v| v + s);
-        #[cfg(feature = "interop")]
+        #[cfg(feature = "interop-onnx")]
         crate::trace::record_scalar(crate::trace::OpType::Add, a_ptr, s, result);
         if relinq_a { nsl_tensor_free(a_ptr); }
         return result;
@@ -552,7 +552,7 @@ pub extern "C" fn nsl_tensor_add_scalar(a_ptr: i64, s: f64, flags: u8) -> i64 {
     if autodiff::is_recording() {
         autodiff::maybe_record(autodiff::TapeOp::AddScalar { a: a_ptr, out: result });
     }
-    #[cfg(feature = "interop")]
+    #[cfg(feature = "interop-onnx")]
     crate::trace::record_scalar(crate::trace::OpType::Add, a_ptr, s, result);
     if relinq_a { nsl_tensor_free(a_ptr); }
     result
@@ -588,7 +588,7 @@ pub extern "C" fn nsl_tensor_mul_scalar(a_ptr: i64, s: f64, flags: u8) -> i64 {
     if int_ops::host_int(a_ptr) {
         let whole = int_ops::is_whole(s);
         let result = int_ops::map_f32(a_ptr, "tensor * number", whole, move |v| v * s);
-        #[cfg(feature = "interop")]
+        #[cfg(feature = "interop-onnx")]
         crate::trace::record_scalar(crate::trace::OpType::Mul, a_ptr, s, result);
         if relinq_a { nsl_tensor_free(a_ptr); }
         return result;
@@ -635,7 +635,7 @@ pub extern "C" fn nsl_tensor_mul_scalar(a_ptr: i64, s: f64, flags: u8) -> i64 {
             out: result,
         });
     }
-    #[cfg(feature = "interop")]
+    #[cfg(feature = "interop-onnx")]
     crate::trace::record_scalar(crate::trace::OpType::Mul, a_ptr, s, result);
     if relinq_a { nsl_tensor_free(a_ptr); }
     result
@@ -685,7 +685,7 @@ pub extern "C" fn nsl_tensor_div_scalar(a_ptr: i64, s: f64, flags: u8) -> i64 {
         // Both sides rounded to f32 first, as the float paths divide.
         let sf = f64::from(s as f32);
         let result = int_ops::map_f32(a_ptr, "tensor / number", false, move |v| v / sf);
-        #[cfg(feature = "interop")]
+        #[cfg(feature = "interop-onnx")]
         crate::trace::record_scalar(crate::trace::OpType::Div, a_ptr, s, result);
         if relinq_a { nsl_tensor_free(a_ptr); }
         return result;
@@ -738,7 +738,7 @@ pub extern "C" fn nsl_tensor_div_scalar(a_ptr: i64, s: f64, flags: u8) -> i64 {
     if autodiff::is_recording() {
         autodiff::maybe_record(autodiff::TapeOp::DivScalar { a: a_ptr, scalar: s, out: result });
     }
-    #[cfg(feature = "interop")]
+    #[cfg(feature = "interop-onnx")]
     crate::trace::record_scalar(crate::trace::OpType::Div, a_ptr, s, result);
     if relinq_a { nsl_tensor_free(a_ptr); }
     result
@@ -837,11 +837,28 @@ pub extern "C" fn nsl_tensor_sub_scalar(a_ptr: i64, s: f64, flags: u8) -> i64 {
 #[unsafe(no_mangle)]
 pub extern "C" fn nsl_tensor_scalar_mul_add_inplace(m_ptr: i64, g_ptr: i64, s: f64) {
     super::require_same_dtype("nsl_tensor_scalar_mul_add_inplace", m_ptr, g_ptr);
+    let m = NslTensor::from_ptr_ref(m_ptr);
+    let g = NslTensor::from_ptr_ref(g_ptr);
+    #[cfg(feature = "cuda")]
+    if s == 1.0
+        && !crate::deterministic_ops::is_deterministic()
+        && m.device > 0
+        && m.device == g.device
+        && m.len == g.len
+        && m.dtype == crate::tensor::DTYPE_F32
+        && m.is_contiguous()
+        && g.is_contiguous()
+        && crate::accum_fresh::claim(m_ptr)
+    {
+        crate::tensor::evict_bf16_cast_image(m);
+        if m.len > 0 {
+            crate::cuda::gpu_copy_f32_bytes(m.data as u64, g.data as u64, (m.len as usize) * 4);
+        }
+        return;
+    }
     // A fresh accumulator (`crate::accum_fresh`) is zeroed before the add,
     // so `m + t` sees the zeros the optimizer step used to store.
     crate::accum_fresh::materialize(m_ptr);
-    let m = NslTensor::from_ptr_ref(m_ptr);
-    let g = NslTensor::from_ptr_ref(g_ptr);
     if m.device == g.device
         && m.len == g.len
         && m.is_contiguous()
@@ -1160,7 +1177,7 @@ fn record_matmul(a_ptr: i64, b_ptr: i64, result: i64) {
             saved_b: b_ptr,
         });
     }
-    #[cfg(feature = "interop")]
+    #[cfg(feature = "interop-onnx")]
     crate::trace::record(crate::trace::OpType::MatMul, &[a_ptr, b_ptr], result, vec![]);
 }
 

@@ -42,9 +42,13 @@
 
 use std::collections::{HashMap, HashSet};
 
-use nsl_ast::expr::{Expr, ExprKind, SubscriptKind};
-use nsl_ast::pattern::{Pattern, PatternKind};
-use nsl_ast::stmt::{Block, Stmt, StmtKind};
+use nsl_ast::arena::AstArena;
+use nsl_ast::expr::{ExprKind, SubscriptKind};
+use nsl_ast::ExprId;
+use nsl_ast::pattern::PatternKind;
+use nsl_ast::PatternId;
+use nsl_ast::stmt::{Block, StmtKind};
+use nsl_ast::StmtId;
 use nsl_ast::visitor::{walk_expr, walk_pattern, walk_stmt, Visitor};
 use nsl_ast::{NodeId, Symbol};
 use nsl_semantic::types::Type;
@@ -89,43 +93,30 @@ impl DictLocalScan<'_> {
 }
 
 impl Visitor for DictLocalScan<'_> {
-    fn visit_stmt(&mut self, stmt: &Stmt) {
-        match &stmt.kind {
-            // Opaque bodies compile against the same FuncState through their
-            // own lowerings — clear the whole scan. A train, grad or distill
-            // block only reaches the names it mentions, which are vetoed
-            // after the walk.
+    fn visit_stmt(&mut self, arena: &AstArena, stmt: StmtId) {
+        let stmt_node_id = arena.stmt_id(stmt);
+        match arena.stmt_kind(stmt) {
             StmtKind::QuantBlock(_) | StmtKind::ServeBlock(_) => {
                 self.opaque_block_seen = true;
-                walk_stmt(self, stmt);
+                walk_stmt(self, arena, stmt);
             }
-            // A re-declaration of a candidate anywhere but its own binding
-            // site is a shadow/rebind — the swept slot would hold only the
-            // last value while earlier ones strand, and a NESTED (loop/if)
-            // re-declaration can leave the slot conditionally stale.
             StmtKind::VarDecl { pattern, value, .. } => {
                 let mut bound = HashSet::new();
-                collect_pattern_syms(pattern, &mut bound);
+                collect_pattern_syms(arena, *pattern, &mut bound);
                 for sym in bound {
                     self.bound_anywhere.insert(sym);
                     if self.candidates.contains_key(&sym)
-                        && self.candidates[&sym] != stmt.id
+                        && self.candidates[&sym] != stmt_node_id
                     {
                         self.vetoed.insert(sym);
                     }
                 }
-                // Visit ONLY the RHS: the default walk would hand this
-                // pattern to `visit_pattern`, whose blanket veto below
-                // would disqualify a candidate at its own binding site.
-                if let Some(v) = value {
-                    self.visit_expr(v);
+                if let Some(v) = *value {
+                    self.visit_expr(arena, v);
                 }
             }
             StmtKind::Assign { target, .. } => {
-                // `r = ...` rebinding and `r[k] = ...` storing both veto —
-                // handled here because the expression walk below deliberately
-                // ALLOWS a candidate as a subscript object (the read shape).
-                match &target.kind {
+                match arena.expr_kind(*target) {
                     ExprKind::Ident(sym) => {
                         self.bound_anywhere.insert(*sym);
                         if self.is_live_candidate(*sym) {
@@ -133,7 +124,7 @@ impl Visitor for DictLocalScan<'_> {
                         }
                     }
                     ExprKind::Subscript { object, .. } => {
-                        if let ExprKind::Ident(sym) = &object.kind
+                        if let ExprKind::Ident(sym) = arena.expr_kind(*object)
                             && self.is_live_candidate(*sym)
                         {
                             self.vetoed.insert(*sym);
@@ -141,29 +132,23 @@ impl Visitor for DictLocalScan<'_> {
                     }
                     _ => {}
                 }
-                walk_stmt(self, stmt);
+                walk_stmt(self, arena, stmt);
             }
-            // Loop / match patterns that bind a candidate name shadow it.
-            // These patterns are NOT visited by walk_stmt, so this arm is
-            // their only recording site — the `bound_anywhere` inserts also
-            // keep the lambda-shadow guard sound if callee resolution ever
-            // starts consulting loop-bound locals (re-review LOW on
-            // 4a790ad0).
             StmtKind::For { pattern, .. } | StmtKind::WhileLet { pattern, .. } => {
                 let mut bound = HashSet::new();
-                collect_pattern_syms(pattern, &mut bound);
+                collect_pattern_syms(arena, *pattern, &mut bound);
                 for sym in bound {
                     self.bound_anywhere.insert(sym);
                     if self.candidates.contains_key(&sym) {
                         self.vetoed.insert(sym);
                     }
                 }
-                walk_stmt(self, stmt);
+                walk_stmt(self, arena, stmt);
             }
             StmtKind::Match { arms, .. } => {
-                for arm in arms {
+                for arm in arena.match_arms(*arms) {
                     let mut bound = HashSet::new();
-                    collect_pattern_syms(&arm.pattern, &mut bound);
+                    collect_pattern_syms(arena, arm.pattern, &mut bound);
                     for sym in bound {
                         self.bound_anywhere.insert(sym);
                         if self.candidates.contains_key(&sym) {
@@ -171,49 +156,37 @@ impl Visitor for DictLocalScan<'_> {
                         }
                     }
                 }
-                walk_stmt(self, stmt);
+                walk_stmt(self, arena, stmt);
             }
-            _ => walk_stmt(self, stmt),
+            _ => walk_stmt(self, arena, stmt),
         }
     }
 
-    /// ANY pattern binding of a candidate name outside its own VarDecl —
-    /// comprehension generators, match-EXPRESSION arms, loop patterns,
-    /// lambda params — re-points the symbol's `state.variables` slot at a
-    /// non-dict value (`compile_comp_level` inserts the loop element var
-    /// over the same symbol), and the sweep would then free garbage
-    /// (review HIGH-1 on 7a0f83d9: a `[0 for r in ...]` generator —
-    /// confirmed crash). The candidate's own binding never reaches this
-    /// override: its VarDecl arm visits only the RHS.
-    fn visit_pattern(&mut self, pat: &Pattern) {
+    fn visit_pattern(&mut self, arena: &AstArena, pat: PatternId) {
         let mut bound = HashSet::new();
-        collect_pattern_syms(pat, &mut bound);
+        collect_pattern_syms(arena, pat, &mut bound);
         for sym in bound {
             self.bound_anywhere.insert(sym);
             if self.candidates.contains_key(&sym) {
                 self.vetoed.insert(sym);
             }
         }
-        walk_pattern(self, pat);
+        walk_pattern(self, arena, pat);
     }
 
-    fn visit_expr(&mut self, expr: &Expr) {
-        match &expr.kind {
-            // The ONE allowed expression shape: candidate as the OBJECT of a
-            // subscript READ. Walk the index normally; skip the object ident.
+    fn visit_expr(&mut self, arena: &AstArena, expr: ExprId) {
+        match arena.expr_kind(expr) {
             ExprKind::Subscript { object, index }
                 if !self.in_lambda
-                    && matches!(&**index, SubscriptKind::Index(_))
-                    && matches!(&object.kind,
+                    && matches!(arena.subscript(*index), SubscriptKind::Index(_))
+                    && matches!(arena.expr_kind(*object),
                                 ExprKind::Ident(s) if self.is_live_candidate(*s)) =>
             {
-                let SubscriptKind::Index(idx) = &**index else {
+                let SubscriptKind::Index(idx) = arena.subscript(*index) else {
                     unreachable!("guarded by the match arm condition above");
                 };
-                self.visit_expr(idx);
+                self.visit_expr(arena, *idx);
             }
-            // Any other bare appearance — argument, return value, alias RHS,
-            // literal element, non-Index subscript — disqualifies.
             ExprKind::Ident(sym) => {
                 if self.candidates.contains_key(sym) {
                     self.vetoed.insert(*sym);
@@ -221,27 +194,31 @@ impl Visitor for DictLocalScan<'_> {
             }
             ExprKind::Lambda { .. } => {
                 let outer = std::mem::replace(&mut self.in_lambda, true);
-                walk_expr(self, expr);
+                walk_expr(self, arena, expr);
                 self.in_lambda = outer;
             }
-            _ => walk_expr(self, expr),
+            _ => walk_expr(self, arena, expr),
         }
     }
 }
 
-pub(crate) fn collect_pattern_syms(pattern: &nsl_ast::pattern::Pattern, out: &mut HashSet<Symbol>) {
-    match &pattern.kind {
+pub(crate) fn collect_pattern_syms(
+    arena: &AstArena,
+    pattern: PatternId,
+    out: &mut HashSet<Symbol>,
+) {
+    match arena.pattern_kind(pattern) {
         PatternKind::Ident(s) | PatternKind::Rest(Some(s)) => {
             out.insert(*s);
         }
         PatternKind::Tuple(ps) | PatternKind::List(ps) | PatternKind::Or(ps) => {
-            for p in ps {
-                collect_pattern_syms(p, out);
+            for &p in arena.patterns(*ps) {
+                collect_pattern_syms(arena, p, out);
             }
         }
         PatternKind::Constructor { args, .. } => {
-            for p in args {
-                collect_pattern_syms(p, out);
+            for &p in arena.patterns(*args) {
+                collect_pattern_syms(arena, p, out);
             }
         }
         PatternKind::Literal(_) | PatternKind::Wildcard | PatternKind::Rest(None) => {}
@@ -271,66 +248,62 @@ struct MentionScan {
 }
 
 impl Visitor for MentionScan {
-    fn visit_expr(&mut self, expr: &Expr) {
-        if let ExprKind::Ident(sym) = &expr.kind {
+    fn visit_expr(&mut self, arena: &AstArena, expr: ExprId) {
+        if let ExprKind::Ident(sym) = arena.expr_kind(expr) {
             self.mentioned.insert(*sym);
         }
-        walk_expr(self, expr);
+        walk_expr(self, arena, expr);
     }
-    fn visit_pattern(&mut self, pat: &Pattern) {
-        collect_pattern_syms(pat, &mut self.mentioned);
-        walk_pattern(self, pat);
+    fn visit_pattern(&mut self, arena: &AstArena, pat: PatternId) {
+        collect_pattern_syms(arena, pat, &mut self.mentioned);
+        walk_pattern(self, arena, pat);
     }
 }
 
-/// Entry point: scan `body` and return the dict-local sweep plan.
-/// `node_type` resolves an expression id to its checked semantic type
-/// (the compiler's `node_type`, passed as a closure to keep this module
-/// independent of `Compiler`).
 pub(crate) fn collect_sweepable_dict_locals(
+    arena: &AstArena,
     body: &Block,
     node_type: impl Fn(NodeId) -> Type,
     resolve_sym: impl Fn(Symbol) -> String,
 ) -> DictSweepPlan {
-    // Pass 1: `let <ident> = <fresh-dict builtin call>` bindings whose
-    // checked type is Dict<_, Tensor-valued>. The callee must be an Ident
-    // naming a FRESH_DICT_BUILTINS entry — see the const above for why
-    // arbitrary Dict-typed calls (lambdas) are unsafe to admit. Admitted
-    // from two positions only, both chosen so the (pre)declared slot
-    // dominates every return that can observe it:
-    //   - the body's top level;
-    //   - the DIRECT body of a TOP-LEVEL `for`/`while` (the loop-rebind
-    //     pool; the loop lowering zero-predeclares these slots).
-    let admit = |stmt: &Stmt| -> Option<(Symbol, NodeId, Symbol)> {
-        let StmtKind::VarDecl { pattern, value, .. } = &stmt.kind else {
+    collect_sweepable_dict_locals_stmts(arena, arena.stmts(body.stmts), node_type, resolve_sym)
+}
+
+pub(crate) fn collect_sweepable_dict_locals_stmts(
+    arena: &AstArena,
+    stmts: &[StmtId],
+    node_type: impl Fn(NodeId) -> Type,
+    resolve_sym: impl Fn(Symbol) -> String,
+) -> DictSweepPlan {
+    let admit = |stmt: StmtId| -> Option<(Symbol, NodeId, Symbol)> {
+        let StmtKind::VarDecl { pattern, value, .. } = arena.stmt_kind(stmt) else {
             return None;
         };
-        let PatternKind::Ident(sym) = &pattern.kind else {
+        let PatternKind::Ident(sym) = arena.pattern_kind(*pattern) else {
             return None;
         };
-        let value = value.as_ref()?;
-        let ExprKind::Call { callee, .. } = &value.kind else {
+        let value = (*value)?;
+        let ExprKind::Call { callee, .. } = arena.expr_kind(value) else {
             return None;
         };
-        let ExprKind::Ident(callee_sym) = &callee.kind else {
+        let ExprKind::Ident(callee_sym) = arena.expr_kind(*callee) else {
             return None;
         };
         if !FRESH_DICT_BUILTINS.contains(&resolve_sym(*callee_sym).as_str()) {
             return None;
         }
         let is_tensor_dict = matches!(
-            node_type(value.id),
+            node_type(arena.expr_id(value)),
             Type::Dict(_, ref v) if v.is_tensor()
         );
         if !is_tensor_dict {
             return None;
         }
-        Some((*sym, stmt.id, *callee_sym))
+        Some((*sym, arena.stmt_id(stmt), *callee_sym))
     };
 
     let mut candidates: HashMap<Symbol, NodeId> = HashMap::new();
     let mut candidate_callees: HashMap<Symbol, Symbol> = HashMap::new();
-    // sym → index of its owning top-level loop stmt (loop-rebind pool).
     let mut loop_owner: HashMap<Symbol, usize> = HashMap::new();
     let insert = |sym: Symbol,
                       id: NodeId,
@@ -339,8 +312,6 @@ pub(crate) fn collect_sweepable_dict_locals(
                       candidates: &mut HashMap<Symbol, NodeId>,
                       candidate_callees: &mut HashMap<Symbol, Symbol>,
                       loop_owner: &mut HashMap<Symbol, usize>| {
-        // A candidate declared twice (any mix of positions) is a rebind —
-        // drop it outright rather than keeping either binding.
         if candidates.insert(sym, id).is_some() {
             candidates.remove(&sym);
             candidate_callees.remove(&sym);
@@ -352,7 +323,7 @@ pub(crate) fn collect_sweepable_dict_locals(
             }
         }
     };
-    for (ix, stmt) in body.stmts.iter().enumerate() {
+    for (ix, &stmt) in stmts.iter().enumerate() {
         if let Some((sym, id, callee)) = admit(stmt) {
             insert(
                 sym,
@@ -366,11 +337,11 @@ pub(crate) fn collect_sweepable_dict_locals(
             continue;
         }
         let (StmtKind::For { body: loop_body, .. } | StmtKind::While { body: loop_body, .. }) =
-            &stmt.kind
+            arena.stmt_kind(stmt)
         else {
             continue;
         };
-        for inner in &loop_body.stmts {
+        for &inner in arena.stmts(loop_body.stmts) {
             if let Some((sym, id, callee)) = admit(inner) {
                 insert(
                     sym,
@@ -388,7 +359,6 @@ pub(crate) fn collect_sweepable_dict_locals(
         return DictSweepPlan::default();
     }
 
-    // Pass 2: the usage veto walk over the whole body.
     let mut scan = DictLocalScan {
         candidates: &candidates,
         vetoed: HashSet::new(),
@@ -396,28 +366,24 @@ pub(crate) fn collect_sweepable_dict_locals(
         bound_anywhere: HashSet::new(),
         in_lambda: false,
     };
-    for stmt in &body.stmts {
-        scan.visit_stmt(stmt);
+    for &stmt in stmts {
+        scan.visit_stmt(arena, stmt);
     }
     if scan.opaque_block_seen {
         return DictSweepPlan::default();
     }
     let mut vetoed = scan.vetoed;
     let bound_anywhere = scan.bound_anywhere;
-    vetoed.extend(crate::owned_locals::names_in_lowered_blocks(&body.stmts));
+    vetoed.extend(crate::owned_locals::names_in_lowered_blocks(arena, stmts));
 
-    // Loop-rebind pool only: veto on ANY mention outside the owning loop
-    // statement. Even the otherwise-allowed subscript read is unsafe
-    // there — with zero iterations the predeclared slot is still 0 and
-    // `nsl_dict_get_str(0)` is a null dereference.
     for (sym, owner_ix) in &loop_owner {
         if vetoed.contains(sym) {
             continue;
         }
         let mut outside = MentionScan::default();
-        for (ix, stmt) in body.stmts.iter().enumerate() {
+        for (ix, &stmt) in stmts.iter().enumerate() {
             if ix != *owner_ix {
-                outside.visit_stmt(stmt);
+                outside.visit_stmt(arena, stmt);
             }
         }
         if outside.mentioned.contains(sym) {

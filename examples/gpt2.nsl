@@ -27,10 +27,10 @@ const VOCAB = 64
 
 ## Causal multi-head self-attention with GPT-2's fused QKV projection.
 model CausalSelfAttention(d_model: int, n_heads: int, n_layers: int):
-    c_attn_w: Tensor = randn([d_model, 3 * d_model]) * full([1], 0.02)
-    c_attn_b: Tensor = zeros([3 * d_model])
-    c_proj_w: Tensor = randn([d_model, d_model]) * full([1], 0.02 / sqrt(full([1], float(2 * n_layers))).item())
-    c_proj_b: Tensor = zeros([d_model])
+    param c_attn_w: Tensor = randn([d_model, 3 * d_model]) * full([1], 0.02)
+    param c_attn_b: Tensor = zeros([3 * d_model])
+    param c_proj_w: Tensor = randn([d_model, d_model]) * full([1], 0.02 / sqrt(full([1], float(2 * n_layers))).item())
+    param c_proj_b: Tensor = zeros([d_model])
     n_head: int = n_heads
     width: int = d_model
 
@@ -51,10 +51,10 @@ model CausalSelfAttention(d_model: int, n_heads: int, n_layers: int):
 
 ## The position-wise MLP: expand 4x, GELU (GPT-2's tanh form), project back.
 model GPT2MLP(d_model: int, d_ff: int, n_layers: int):
-    c_fc_w: Tensor = randn([d_model, d_ff]) * full([1], 0.02)
-    c_fc_b: Tensor = zeros([d_ff])
-    c_proj_w: Tensor = randn([d_ff, d_model]) * full([1], 0.02 / sqrt(full([1], float(2 * n_layers))).item())
-    c_proj_b: Tensor = zeros([d_model])
+    param c_fc_w: Tensor = randn([d_model, d_ff]) * full([1], 0.02)
+    param c_fc_b: Tensor = zeros([d_ff])
+    param c_proj_w: Tensor = randn([d_ff, d_model]) * full([1], 0.02 / sqrt(full([1], float(2 * n_layers))).item())
+    param c_proj_b: Tensor = zeros([d_model])
 
     fn forward(self, x: Tensor) -> Tensor:
         let h = gelu(x @ self.c_fc_w + self.c_fc_b)
@@ -62,10 +62,10 @@ model GPT2MLP(d_model: int, d_ff: int, n_layers: int):
 
 ## One decoder block, LayerNorm before each sublayer (GPT-2's arrangement).
 model GPT2Block(d_model: int, n_heads: int, d_ff: int, n_layers: int):
-    ln_1: LayerNorm = LayerNorm(d_model)
-    attn: CausalSelfAttention = CausalSelfAttention(d_model, n_heads, n_layers)
-    ln_2: LayerNorm = LayerNorm(d_model)
-    mlp: GPT2MLP = GPT2MLP(d_model, d_ff, n_layers)
+    param ln_1: LayerNorm = LayerNorm(d_model)
+    param attn: CausalSelfAttention = CausalSelfAttention(d_model, n_heads, n_layers)
+    param ln_2: LayerNorm = LayerNorm(d_model)
+    param mlp: GPT2MLP = GPT2MLP(d_model, d_ff, n_layers)
 
     fn forward(self, x: Tensor) -> Tensor:
         let h = x + self.attn.forward(self.ln_1.forward(x))
@@ -73,10 +73,10 @@ model GPT2Block(d_model: int, n_heads: int, d_ff: int, n_layers: int):
 
 ## The full model. The LM head is the token embedding, transposed.
 model GPT2:
-    wte: Tensor = randn([64, 64]) * full([1], 0.02)
-    wpe: Tensor = randn([32, 64]) * full([1], 0.02)
-    h: [GPT2Block; 2] = GPT2Block(64, 4, 256, 2)
-    ln_f: LayerNorm = LayerNorm(64)
+    param wte: Tensor = randn([64, 64]) * full([1], 0.02)
+    param wpe: Tensor = randn([32, 64]) * full([1], 0.02)
+    param h: [GPT2Block; 2] = GPT2Block(64, 4, 256, 2)
+    param ln_f: LayerNorm = LayerNorm(64)
 
     fn forward(self, input_ids: Tensor) -> Tensor:
         let s = input_ids.shape

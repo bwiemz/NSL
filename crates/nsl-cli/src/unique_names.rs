@@ -24,13 +24,16 @@ use std::path::{Path, PathBuf};
 use std::sync::Mutex;
 
 use nsl_ast::block::TrainSection;
-use nsl_ast::decl::{Decorator, FnDef, ImportItems, ModelMember, Param};
-use nsl_ast::expr::{Arg, Expr, ExprKind, FStringPart, SubscriptKind};
-use nsl_ast::pattern::{Pattern, PatternKind};
-use nsl_ast::stmt::{Block, Stmt, StmtKind};
-use nsl_ast::types::{DeviceExpr, TypeExpr, TypeExprKind};
-use nsl_ast::{Module, NodeId, Symbol};
-use nsl_errors::{Diagnostic, Span};
+use nsl_ast::decl::{Decorator, ImportItems, ModelMember};
+use nsl_ast::expr::{Arg, ExprKind, FStringPart, SubscriptKind};
+use nsl_ast::pattern::PatternKind;
+use nsl_ast::stmt::StmtKind;
+use nsl_ast::types::{DeviceExpr, TypeExprKind};
+use nsl_ast::{
+    AstArena, ExprId, Module, NodeId, ParamSlice, PatternId, Span, StmtId, StmtSlice,
+    SubscriptId, Symbol, TypeExprId,
+};
+use nsl_errors::Diagnostic;
 use nsl_lexer::Interner;
 use nsl_semantic::Rewrite;
 use nsl_semantic::scope::{ScopeId, ScopeMap};
@@ -105,14 +108,14 @@ enum Kind {
 }
 
 /// The name a top-level statement defines for the program.
-fn defined_name(stmt: &Stmt) -> Option<(Symbol, Kind)> {
-    match &stmt.kind {
+fn defined_name(arena: &AstArena, stmt_id: StmtId) -> Option<(Symbol, Kind)> {
+    match *arena.stmt_kind(stmt_id) {
         StmtKind::FnDef(d) => Some((d.name, Kind::Function)),
         StmtKind::ModelDef(d) => Some((d.name, Kind::Other)),
         StmtKind::StructDef(d) => Some((d.name, Kind::Other)),
         StmtKind::EnumDef(d) => Some((d.name, Kind::Other)),
         StmtKind::KernelDef(d) => Some((d.name, Kind::Other)),
-        StmtKind::Decorated { stmt, .. } => defined_name(stmt),
+        StmtKind::Decorated { stmt, .. } => defined_name(arena, stmt),
         _ => None,
     }
 }
@@ -145,7 +148,12 @@ pub(crate) fn make_unique(
     for (i, path) in dep_order.iter().enumerate() {
         let stdlib = is_stdlib(path);
         let mut own = HashSet::new();
-        for (name, kind) in parsed[path].0.stmts.iter().filter_map(defined_name) {
+        let arena = &parsed[path].0.arena;
+        for (name, kind) in arena
+            .stmts(parsed[path].0.stmts)
+            .iter()
+            .filter_map(|&s| defined_name(arena, s))
+        {
             if !own.insert(name) {
                 continue;
             }
@@ -186,7 +194,14 @@ pub(crate) fn make_unique(
                 let ImportInfo::From(import) = info else { return None };
                 let source = match &import.items {
                     ImportItems::Named(items) => {
-                        items.iter().rev().find(|i| i.alias.unwrap_or(i.name) == name)?.name
+                        parsed[&order[module]]
+                            .0
+                            .arena
+                            .import_items(*items)
+                            .iter()
+                            .rev()
+                            .find(|i| i.alias.unwrap_or(i.name) == name)?
+                            .name
                     }
                     ImportItems::Glob => name,
                     ImportItems::Module => return None,
@@ -208,10 +223,12 @@ pub(crate) fn make_unique(
                 ImportInfo::Alias { .. } => None,
             })
             .filter_map(|(dep, items)| match items {
-                ImportItems::Named(items) => Some((dep, items)),
+                ImportItems::Named(items) => {
+                    Some((dep, parsed[path].0.arena.import_items(*items).to_vec()))
+                }
                 _ => None,
             })
-            .flat_map(|(dep, items)| items.iter().map(move |item| (dep, item)))
+            .flat_map(|(dep, items)| items.into_iter().map(move |item| (dep, item)))
             .filter(|(_, item)| item.alias.is_some_and(|a| a != item.name))
             .filter_map(|(dep, item)| find(parsed, *index.get(dep)?, item.name))
             .collect();
@@ -219,7 +236,8 @@ pub(crate) fn make_unique(
             continue;
         }
         let mut locals = Renamer::default();
-        locals.block(&mut parsed.get_mut(path).unwrap().0.stmts);
+        let mod_ref = &mut parsed.get_mut(path).unwrap().0;
+        locals.block(&mut mod_ref.arena, mod_ref.stmts);
         must_rename.extend(aliased.into_iter().filter(|(_, f)| locals.bound.contains(f) || is_builtin(*f)));
     }
 
@@ -257,10 +275,14 @@ pub(crate) fn make_unique(
             let Some(&dep) = index.get(dep) else { continue };
             match info {
                 ImportInfo::From(import) => {
-                    let visible: Vec<(Symbol, Symbol)> = match &import.items {
-                        ImportItems::Named(items) => {
-                            items.iter().map(|item| (item.alias.unwrap_or(item.name), item.name)).collect()
-                        }
+                    let visible: Vec<(Symbol, Symbol)> = match import.items {
+                        ImportItems::Named(items) => parsed[path]
+                            .0
+                            .arena
+                            .import_items(items)
+                            .iter()
+                            .map(|item| (item.alias.unwrap_or(item.name), item.name))
+                            .collect(),
                         ImportItems::Glob => defines[dep].iter().map(|n| (*n, *n)).collect(),
                         ImportItems::Module => Vec::new(),
                     };
@@ -293,8 +315,11 @@ pub(crate) fn make_unique(
                     let (ImportInfo::From(import), Some(&dep)) = (info, index.get(dep)) else {
                         return HashMap::new();
                     };
-                    let ImportItems::Named(items) = &import.items else { return HashMap::new() };
-                    items
+                    let ImportItems::Named(items) = import.items else { return HashMap::new() };
+                    parsed[path]
+                        .0
+                        .arena
+                        .import_items(items)
                         .iter()
                         .filter_map(|item| Some((item.name, unique(find(parsed, dep, item.name)?))))
                         .collect()
@@ -308,42 +333,63 @@ pub(crate) fn make_unique(
         let (module, imports) = parsed.get_mut(path).unwrap();
         for ((_, info), sources) in imports.iter_mut().zip(&sources) {
             if let ImportInfo::From(import) = info {
-                rename_items(&mut import.items, sources);
+                rename_items(&mut module.arena, &mut import.items, sources);
             }
         }
         // `imports` holds one entry per import statement, in order.
-        let statements = module.stmts.iter_mut().filter_map(|stmt| match &mut stmt.kind {
-            StmtKind::FromImport(import) => Some(&mut import.items),
-            StmtKind::Import(import)
-                if import.alias.is_some() || !matches!(import.items, ImportItems::Module) =>
-            {
-                Some(&mut import.items)
+        let stmt_ids: Vec<StmtId> = module
+            .arena
+            .stmts(module.stmts)
+            .iter()
+            .copied()
+            .filter(|&stmt_id| match *module.arena.stmt_kind(stmt_id) {
+                StmtKind::FromImport(_) => true,
+                StmtKind::Import(import) => {
+                    import.alias.is_some() || !matches!(import.items, ImportItems::Module)
+                }
+                _ => false,
+            })
+            .collect();
+        for (stmt_id, sources) in stmt_ids.into_iter().zip(&sources) {
+            match *module.arena.stmt_kind(stmt_id) {
+                StmtKind::FromImport(mut imp) => {
+                    rename_items(&mut module.arena, &mut imp.items, sources);
+                    *module.arena.stmt_kind_mut(stmt_id) = StmtKind::FromImport(imp);
+                }
+                StmtKind::Import(mut imp) => {
+                    rename_items(&mut module.arena, &mut imp.items, sources);
+                    *module.arena.stmt_kind_mut(stmt_id) = StmtKind::Import(imp);
+                }
+                _ => {}
             }
-            _ => None,
-        });
-        for (items, sources) in statements.zip(&sources) {
-            rename_items(items, sources);
         }
         if r.names.is_empty() && r.modules.is_empty() {
             continue;
         }
-        for stmt in &mut module.stmts {
-            r.rename_definition(stmt, &mut [], export, interner);
+        let all_stmts = module.arena.stmts(module.stmts).to_vec();
+        for stmt_id in all_stmts {
+            r.rename_definition(&mut module.arena, stmt_id, export, interner);
         }
-        r.block(&mut module.stmts);
+        r.block(&mut module.arena, module.stmts);
         result.written.insert(path.clone(), r.names);
     }
     result
 }
 
 /// Import the unique name under itself; the body no longer uses the alias.
-fn rename_items(items: &mut ImportItems, sources: &HashMap<Symbol, Symbol>) {
-    if let ImportItems::Named(items) = items {
-        for item in items {
+fn rename_items(arena: &mut AstArena, items: &mut ImportItems, sources: &HashMap<Symbol, Symbol>) {
+    if let ImportItems::Named(slice) = items {
+        let mut vec = arena.import_items(*slice).to_vec();
+        let mut changed = false;
+        for item in &mut vec {
             if let Some(unique) = sources.get(&item.name) {
                 item.name = *unique;
                 item.alias = None;
+                changed = true;
             }
+        }
+        if changed {
+            *slice = arena.alloc_import_items(vec);
         }
     }
 }
@@ -363,8 +409,6 @@ struct Renamer {
     /// Expressions that name a function (`f`, `alias.f`), each with the
     /// function it is to name instead.
     retarget: HashMap<NodeId, Symbol>,
-    /// Give every node a new id.
-    renumber: bool,
     /// Expressions the checker asked to have written out, with `forward` and
     /// the text of each [`Rewrite::DictKey`].
     rewrites: HashMap<NodeId, Rewrite>,
@@ -375,21 +419,21 @@ struct Renamer {
 }
 
 /// Make the expression at each id of `retarget` name the function given.
-pub(crate) fn retarget_calls(stmts: &mut [Stmt], retarget: HashMap<NodeId, Symbol>) {
-    Renamer { retarget, ..Renamer::default() }.block(stmts);
+pub(crate) fn retarget_calls(
+    arena: &mut AstArena,
+    stmts: StmtSlice,
+    retarget: HashMap<NodeId, Symbol>,
+) {
+    Renamer { retarget, ..Renamer::default() }.block(arena, stmts);
 }
 
 /// Write out what the checker asked for in `analysis` (see
 /// [`nsl_semantic::Rewrite`]). True if anything was written out, in which case
 /// the module is to be checked again. Only then: a request for an expression
 /// this walk does not reach must not check the module for ever.
-///
-/// `class_values` are the models whose class the program takes as a value. A
-/// call through an expression typed as one of them may be a call of the class,
-/// which has no instance to run `forward` on, so it is left as written and
-/// code generation refuses it.
 pub(crate) fn apply_rewrites(
-    stmts: &mut [Stmt],
+    arena: &mut AstArena,
+    stmts: StmtSlice,
     analysis: &nsl_semantic::AnalysisResult,
     class_values: &HashSet<Symbol>,
     interner: &mut Interner,
@@ -413,55 +457,60 @@ pub(crate) fn apply_rewrites(
         })
         .collect();
     let mut walk = Renamer { rewrites, forward, keys, ..Renamer::default() };
-    walk.block(stmts);
+    walk.block(arena, stmts);
     walk.rewrites.len() < asked
 }
 
 /// `expr` without the parentheses around it.
-fn unwrapped(expr: Expr) -> Expr {
-    match expr.kind {
-        ExprKind::Paren(inner) => unwrapped(*inner),
-        kind => Expr { kind, ..expr },
+fn unwrapped(arena: &AstArena, mut expr: ExprId) -> ExprId {
+    while let ExprKind::Paren(inner) = *arena.expr_kind(expr) {
+        expr = inner;
     }
+    expr
 }
 
 /// The call a pipe stands for (see [`Rewrite::PipeCall`]).
-fn pipe_call(pipe: ExprKind) -> ExprKind {
+fn pipe_call(arena: &mut AstArena, pipe: ExprKind) -> ExprKind {
     let ExprKind::Pipe { left, right } = pipe else { return pipe };
-    let first = Arg { name: None, span: left.span, value: *left };
-    match right.kind {
-        ExprKind::Call { callee, mut args } => {
-            args.insert(0, first);
-            ExprKind::Call { callee, args }
+    let first = Arg { name: None, span: arena.expr_span(left), value: left };
+    match *arena.expr_kind(right) {
+        ExprKind::Call { callee, args } => {
+            let mut new_args = arena.args(args).to_vec();
+            new_args.insert(0, first);
+            let new_slice = arena.alloc_args(new_args);
+            ExprKind::Call { callee, args: new_slice }
         }
-        _ => ExprKind::Call { callee: right, args: vec![first] },
+        _ => {
+            let new_slice = arena.alloc_args([first]);
+            ExprKind::Call { callee: right, args: new_slice }
+        }
     }
 }
 
 /// `object["key"]` for the access `object.key` (see [`Rewrite::DictKey`]).
-fn dict_key(access: ExprKind, key: Option<&String>, span: Span) -> ExprKind {
+fn dict_key(arena: &mut AstArena, access: ExprKind, key: Option<&String>, span: Span) -> ExprKind {
     match (access, key) {
         (ExprKind::MemberAccess { object, .. }, Some(key)) => {
-            let kind = ExprKind::StringLiteral(key.clone());
-            let key = Expr { kind, span, id: NodeId::next() };
-            ExprKind::Subscript { object, index: Box::new(SubscriptKind::Index(key)) }
+            let str_id = arena.intern_str(key);
+            let key_expr = arena.alloc_expr(ExprKind::StringLiteral(str_id), span);
+            let sub = arena.alloc_subscript(SubscriptKind::Index(key_expr));
+            ExprKind::Subscript { object, index: sub }
         }
         (other, _) => other,
     }
 }
 
-/// Give a copy of a declaration node ids of its own: the type checker keys
-/// its results by them.
-pub(crate) fn renumber(stmt: &mut Stmt) {
-    Renamer { renumber: true, ..Renamer::default() }.stmt(stmt);
-}
-
 /// Add to `used` the names `stmt` refers to. `aliases` are the module aliases
 /// of its module.
-pub(crate) fn names_used(stmt: &mut Stmt, aliases: &[Symbol], used: &mut HashSet<Symbol>) {
+pub(crate) fn names_used(
+    arena: &mut AstArena,
+    stmt: StmtId,
+    aliases: &[Symbol],
+    used: &mut HashSet<Symbol>,
+) {
     let modules = aliases.iter().map(|a| (*a, HashMap::new())).collect();
     let mut walker = Renamer { modules, ..Renamer::default() };
-    walker.stmt(stmt);
+    walker.stmt(arena, stmt);
     used.extend(walker.used);
 }
 
@@ -487,40 +536,83 @@ impl Renamer {
         self.scopes.pop();
     }
 
-    /// `export` is the symbols `export` and `name`.
+    /// `export` is the symbols `export` and `name`. Returns `Some((written, unique))`
+    /// if an enclosing `@export` decorator on a renamed `FnDef` should gain `name="..."`.
     fn rename_definition(
         &self,
-        stmt: &mut Stmt,
-        decorators: &mut [Decorator],
+        arena: &mut AstArena,
+        stmt_id: StmtId,
         export: [Symbol; 2],
         interner: &Interner,
-    ) {
-        let name = match &mut stmt.kind {
-            StmtKind::FnDef(d) => &mut d.name,
-            StmtKind::ModelDef(d) => &mut d.name,
-            StmtKind::StructDef(d) => &mut d.name,
-            StmtKind::EnumDef(d) => &mut d.name,
-            StmtKind::KernelDef(d) => &mut d.name,
-            StmtKind::Decorated { stmt, decorators } => {
-                return self.rename_definition(stmt, decorators, export, interner);
+    ) -> Option<Symbol> {
+        match *arena.stmt_kind(stmt_id) {
+            StmtKind::FnDef(mut d) => {
+                let written = d.name;
+                self.type_name(&mut d.name);
+                if d.name != written {
+                    *arena.stmt_kind_mut(stmt_id) = StmtKind::FnDef(d);
+                    return Some(written);
+                }
+                None
             }
-            _ => return,
-        };
-        let written = *name;
-        self.type_name(name);
-        if *name == written || !matches!(stmt.kind, StmtKind::FnDef(_)) {
-            return;
-        }
-        for decorator in decorators.iter_mut().filter(|d| d.name == [export[0]]) {
-            let args = decorator.args.get_or_insert_with(Vec::new);
-            if !args.iter().any(|a| a.name == Some(export[1])) {
-                let value = Expr {
-                    kind: ExprKind::StringLiteral(interner.resolve(written.0).unwrap_or("").to_string()),
-                    span: decorator.span,
-                    id: NodeId::next(),
-                };
-                args.push(Arg { name: Some(export[1]), value, span: decorator.span });
+            StmtKind::ModelDef(mut d) => {
+                let written = d.name;
+                self.type_name(&mut d.name);
+                if d.name != written {
+                    *arena.stmt_kind_mut(stmt_id) = StmtKind::ModelDef(d);
+                }
+                None
             }
+            StmtKind::StructDef(mut d) => {
+                let written = d.name;
+                self.type_name(&mut d.name);
+                if d.name != written {
+                    *arena.stmt_kind_mut(stmt_id) = StmtKind::StructDef(d);
+                }
+                None
+            }
+            StmtKind::EnumDef(mut d) => {
+                let written = d.name;
+                self.type_name(&mut d.name);
+                if d.name != written {
+                    *arena.stmt_kind_mut(stmt_id) = StmtKind::EnumDef(d);
+                }
+                None
+            }
+            StmtKind::KernelDef(mut d) => {
+                let written = d.name;
+                self.type_name(&mut d.name);
+                if d.name != written {
+                    *arena.stmt_kind_mut(stmt_id) = StmtKind::KernelDef(d);
+                }
+                None
+            }
+            StmtKind::Decorated { decorators, stmt } => {
+                let written = self.rename_definition(arena, stmt, export, interner)?;
+                let mut decos: Vec<Decorator> = arena.decorators(decorators).to_vec();
+                let mut changed = false;
+                for decorator in &mut decos {
+                    if arena.symbols(decorator.name) == [export[0]] {
+                        let mut args_vec = decorator
+                            .args
+                            .map(|a| arena.args(a).to_vec())
+                            .unwrap_or_default();
+                        if !args_vec.iter().any(|a| a.name == Some(export[1])) {
+                            let str_id = arena.intern_str(interner.resolve(written.0).unwrap_or(""));
+                            let value = arena.alloc_expr(ExprKind::StringLiteral(str_id), decorator.span);
+                            args_vec.push(Arg { name: Some(export[1]), value, span: decorator.span });
+                            decorator.args = Some(arena.alloc_args(args_vec));
+                            changed = true;
+                        }
+                    }
+                }
+                if changed {
+                    let new_decos = arena.alloc_decorators(decos);
+                    *arena.stmt_kind_mut(stmt_id) = StmtKind::Decorated { decorators: new_decos, stmt };
+                }
+                Some(written)
+            }
+            _ => None,
         }
     }
 
@@ -531,79 +623,79 @@ impl Renamer {
         }
     }
 
-    fn block(&mut self, stmts: &mut [Stmt]) {
-        for stmt in stmts {
-            self.stmt(stmt);
+    fn block(&mut self, arena: &mut AstArena, stmts: StmtSlice) {
+        let ids = arena.stmts(stmts).to_vec();
+        for stmt in ids {
+            self.stmt(arena, stmt);
         }
     }
 
-    fn scoped_block(&mut self, block: &mut Block) {
-        self.scoped(|r| r.block(&mut block.stmts));
+    fn scoped_block(&mut self, arena: &mut AstArena, stmts: StmtSlice) {
+        self.scoped(|r| r.block(arena, stmts));
     }
 
     /// Types and defaults belong to the scope around the function.
-    fn signature(&mut self, params: &mut [Param]) {
-        for param in params {
-            self.opt_type(&mut param.type_ann);
-            self.opt_expr(&mut param.default);
+    fn signature(&mut self, arena: &mut AstArena, params: ParamSlice) {
+        let ps = arena.params(params).to_vec();
+        for param in ps {
+            self.opt_type(arena, param.type_ann);
+            self.opt_expr(arena, param.default);
         }
     }
 
-    fn bind_params(&mut self, params: &[Param]) {
-        for param in params {
+    fn bind_params(&mut self, arena: &AstArena, params: ParamSlice) {
+        for param in arena.params(params) {
             self.bind(param.name);
         }
     }
 
-    fn callable(&mut self, params: &mut [Param], ret: &mut Option<TypeExpr>, body: &mut [Stmt]) {
-        self.signature(params);
-        self.opt_type(ret);
+    fn callable(
+        &mut self,
+        arena: &mut AstArena,
+        params: ParamSlice,
+        ret: Option<TypeExprId>,
+        body: StmtSlice,
+    ) {
+        self.signature(arena, params);
+        self.opt_type(arena, ret);
         self.scoped(|r| {
-            r.bind_params(params);
-            r.block(body);
+            r.bind_params(arena, params);
+            r.block(arena, body);
         });
     }
 
-    fn function(&mut self, f: &mut FnDef) {
-        self.callable(&mut f.params, &mut f.return_type, &mut f.body.stmts);
+    fn function(&mut self, arena: &mut AstArena, f: nsl_ast::decl::FnDef) {
+        self.callable(arena, f.params, f.return_type, f.body.stmts);
     }
 
-    fn fresh_id(&self, id: &mut NodeId) {
-        if self.renumber {
-            *id = NodeId::next();
-        }
-    }
-
-    fn stmt(&mut self, stmt: &mut Stmt) {
-        self.fresh_id(&mut stmt.id);
-        match &mut stmt.kind {
+    fn stmt(&mut self, arena: &mut AstArena, stmt_id: StmtId) {
+        match *arena.stmt_kind(stmt_id) {
             StmtKind::VarDecl { pattern, type_ann, value, .. } => {
-                self.opt_type(type_ann);
-                self.opt_expr(value);
-                self.pattern(pattern);
+                self.opt_type(arena, type_ann);
+                self.opt_expr(arena, value);
+                self.pattern(arena, pattern);
             }
             StmtKind::FnDef(f) => {
                 // A function inside a function is a local name.
                 if self.scopes.len() > 1 {
                     self.bind(f.name);
                 }
-                self.function(f);
+                self.function(arena, f);
             }
             StmtKind::ModelDef(m) => {
-                self.signature(&mut m.params);
+                self.signature(arena, m.params);
                 self.scoped(|r| {
-                    r.bind_params(&m.params);
-                    for member in &mut m.members {
+                    r.bind_params(arena, m.params);
+                    let members = arena.model_members(m.members).to_vec();
+                    for member in members {
                         if let ModelMember::LayerDecl { type_ann, init, .. } = member {
-                            r.type_expr(type_ann);
-                            r.opt_expr(init);
+                            r.type_expr(arena, type_ann);
+                            r.opt_expr(arena, init);
                         }
                     }
                 });
-                // A method sees the fields by their bare names, as the type
-                // checker resolves them, and not the constructor parameters.
-                let fields: Vec<Symbol> = m
-                    .members
+                let fields: Vec<Symbol> = arena
+                    .model_members(m.members)
                     .iter()
                     .filter_map(|member| match member {
                         ModelMember::LayerDecl { name, .. } => Some(*name),
@@ -612,275 +704,365 @@ impl Renamer {
                     .collect();
                 self.scoped(|r| {
                     fields.iter().for_each(|f| r.bind(*f));
-                    for member in &mut m.members {
+                    let members = arena.model_members(m.members).to_vec();
+                    for member in members {
                         if let ModelMember::Method(f, _) = member {
-                            r.function(f);
+                            r.function(arena, f);
                         }
                     }
                 });
             }
             StmtKind::StructDef(s) => {
-                for field in &mut s.fields {
-                    self.type_expr(&mut field.type_ann);
-                    self.opt_expr(&mut field.default);
+                let fields = arena.struct_fields(s.fields).to_vec();
+                for field in fields {
+                    self.type_expr(arena, field.type_ann);
+                    self.opt_expr(arena, field.default);
                 }
             }
             StmtKind::EnumDef(e) => {
-                for variant in &mut e.variants {
-                    variant.fields.iter_mut().for_each(|t| self.type_expr(t));
-                    self.opt_expr(&mut variant.value);
+                let variants = arena.enum_variants(e.variants).to_vec();
+                for variant in variants {
+                    let tys = arena.types(variant.fields).to_vec();
+                    for t in tys {
+                        self.type_expr(arena, t);
+                    }
+                    self.opt_expr(arena, variant.value);
                 }
             }
             StmtKind::If { condition, then_block, elif_clauses, else_block } => {
-                self.expr(condition);
-                self.scoped_block(then_block);
-                for (condition, block) in elif_clauses {
-                    self.expr(condition);
-                    self.scoped_block(block);
+                self.expr(arena, condition);
+                self.scoped_block(arena, then_block.stmts);
+                let elifs = arena.elifs(elif_clauses).to_vec();
+                for (cond, block) in elifs {
+                    self.expr(arena, cond);
+                    self.scoped_block(arena, block.stmts);
                 }
                 if let Some(block) = else_block {
-                    self.scoped_block(block);
+                    self.scoped_block(arena, block.stmts);
                 }
             }
             StmtKind::For { pattern, iterable, body } => {
-                self.expr(iterable);
+                self.expr(arena, iterable);
                 self.scoped(|r| {
-                    r.pattern(pattern);
-                    r.block(&mut body.stmts);
+                    r.pattern(arena, pattern);
+                    r.block(arena, body.stmts);
                 });
             }
             StmtKind::While { condition, body } => {
-                self.expr(condition);
-                self.scoped_block(body);
+                self.expr(arena, condition);
+                self.scoped_block(arena, body.stmts);
             }
             StmtKind::WhileLet { pattern, expr, body } => {
-                self.expr(expr);
+                self.expr(arena, expr);
                 self.scoped(|r| {
-                    r.pattern(pattern);
-                    r.block(&mut body.stmts);
+                    r.pattern(arena, pattern);
+                    r.block(arena, body.stmts);
                 });
             }
             StmtKind::Match { subject, arms } => {
-                self.expr(subject);
-                for arm in arms {
+                self.expr(arena, subject);
+                let arms_vec = arena.match_arms(arms).to_vec();
+                for arm in arms_vec {
                     self.scoped(|r| {
-                        r.pattern(&mut arm.pattern);
-                        r.opt_expr(&mut arm.guard);
-                        r.block(&mut arm.body.stmts);
+                        r.pattern(arena, arm.pattern);
+                        r.opt_expr(arena, arm.guard);
+                        r.block(arena, arm.body.stmts);
                     });
                 }
             }
-            StmtKind::Return(value) => self.opt_expr(value),
+            StmtKind::Return(value) => self.opt_expr(arena, value),
             StmtKind::Assign { target, value, .. } => {
-                self.expr(target);
-                self.expr(value);
+                self.expr(arena, target);
+                self.expr(arena, value);
             }
-            StmtKind::Expr(e) => self.expr(e),
-            // Most decorator arguments are settings (`mode=fused`), which
-            // name no definition and are left as they are; some name a model
-            // (`@wrga(adapter=GatedLoRA)`).
+            StmtKind::Expr(e) => self.expr(arena, e),
             StmtKind::Decorated { decorators, stmt } => {
-                for decorator in decorators.iter_mut() {
-                    for arg in decorator.args.iter_mut().flatten() {
-                        self.expr(&mut arg.value);
+                let decos = arena.decorators(decorators).to_vec();
+                for decorator in decos {
+                    if let Some(args) = decorator.args {
+                        self.args(arena, args);
                     }
                 }
-                self.stmt(stmt);
+                self.stmt(arena, stmt);
             }
             StmtKind::TrainBlock(t) => {
-                self.args(&mut t.config);
-                self.train_sections(&mut t.sections);
+                self.args(arena, t.config);
+                self.train_sections(arena, t.sections);
             }
             StmtKind::DistillBlock(d) => {
-                self.args(&mut d.config);
-                self.train_sections(&mut d.sections);
-                self.args(&mut d.loss);
+                self.args(arena, d.config);
+                self.train_sections(arena, d.sections);
+                self.args(arena, d.loss);
             }
             StmtKind::GradBlock(g) => {
-                self.expr(&mut g.targets);
-                self.scoped_block(&mut g.body);
-                if let Some(outputs) = &mut g.outputs {
-                    self.pattern(outputs);
+                self.expr(arena, g.targets);
+                self.scoped_block(arena, g.body.stmts);
+                if let Some(outputs) = g.outputs {
+                    self.pattern(arena, outputs);
                 }
             }
             StmtKind::QuantBlock(q) => self.bind(q.name),
-            StmtKind::KernelDef(k) => self.callable(&mut k.params, &mut k.return_type, &mut k.body.stmts),
+            StmtKind::KernelDef(k) => self.callable(arena, k.params, k.return_type, k.body.stmts),
             StmtKind::DatasetDef(d) => {
-                self.expr(&mut d.source);
-                d.body.iter_mut().for_each(|entry| self.expr(&mut entry.value));
+                self.expr(arena, d.source);
+                let kvs = arena.kvs(d.body).to_vec();
+                for entry in kvs {
+                    self.expr(arena, entry.value);
+                }
             }
             StmtKind::DatatypeDef(d) => {
-                for m in &mut d.methods {
-                    self.callable(&mut m.params, &mut m.return_type, &mut m.body);
+                let methods = arena.datatype_methods(d.methods).to_vec();
+                for m in methods {
+                    self.callable(arena, m.params, m.return_type, m.body);
                 }
             }
             StmtKind::ServeBlock(s) => {
-                let entries = s.config.iter_mut().chain(s.sub_blocks.iter_mut().flat_map(|b| &mut b.entries));
-                for entry in entries {
-                    self.opt_type(&mut entry.type_ann);
-                    self.expr(&mut entry.value);
+                let cfgs = arena.serve_configs(s.config).to_vec();
+                for entry in cfgs {
+                    self.opt_type(arena, entry.type_ann);
+                    self.expr(arena, entry.value);
                 }
-                for e in &mut s.endpoints {
-                    self.callable(&mut e.params, &mut e.return_type, &mut e.body.stmts);
+                let sbs = arena.serve_sub_blocks(s.sub_blocks).to_vec();
+                for sb in sbs {
+                    let entries = arena.serve_configs(sb.entries).to_vec();
+                    for entry in entries {
+                        self.opt_type(arena, entry.type_ann);
+                        self.expr(arena, entry.value);
+                    }
                 }
+                let eps = arena.endpoints(s.endpoints).to_vec();
+                for e in eps {
+                    self.callable(arena, e.params, e.return_type, e.body.stmts);
+                }
+            }
+            StmtKind::Fail(expr) => self.expr(arena, expr),
+            StmtKind::Provide { providers, body } => {
+                let provs = arena.providers(providers).to_vec();
+                for p in provs {
+                    let args = arena.args(p.args).to_vec();
+                    for a in args {
+                        self.expr(arena, a.value);
+                    }
+                }
+                self.block(arena, body.stmts);
+            }
+            StmtKind::WithGrad { body, .. } => {
+                self.block(arena, body.stmts);
             }
             StmtKind::Break | StmtKind::Continue | StmtKind::Import(_) | StmtKind::FromImport(_) => {}
         }
     }
 
-    fn train_sections(&mut self, sections: &mut [TrainSection]) {
-        for section in sections {
+    fn train_sections(&mut self, arena: &mut AstArena, sections: nsl_ast::TrainSectionSlice) {
+        let secs = arena.train_sections(sections).to_vec();
+        for section in secs {
             match section {
-                // `source = ...`: the left side is a setting.
                 TrainSection::Data(stmts) => {
-                    for stmt in stmts {
-                        match &mut stmt.kind {
-                            StmtKind::Assign { value, .. } => self.expr(value),
-                            _ => self.stmt(stmt),
+                    let ids = arena.stmts(stmts).to_vec();
+                    for stmt in ids {
+                        match *arena.stmt_kind(stmt) {
+                            StmtKind::Assign { value, .. } => self.expr(arena, value),
+                            _ => self.stmt(arena, stmt),
                         }
                     }
                 }
-                // `SGD(...)` names an optimizer, not a definition.
                 TrainSection::Optimizer(e) | TrainSection::Scheduler(e) | TrainSection::Distribute(e) => {
-                    match &mut e.kind {
-                        ExprKind::Call { args, .. } => self.args(args),
-                        _ => self.expr(e),
+                    match *arena.expr_kind(e) {
+                        ExprKind::Call { args, .. } => self.args(arena, args),
+                        _ => self.expr(arena, e),
                     }
                 }
                 TrainSection::Step { param, body } | TrainSection::Eval { param, body } => {
                     self.scoped(|r| {
-                        r.bind(*param);
-                        r.block(&mut body.stmts);
+                        r.bind(param);
+                        r.block(arena, body.stmts);
                     });
                 }
                 TrainSection::Callbacks(callbacks) => {
-                    for c in callbacks {
-                        self.callable(&mut c.params, &mut None, &mut c.body.stmts);
+                    let cbs = arena.callbacks(callbacks).to_vec();
+                    for c in cbs {
+                        self.callable(arena, c.params, None, c.body.stmts);
                     }
                 }
-                TrainSection::Stmt(stmt) => self.stmt(stmt),
+                TrainSection::Stmt(stmt) => self.stmt(arena, stmt),
             }
         }
     }
 
-    fn pattern(&mut self, pattern: &mut Pattern) {
-        self.fresh_id(&mut pattern.id);
-        match &mut pattern.kind {
-            PatternKind::Ident(name) | PatternKind::Rest(Some(name)) => self.bind(*name),
-            PatternKind::Literal(e) => self.expr(e),
+    fn pattern(&mut self, arena: &mut AstArena, pid: PatternId) {
+        match *arena.pattern_kind(pid) {
+            PatternKind::Ident(name) | PatternKind::Rest(Some(name)) => self.bind(name),
+            PatternKind::Literal(e) => self.expr(arena, e),
             PatternKind::Tuple(ps) | PatternKind::List(ps) | PatternKind::Or(ps) => {
-                ps.iter_mut().for_each(|p| self.pattern(p));
+                let ids = arena.patterns(ps).to_vec();
+                for p in ids {
+                    self.pattern(arena, p);
+                }
             }
             PatternKind::Constructor { path, args } => {
-                match path.as_mut_slice() {
+                let mut syms = arena.symbols(path).to_vec();
+                let mut changed = false;
+                match syms.as_mut_slice() {
                     [module, name, ..] if self.modules.contains_key(module) => {
-                        if let Some(unique) = self.modules[module].get(name) {
-                            *name = *unique;
+                        if let Some(&unique) = self.modules[module].get(name) {
+                            *name = unique;
+                            changed = true;
                         }
                     }
-                    [name, ..] => self.type_name(name),
+                    [name, ..] => {
+                        let old = *name;
+                        self.type_name(name);
+                        changed = *name != old;
+                    }
                     [] => {}
                 }
-                args.iter_mut().for_each(|p| self.pattern(p));
+                if changed {
+                    let new_path = arena.alloc_symbols(syms);
+                    *arena.pattern_kind_mut(pid) = PatternKind::Constructor { path: new_path, args };
+                }
+                let arg_ids = arena.patterns(args).to_vec();
+                for p in arg_ids {
+                    self.pattern(arena, p);
+                }
             }
             PatternKind::Wildcard | PatternKind::Rest(None) => {}
         }
     }
 
-    fn args(&mut self, args: &mut [Arg]) {
-        args.iter_mut().for_each(|arg| self.expr(&mut arg.value));
+    fn args(&mut self, arena: &mut AstArena, args: nsl_ast::ArgSlice) {
+        let vec = arena.args(args).to_vec();
+        for arg in vec {
+            self.expr(arena, arg.value);
+        }
     }
 
-    fn opt_expr(&mut self, e: &mut Option<Expr>) {
+    fn opt_expr(&mut self, arena: &mut AstArena, e: Option<ExprId>) {
         if let Some(e) = e {
-            self.expr(e);
+            self.expr(arena, e);
         }
     }
 
-    fn expr(&mut self, e: &mut Expr) {
-        if let Some(function) = self.retarget.get(&e.id)
-            && let ExprKind::Ident(name) | ExprKind::MemberAccess { member: name, .. } = &mut e.kind
-        {
-            *name = *function;
+    fn expr(&mut self, arena: &mut AstArena, eid: ExprId) {
+        let node_id = arena.expr_id(eid);
+        if let Some(&function) = self.retarget.get(&node_id) {
+            match *arena.expr_kind(eid) {
+                ExprKind::Ident(_) => {
+                    *arena.expr_kind_mut(eid) = ExprKind::Ident(function);
+                }
+                ExprKind::MemberAccess { object, .. } => {
+                    *arena.expr_kind_mut(eid) = ExprKind::MemberAccess { object, member: function };
+                }
+                _ => {}
+            }
         }
-        let asked = self.rewrites.remove(&e.id);
-        self.fresh_id(&mut e.id);
-        match &mut e.kind {
-            ExprKind::Ident(name) => {
-                if !self.is_local(*name) {
-                    self.type_name(name);
-                    self.used.insert(*name);
+        let asked = self.rewrites.remove(&node_id);
+        match *arena.expr_kind(eid) {
+            ExprKind::Ident(mut name) => {
+                if !self.is_local(name) {
+                    let old = name;
+                    self.type_name(&mut name);
+                    if name != old {
+                        *arena.expr_kind_mut(eid) = ExprKind::Ident(name);
+                    }
+                    self.used.insert(name);
                 }
             }
-            ExprKind::MemberAccess { object, member } => {
-                if let ExprKind::Ident(module) = &object.kind
-                    && !self.is_local(*module)
-                    && let Some(members) = self.modules.get(module)
+            ExprKind::MemberAccess { object, mut member } => {
+                if let ExprKind::Ident(module) = *arena.expr_kind(object)
+                    && !self.is_local(module)
+                    && let Some(members) = self.modules.get(&module)
                 {
-                    if let Some(unique) = members.get(member) {
-                        *member = *unique;
+                    if let Some(&unique) = members.get(&member) {
+                        member = unique;
+                        *arena.expr_kind_mut(eid) = ExprKind::MemberAccess { object, member };
                     }
-                    self.used.insert(*member);
-                    self.fresh_id(&mut object.id);
+                    self.used.insert(member);
                 } else {
-                    self.expr(object);
+                    self.expr(arena, object);
                 }
             }
             ExprKind::FString(parts) => {
-                for part in parts {
+                let vec = arena.fstring_parts(parts).to_vec();
+                for part in vec {
                     match part {
                         FStringPart::Text(_) | FStringPart::Spec(_) => {}
-                        FStringPart::Expr(e) => self.expr(e),
+                        FStringPart::Expr(e) => self.expr(arena, e),
                     }
                 }
             }
             ExprKind::ListLiteral(items) | ExprKind::TupleLiteral(items) => {
-                items.iter_mut().for_each(|e| self.expr(e));
+                let vec = arena.exprs(items).to_vec();
+                for e in vec {
+                    self.expr(arena, e);
+                }
             }
             ExprKind::DictLiteral(entries) => {
-                for (key, value) in entries {
-                    self.expr(key);
-                    self.expr(value);
+                let vec = arena.pair_exprs(entries).to_vec();
+                for (key, value) in vec {
+                    self.expr(arena, key);
+                    self.expr(arena, value);
                 }
             }
             ExprKind::BinaryOp { left, right, .. } | ExprKind::Pipe { left, right } => {
-                self.expr(left);
-                self.expr(right);
+                self.expr(arena, left);
+                self.expr(arena, right);
             }
-            ExprKind::UnaryOp { operand: e, .. } | ExprKind::Paren(e) => self.expr(e),
+            ExprKind::UnaryOp { operand: e, .. } | ExprKind::Paren(e) => self.expr(arena, e),
             ExprKind::Subscript { object, index } => {
-                self.expr(object);
-                self.subscript(index);
+                self.expr(arena, object);
+                self.subscript(arena, index);
             }
             ExprKind::Call { callee, args } => {
-                self.expr(callee);
-                self.args(args);
+                self.expr(arena, callee);
+                self.args(arena, args);
             }
             ExprKind::Lambda { params, body } => {
-                params.iter_mut().for_each(|p| self.opt_type(&mut p.type_ann));
+                let lps = arena.lambda_params(params).to_vec();
+                for p in &lps {
+                    self.opt_type(arena, p.type_ann);
+                }
                 self.scoped(|r| {
-                    params.iter().for_each(|p| r.bind(p.name));
-                    r.expr(body);
+                    lps.iter().for_each(|p| r.bind(p.name));
+                    r.expr(arena, body);
                 });
             }
-            ExprKind::BlockExpr(block) => self.scoped_block(block),
-            ExprKind::ListComp { element, generators } => self.scoped(|r| {
-                for g in generators {
-                    r.expr(&mut g.iterable);
-                    r.pattern(&mut g.pattern);
-                    g.conditions.iter_mut().for_each(|e| r.expr(e));
-                }
-                r.expr(element);
-            }),
+            ExprKind::BlockExpr(block) => self.scoped_block(arena, block.stmts),
+            ExprKind::ListComp { element, generators } => {
+                let gens = arena.comp_gens(generators).to_vec();
+                self.scoped(|r| {
+                    for g in gens {
+                        r.expr(arena, g.iterable);
+                        r.pattern(arena, g.pattern);
+                        let conds = arena.exprs(g.conditions).to_vec();
+                        for e in conds {
+                            r.expr(arena, e);
+                        }
+                    }
+                    r.expr(arena, element);
+                });
+            }
             ExprKind::IfExpr { condition, then_expr, else_expr } => {
-                self.expr(condition);
-                self.expr(then_expr);
-                self.expr(else_expr);
+                self.expr(arena, condition);
+                self.expr(arena, then_expr);
+                self.expr(arena, else_expr);
             }
             ExprKind::Range { start, end, .. } => {
                 for e in [start, end].into_iter().flatten() {
-                    self.expr(e);
+                    self.expr(arena, e);
                 }
+            }
+            ExprKind::TryPropagate(inner) => self.expr(arena, inner),
+            ExprKind::Catch { expr: inner, arms } => {
+                self.expr(arena, inner);
+                let arms = arena.catch_arms(arms).to_vec();
+                for arm in arms {
+                    self.pattern(arena, arm.pattern);
+                    self.expr(arena, arm.body);
+                }
+            }
+            ExprKind::Coalesce { lhs, rhs } => {
+                self.expr(arena, lhs);
+                self.expr(arena, rhs);
             }
             ExprKind::IntLiteral(_)
             | ExprKind::FloatLiteral(_)
@@ -891,59 +1073,96 @@ impl Renamer {
             | ExprKind::Error => {}
         }
         if let Some(rewrite) = asked {
-            let span = e.span;
-            let inner = std::mem::replace(e, Expr { kind: ExprKind::NoneLiteral, span, id: NodeId::next() });
-            e.kind = match (rewrite, self.forward) {
+            let span = arena.expr_span(eid);
+            let inner_kind = *arena.expr_kind(eid);
+            let new_kind = match (rewrite, self.forward) {
                 (Rewrite::CallForward, Some(member)) => {
-                    ExprKind::MemberAccess { object: Box::new(unwrapped(inner)), member }
+                    let inner_id = arena.alloc_expr(inner_kind, span);
+                    let obj = unwrapped(arena, inner_id);
+                    ExprKind::MemberAccess { object: obj, member }
                 }
-                (Rewrite::CallForward, None) => inner.kind,
-                (Rewrite::ListOfOne, _) => ExprKind::ListLiteral(vec![inner]),
-                (Rewrite::PipeCall, _) => pipe_call(inner.kind),
-                (Rewrite::CallValue, _) => ExprKind::Paren(Box::new(inner)),
-                (Rewrite::DictKey(key), _) => dict_key(inner.kind, self.keys.get(&key), span),
+                (Rewrite::CallForward, None) => inner_kind,
+                (Rewrite::ListOfOne, _) => {
+                    let inner_id = arena.alloc_expr(inner_kind, span);
+                    let slice = arena.alloc_exprs([inner_id]);
+                    ExprKind::ListLiteral(slice)
+                }
+                (Rewrite::PipeCall, _) => pipe_call(arena, inner_kind),
+                (Rewrite::CallValue, _) => {
+                    let inner_id = arena.alloc_expr(inner_kind, span);
+                    ExprKind::Paren(inner_id)
+                }
+                (Rewrite::DictKey(key), _) => dict_key(arena, inner_kind, self.keys.get(&key), span),
             };
+            *arena.expr_kind_mut(eid) = new_kind;
         }
     }
 
-    fn subscript(&mut self, index: &mut SubscriptKind) {
-        match index {
-            SubscriptKind::Index(e) => self.expr(e),
+    fn subscript(&mut self, arena: &mut AstArena, sub_id: SubscriptId) {
+        match *arena.subscript(sub_id) {
+            SubscriptKind::Index(e) => self.expr(arena, e),
             SubscriptKind::Slice { lower, upper, step } => {
                 for e in [lower, upper, step] {
-                    self.opt_expr(e);
+                    self.opt_expr(arena, e);
                 }
             }
-            SubscriptKind::MultiDim(parts) => parts.iter_mut().for_each(|p| self.subscript(p)),
+            SubscriptKind::MultiDim(parts) => {
+                let ps = arena.subscript_slice(parts).to_vec();
+                for p in ps {
+                    self.subscript(arena, p);
+                }
+            }
         }
     }
 
-    fn opt_type(&mut self, t: &mut Option<TypeExpr>) {
+    fn opt_type(&mut self, arena: &mut AstArena, t: Option<TypeExprId>) {
         if let Some(t) = t {
-            self.type_expr(t);
+            self.type_expr(arena, t);
         }
     }
 
-    fn type_expr(&mut self, t: &mut TypeExpr) {
-        self.fresh_id(&mut t.id);
-        match &mut t.kind {
-            TypeExprKind::Named(name) => self.type_name(name),
-            TypeExprKind::Generic { name, args } => {
-                self.type_name(name);
-                args.iter_mut().for_each(|t| self.type_expr(t));
+    fn type_expr(&mut self, arena: &mut AstArena, tid: TypeExprId) {
+        match *arena.type_kind(tid) {
+            TypeExprKind::Named(mut name) => {
+                let old = name;
+                self.type_name(&mut name);
+                if name != old {
+                    *arena.type_kind_mut(tid) = TypeExprKind::Named(name);
+                }
+            }
+            TypeExprKind::Generic { mut name, args } => {
+                let old = name;
+                self.type_name(&mut name);
+                if name != old {
+                    *arena.type_kind_mut(tid) = TypeExprKind::Generic { name, args };
+                }
+                let tys = arena.types(args).to_vec();
+                for t in tys {
+                    self.type_expr(arena, t);
+                }
             }
             TypeExprKind::Tensor { device, .. } => {
                 if let Some(DeviceExpr::Cuda(Some(e)) | DeviceExpr::Rocm(Some(e))) = device {
-                    self.expr(e);
+                    self.expr(arena, e);
                 }
             }
             TypeExprKind::Function { params, ret } => {
-                params.iter_mut().for_each(|t| self.type_expr(t));
-                self.type_expr(ret);
+                let ps = arena.types(params).to_vec();
+                for t in ps {
+                    self.type_expr(arena, t);
+                }
+                self.type_expr(arena, ret);
             }
-            TypeExprKind::Tuple(items) => items.iter_mut().for_each(|t| self.type_expr(t)),
-            TypeExprKind::FixedArray { element_type: t, .. } | TypeExprKind::Borrow(t) => self.type_expr(t),
-            TypeExprKind::Param { .. } | TypeExprKind::Buffer { .. } | TypeExprKind::Wildcard => {}
+            TypeExprKind::Tuple(items) => {
+                let ts = arena.types(items).to_vec();
+                for t in ts {
+                    self.type_expr(arena, t);
+                }
+            }
+            TypeExprKind::FixedArray { element_type: t, .. } | TypeExprKind::Borrow(t) => {
+                self.type_expr(arena, t);
+            }
+            TypeExprKind::Wildcard => {}
         }
     }
 }

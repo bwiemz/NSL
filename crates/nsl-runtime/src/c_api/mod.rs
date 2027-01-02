@@ -1528,7 +1528,6 @@ fn _gap_i_compile_note(model_ptr: i64) -> i64 {
 // ---------------------------------------------------------------------------
 
 /// Load weights from a safetensors file.
-#[cfg(feature = "interop")]
 fn load_safetensors_weights(path: &str) -> Result<(HashMap<String, i64>, Vec<i64>), String> {
     let data = std::fs::read(path)
         .map_err(|e| format!("failed to read '{path}': {e}"))?;
@@ -1600,7 +1599,6 @@ fn load_safetensors_weights(path: &str) -> Result<(HashMap<String, i64>, Vec<i64
 /// Refuse-loudly: an unsupported dtype returns `Err` naming the dtype and the
 /// supported list instead of silently producing a zero-filled tensor (which
 /// corrupted model loads — the caller mapped the zeros into model weights).
-#[cfg(feature = "interop")]
 fn convert_weight_to_f32(
     dtype: safetensors::Dtype,
     data: &[u8],
@@ -1658,11 +1656,7 @@ fn convert_weight_to_f32(
     }
 }
 
-/// Fallback when interop feature is not enabled — cannot load safetensors.
-#[cfg(not(feature = "interop"))]
-fn load_safetensors_weights(path: &str) -> Result<(HashMap<String, i64>, Vec<i64>), String> {
-    Err(format!("safetensors loading requires --features interop (path: '{path}')"))
-}
+
 
 /// Public wrapper for `desc_to_nsl_tensor` — used by disaggregated workers
 /// to convert model forward outputs back to NslTensor pointers.
@@ -2759,7 +2753,6 @@ mod tests {
 
     /// Write a temp .safetensors with one supported F32 tensor and one
     /// unsupported U8 tensor; return the temp file handle (unique path).
-    #[cfg(feature = "interop")]
     fn write_temp_safetensors_with_u8_tensor() -> tempfile::NamedTempFile {
         use std::io::Write;
 
@@ -2789,7 +2782,6 @@ mod tests {
         tmp
     }
 
-    #[cfg(feature = "interop")]
     #[test]
     fn convert_weight_to_f32_unsupported_dtype_errors() {
         let err = convert_weight_to_f32(safetensors::Dtype::U8, &[1u8, 2, 3], 3).unwrap_err();
@@ -2802,7 +2794,6 @@ mod tests {
         }
     }
 
-    #[cfg(feature = "interop")]
     #[test]
     fn load_safetensors_weights_unsupported_dtype_names_tensor() {
         let tmp = write_temp_safetensors_with_u8_tensor();
@@ -2819,7 +2810,6 @@ mod tests {
         }
     }
 
-    #[cfg(feature = "interop")]
     #[test]
     fn nsl_model_create_unsupported_dtype_sets_error_and_returns_zero() {
         let tmp = write_temp_safetensors_with_u8_tensor();
@@ -2843,7 +2833,6 @@ mod tests {
 
     /// I32/I64 checkpoints load via the C-API path (parity with the NSL builtin
     /// safetensors loader, which already supported them).
-    #[cfg(feature = "interop")]
     #[test]
     fn convert_weight_to_f32_supports_i32_i64() {
         let i32_bytes = (-3i32).to_le_bytes();
@@ -2863,7 +2852,6 @@ mod tests {
 
     /// An integer f32 cannot hold fails the load, naming the tensor; it used
     /// to be rounded to a neighbouring one.
-    #[cfg(feature = "interop")]
     #[test]
     fn load_safetensors_weights_refuses_an_integer_f32_cannot_hold() {
         use std::io::Write;
@@ -2901,7 +2889,6 @@ mod tests {
     /// (they are not yet owned by any NslModel). Calling twice would abort on a
     /// double-free if the cleanup were wrong, so a clean second failure pins the
     /// no-leak / no-double-free error path.
-    #[cfg(feature = "interop")]
     #[test]
     fn load_safetensors_weights_error_path_is_clean_and_repeatable() {
         let tmp = write_temp_safetensors_with_u8_tensor();

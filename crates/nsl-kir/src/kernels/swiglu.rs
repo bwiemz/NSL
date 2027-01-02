@@ -51,7 +51,7 @@ use super::elementwise::{ELEMENTWISE_BLOCK, f32_op2, sigmoid_of, srcad_silu_tail
 use super::storage::{Storage, variant_name};
 use crate::kernel_ir::{
     AddressSpace, CmpOp, ConstValue, KernelIR, KirBuilder, KirConst, KirEdge, KirOp, KirTerminator,
-    KirType, VarId,
+    KirType, ShuffleMode, SmemLayout, SmemRegion, VarId,
 };
 
 /// Which kernel of the family.
@@ -201,6 +201,17 @@ impl SwigluKernel {
     /// The kernel as KIR.
     pub fn build(&self) -> KernelIR {
         build(self)
+    }
+
+    pub fn amax_name(&self) -> String {
+        format!("{}_amax", self.name())
+    }
+
+    /// Build `SwiGLU` fused with per-output `atomicMax` absmax reduction
+    /// (`out_amax_0`, and `out_amax_1` for `Backward`). Pre-zeroed `out_amax`
+    /// words required.
+    pub fn build_with_amax(&self) -> KernelIR {
+        build_with_amax(self)
     }
 
     /// The kernel lowered to a NUL-terminated PTX module.
@@ -420,6 +431,243 @@ fn build(k: &SwigluKernel) -> KernelIR {
     b.finalize()
 }
 
+fn build_with_amax(k: &SwigluKernel) -> KernelIR {
+    use AddressSpace::{Global, Shared};
+    use KirType::{Ptr, U32, U64};
+    let op = k.op;
+    let mut b = KirBuilder::new(&k.amax_name());
+    let ins: Vec<VarId> = op
+        .inputs()
+        .iter()
+        .zip(k.inputs())
+        .map(|(name, s)| b.add_param(name, s.ptr(), Global))
+        .collect();
+    let outs: Vec<VarId> = op
+        .outputs()
+        .iter()
+        .map(|name| b.add_param(name, k.out.ptr(), Global))
+        .collect();
+    let amax_ptrs: Vec<VarId> = (0..outs.len())
+        .map(|o| b.add_param(&format!("amax_{o}"), Ptr(Box::new(U32), Global), Global))
+        .collect();
+    let n = b.add_param("n", U64, Global);
+
+    b.set_smem_layout(SmemLayout {
+        regions: vec![SmemRegion {
+            name: "swarp".to_string(),
+            bytes: (outs.len() as u32) * 8 * 4,
+            align: 4,
+            elem: U32,
+        }],
+        dynamic: false,
+    });
+
+    let entry = b.new_block();
+    let loop_bb = b.new_block();
+    let body = b.new_block();
+    let red = b.new_block();
+    let put = b.new_block();
+    let sync = b.new_block();
+    let t0 = b.new_block();
+    let exit = b.new_block();
+
+    let loop_i = b.add_block_param(loop_bb, U64);
+    let loop_accs: Vec<VarId> = (0..outs.len()).map(|_| b.add_block_param(loop_bb, U32)).collect();
+    let red_accs: Vec<VarId> = (0..outs.len()).map(|_| b.add_block_param(red, U32)).collect();
+
+    b.set_block(entry);
+    let tid32 = b.new_typed_var(U32);
+    b.emit(KirOp::ThreadId(tid32, 0));
+    let gid32 = b.new_typed_var(U32);
+    b.emit(KirOp::GlobalId(gid32, 0));
+    let gid = b.new_typed_var(U64);
+    b.emit(KirOp::Cast(gid, gid32, U64));
+    let gdim32 = b.new_typed_var(U32);
+    b.emit(KirOp::GridDim(gdim32, 0));
+    let bdim32 = b.new_typed_var(U32);
+    b.emit(KirOp::BlockDim(bdim32, 0));
+    let gthreads32 = b.new_typed_var(U32);
+    b.emit(KirOp::Mul(gthreads32, gdim32, bdim32));
+    let gthreads = b.new_typed_var(U64);
+    b.emit(KirOp::Cast(gthreads, gthreads32, U64));
+    let (i0, stride) = if k.width == 1 {
+        (gid, gthreads)
+    } else {
+        let w = b.new_typed_var(U64);
+        b.emit(KirOp::Const(w, KirConst { ty: U64, value: ConstValue::U64(u64::from(k.width)) }));
+        let ii = b.new_typed_var(U64);
+        b.emit(KirOp::Mul(ii, gid, w));
+        let st = b.new_typed_var(U64);
+        b.emit(KirOp::Mul(st, gthreads, w));
+        (ii, st)
+    };
+    let zero_u = b.new_typed_var(U32);
+    b.emit(KirOp::Const(zero_u, KirConst { ty: U32, value: ConstValue::U32(0) }));
+    let mut init_args = vec![i0];
+    init_args.extend(std::iter::repeat_n(zero_u, outs.len()));
+    b.terminate(KirTerminator::Branch(KirEdge::with(loop_bb, init_args)));
+
+    b.set_block(loop_bb);
+    let past = b.new_typed_var(KirType::Bool);
+    b.emit(KirOp::Cmp(past, loop_i, n, CmpOp::Ge));
+    b.terminate(KirTerminator::CondBranch(past, KirEdge::with(red, loop_accs.clone()), KirEdge::to(body)));
+
+    b.set_block(body);
+    let per = if k.width == 1 { 1 } else { 4 };
+    let groups = (k.width as usize) / per;
+    let starts: Vec<VarId> = (0..groups)
+        .map(|g| {
+            if g == 0 {
+                loop_i
+            } else {
+                let off = b.new_typed_var(U64);
+                b.emit(KirOp::Const(off, KirConst { ty: U64, value: ConstValue::U64((g * per) as u64) }));
+                let at = b.new_typed_var(U64);
+                b.emit(KirOp::Add(at, loop_i, off));
+                at
+            }
+        })
+        .collect();
+    let loaded: Vec<Vec<Vec<VarId>>> = starts
+        .iter()
+        .map(|&at| {
+            ins.iter()
+                .zip(k.inputs())
+                .map(|(&p, &s)| load_group(&mut b, p, at, s, per))
+                .collect()
+        })
+        .collect();
+    let abs_mask = b.new_typed_var(U32);
+    b.emit(KirOp::Const(abs_mask, KirConst { ty: U32, value: ConstValue::U32(0x7FFF_FFFF) }));
+    let round = k.rounds_silu();
+    let mut tmax = loop_accs;
+    for (g, &at) in starts.iter().enumerate() {
+        let mut stored_vecs: Vec<Vec<VarId>> = vec![Vec::with_capacity(per); outs.len()];
+        for l in 0..per {
+            let v: Vec<VarId> = loaded[g].iter().map(|vals| vals[l]).collect();
+            for (o, r) in lane(&mut b, op, round, &v).into_iter().enumerate() {
+                let (stored_elem, r_for_amax) = match k.out {
+                    Storage::F32 => (r, r),
+                    Storage::Bf16 => {
+                        let h = b.new_typed_var(KirType::Bf16);
+                        b.emit(KirOp::Cast(h, r, KirType::Bf16));
+                        let rf = b.new_typed_var(KirType::F32);
+                        b.emit(KirOp::Cast(rf, h, KirType::F32));
+                        (h, rf)
+                    }
+                };
+                stored_vecs[o].push(stored_elem);
+                let bits = b.new_typed_var(U32);
+                b.emit(KirOp::Bitcast(bits, r_for_amax));
+                let mag = b.new_typed_var(U32);
+                b.emit(KirOp::And(mag, bits, abs_mask));
+                let next_m = b.new_typed_var(U32);
+                b.emit(KirOp::Max(next_m, tmax[o], mag));
+                tmax[o] = next_m;
+            }
+        }
+        for (o, &p) in outs.iter().enumerate() {
+            let addr = b.new_typed_var(k.out.ptr());
+            b.emit(KirOp::PtrOffset(addr, p, at));
+            if stored_vecs[o].len() == 1 {
+                b.emit(KirOp::Store(addr, stored_vecs[o][0], Global));
+            } else {
+                b.emit(KirOp::StoreVec {
+                    ptr: addr,
+                    vals: stored_vecs[o].clone(),
+                    space: Global,
+                });
+            }
+        }
+    }
+    let next_i = b.new_typed_var(U64);
+    b.emit(KirOp::Add(next_i, loop_i, stride));
+    let mut next_args = vec![next_i];
+    next_args.extend(tmax);
+    b.terminate(KirTerminator::Branch(KirEdge::with(loop_bb, next_args)));
+
+    b.set_block(red);
+    let mut wmax = Vec::with_capacity(outs.len());
+    for &acc in &red_accs {
+        let mut m = acc;
+        for d in [16u32, 8, 4, 2, 1] {
+            let lane_c = b.new_typed_var(U32);
+            b.emit(KirOp::Const(lane_c, KirConst { ty: U32, value: ConstValue::U32(d) }));
+            let other = b.new_typed_var(U32);
+            b.emit(KirOp::WarpShuffle {
+                dst: other,
+                val: m,
+                lane: lane_c,
+                mode: ShuffleMode::Xor,
+                width: 32,
+            });
+            let nm = b.new_typed_var(U32);
+            b.emit(KirOp::Max(nm, m, other));
+            m = nm;
+        }
+        wmax.push(m);
+    }
+    let swarp = b.new_typed_var(Ptr(Box::new(U32), Shared));
+    b.emit(KirOp::SharedRegion { dst: swarp, region: 0 });
+    let lane_mask = b.new_typed_var(U32);
+    b.emit(KirOp::Const(lane_mask, KirConst { ty: U32, value: ConstValue::U32(31) }));
+    let lane_id = b.new_typed_var(U32);
+    b.emit(KirOp::And(lane_id, tid32, lane_mask));
+    let c5 = b.new_typed_var(U32);
+    b.emit(KirOp::Const(c5, KirConst { ty: U32, value: ConstValue::U32(5) }));
+    let warp_id = b.new_typed_var(U32);
+    b.emit(KirOp::Shr(warp_id, tid32, c5));
+    let is_lane0 = b.new_typed_var(KirType::Bool);
+    b.emit(KirOp::Cmp(is_lane0, lane_id, zero_u, CmpOp::Eq));
+    b.terminate(KirTerminator::CondBranch(is_lane0, KirEdge::to(put), KirEdge::to(sync)));
+
+    b.set_block(put);
+    for (o, &wm) in wmax.iter().enumerate() {
+        let base_off = b.new_typed_var(U32);
+        b.emit(KirOp::Const(base_off, KirConst { ty: U32, value: ConstValue::U32((o * 8) as u32) }));
+        let idx = b.new_typed_var(U32);
+        b.emit(KirOp::Add(idx, base_off, warp_id));
+        let addr = b.new_typed_var(Ptr(Box::new(U32), Shared));
+        b.emit(KirOp::PtrOffset(addr, swarp, idx));
+        b.emit(KirOp::Store(addr, wm, Shared));
+    }
+    b.terminate(KirTerminator::Branch(KirEdge::to(sync)));
+
+    b.set_block(sync);
+    b.emit(KirOp::Barrier);
+    let is_tid0 = b.new_typed_var(KirType::Bool);
+    b.emit(KirOp::Cmp(is_tid0, tid32, zero_u, CmpOp::Eq));
+    b.terminate(KirTerminator::CondBranch(is_tid0, KirEdge::to(t0), KirEdge::to(exit)));
+
+    b.set_block(t0);
+    for (o, &ap) in amax_ptrs.iter().enumerate() {
+        let mut bmax = zero_u;
+        for w in 0..8u32 {
+            let wi = b.new_typed_var(U32);
+            b.emit(KirOp::Const(wi, KirConst { ty: U32, value: ConstValue::U32((o * 8 + w as usize) as u32) }));
+            let a = b.new_typed_var(Ptr(Box::new(U32), Shared));
+            b.emit(KirOp::PtrOffset(a, swarp, wi));
+            let wv = b.new_typed_var(U32);
+            b.emit(KirOp::Load(wv, a, Shared));
+            bmax = if w == 0 {
+                wv
+            } else {
+                let nm = b.new_typed_var(U32);
+                b.emit(KirOp::Max(nm, bmax, wv));
+                nm
+            };
+        }
+        b.emit(KirOp::AtomicMax(ap, bmax, Global));
+    }
+    b.terminate(KirTerminator::Branch(KirEdge::to(exit)));
+
+    b.set_block(exit);
+    b.terminate(KirTerminator::Return);
+    b.set_workgroup_size([ELEMENTWISE_BLOCK, 1, 1]);
+    b.set_launch_bounds(ELEMENTWISE_BLOCK, None);
+    b.finalize()
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -585,5 +833,20 @@ mod tests {
             true,
         );
         assert!(!f.rounds_silu());
+    }
+
+    #[test]
+    fn swiglu_amax_verifies_and_lowers() {
+        for (op, ins) in [
+            (SwigluOp::Forward, &[Storage::Bf16, Storage::Bf16][..]),
+            (SwigluOp::Backward, &[Storage::Bf16, Storage::Bf16, Storage::Bf16][..]),
+            (SwigluOp::BackwardRecompute, &[Storage::Bf16, Storage::Bf16, Storage::Bf16][..]),
+        ] {
+            let k = SwigluKernel::new(op, ins, Storage::Bf16, 8, false);
+            let ir = k.build_with_amax();
+            let ptx = String::from_utf8(verified_ptx(ir)).expect("ASCII");
+            assert!(ptx.contains(&k.amax_name()), "{ptx}");
+            assert!(ptx.contains("red.global.max.u32"), "{ptx}");
+        }
     }
 }

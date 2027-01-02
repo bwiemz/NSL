@@ -46,15 +46,15 @@ model GroupedQueryAttention(d_model: int, n_heads: int, n_kv_heads: int, head_di
     # Projections — Xavier initialization: randn * sqrt(2 / (fan_in + fan_out)).
     # NOTE: wq is now [d_model, n_heads * head_dim] (rectangular under CEP pruning;
     # square when n_heads * head_dim == d_model). Likewise wo's input axis.
-    wq: Tensor = randn([d_model, n_heads * head_dim]) * sqrt(full([1], 2.0 / float(d_model + n_heads * head_dim)))
-    wk: Tensor = randn([d_model, n_kv_heads * head_dim]) * sqrt(full([1], 2.0 / float(d_model + n_kv_heads * head_dim)))
-    wv: Tensor = randn([d_model, n_kv_heads * head_dim]) * sqrt(full([1], 2.0 / float(d_model + n_kv_heads * head_dim)))
+    param wq: Tensor = randn([d_model, n_heads * head_dim]) * sqrt(full([1], 2.0 / float(d_model + n_heads * head_dim)))
+    param wk: Tensor = randn([d_model, n_kv_heads * head_dim]) * sqrt(full([1], 2.0 / float(d_model + n_kv_heads * head_dim)))
+    param wv: Tensor = randn([d_model, n_kv_heads * head_dim]) * sqrt(full([1], 2.0 / float(d_model + n_kv_heads * head_dim)))
     # wo writes into the residual stream, so it carries the same
     # 1/sqrt(2 * n_layers) depth scale as the FFN's down projection.
-    wo: Tensor = randn([n_heads * head_dim, d_model]) * sqrt(full([1], 2.0 / float(n_heads * head_dim + d_model))) * full([1], 1.0 / sqrt(full([1], float(2 * n_layers))).item())
+    param wo: Tensor = randn([n_heads * head_dim, d_model]) * sqrt(full([1], 2.0 / float(n_heads * head_dim + d_model))) * full([1], 1.0 / sqrt(full([1], float(2 * n_layers))).item())
 
     # RoPE — configured by the caller, not hardcoded.
-    rope: RotaryEmbedding = RotaryEmbedding(head_dim, max_seq_len, rope_theta)
+    param rope: RotaryEmbedding = RotaryEmbedding(head_dim, max_seq_len, rope_theta)
 
     fn forward(self, x: Tensor, training: bool) -> Tensor:
         let s = x.shape

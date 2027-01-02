@@ -1,0 +1,16 @@
+let tokens = load_mmap("assets/tiny_tokens.bin", 3)
+let loader = DataLoader(tokens, batch_size=2, seq_len=16, shuffle=false, drop_last=true)
+
+let batches = 0
+for batch in loader:
+    let ids = batch.input_ids
+    let labels = batch.labels
+    assert(ids.shape[0] == 2, "batch_size must be 2")
+    assert(ids.shape[1] == 16, "seq_len must be 16")
+    assert(labels.shape[0] == 2, "labels batch_size must be 2")
+    assert(labels.shape[1] == 16, "labels seq_len must be 16")
+    batches = batches + 1
+
+assert(batches > 0, "must yield at least one batch")
+print(batches)
+print("TASK06_PASS")

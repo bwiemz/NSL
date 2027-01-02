@@ -1,8 +1,8 @@
-use nsl_ast::expr::{Expr, ExprKind};
-use nsl_ast::pattern::{Pattern, PatternKind};
-use nsl_ast::stmt::{Block, Stmt, StmtKind};
-use nsl_ast::types::{TypeExpr, TypeExprKind};
-use nsl_ast::{NodeId, Span, Symbol};
+use nsl_ast::expr::ExprKind;
+use nsl_ast::pattern::PatternKind;
+use nsl_ast::stmt::{Block, StmtKind};
+use nsl_ast::types::TypeExprKind;
+use nsl_ast::{AstArena, ExprId, PatternId, Span, StmtId, StrId, Symbol, TypeExprId};
 use nsl_errors::Diagnostic;
 use nsl_lexer::{Interner, Token, TokenKind};
 
@@ -52,6 +52,7 @@ pub struct Parser<'a> {
     pos: usize,
     pub diagnostics: Vec<Diagnostic>,
     pub interner: &'a mut Interner,
+    pub arena: AstArena,
     /// Current nesting level; see `enter_nesting`.
     depth: u32,
     /// Index in `diagnostics` of the nesting-limit error, once it has been
@@ -66,6 +67,7 @@ impl<'a> Parser<'a> {
             pos: 0,
             diagnostics: Vec::new(),
             interner,
+            arena: AstArena::new(),
             depth: 0,
             nesting_overflow: None,
         }
@@ -188,8 +190,31 @@ impl<'a> Parser<'a> {
     }
 
     pub fn error(&mut self, message: impl Into<String>, span: Span, label: &str) {
-        self.diagnostics
-            .push(Diagnostic::error(message).with_label(span, label));
+        self.diagnostics.push(
+            Diagnostic::error(message)
+                .with_code("E0200")
+                .with_rule("syntax.parse_error")
+                .with_label(span, label),
+        );
+    }
+
+    pub fn error_with(
+        &mut self,
+        code: &'static str,
+        rule: &'static str,
+        message: impl Into<String>,
+        span: Span,
+        label: &str,
+        suggestion: Option<nsl_errors::Suggestion>,
+    ) {
+        let mut diag = Diagnostic::error(message)
+            .with_code(code)
+            .with_rule(rule)
+            .with_label(span, label);
+        if let Some(s) = suggestion {
+            diag = diag.with_suggestion(s);
+        }
+        self.diagnostics.push(diag);
     }
 
     /// Report that `expected` was not what the source has here. `label`
@@ -372,10 +397,9 @@ impl<'a> Parser<'a> {
             self.indented(|p| stmts.push(crate::stmt::parse_stmt(p)));
             self.leave_nesting();
         }
-        Block {
-            stmts,
-            span: self.since(start),
-        }
+        let span = self.since(start);
+        let stmts = self.arena.alloc_stmts(stmts);
+        Block { stmts, span }
     }
 
     // === Error recovery ===
@@ -445,20 +469,24 @@ impl<'a> Parser<'a> {
 
     // === Nodes ===
 
-    pub fn expr(&self, kind: ExprKind, span: Span) -> Expr {
-        Expr { kind, span, id: NodeId::next() }
+    pub fn expr(&mut self, kind: ExprKind, span: Span) -> ExprId {
+        self.arena.alloc_expr(kind, span)
     }
 
-    pub fn stmt(&self, kind: StmtKind, span: Span) -> Stmt {
-        Stmt { kind, span, id: NodeId::next() }
+    pub fn stmt(&mut self, kind: StmtKind, span: Span) -> StmtId {
+        self.arena.alloc_stmt(kind, span)
     }
 
-    pub fn pattern(&self, kind: PatternKind, span: Span) -> Pattern {
-        Pattern { kind, span, id: NodeId::next() }
+    pub fn pattern(&mut self, kind: PatternKind, span: Span) -> PatternId {
+        self.arena.alloc_pattern(kind, span)
     }
 
-    pub fn ty(&self, kind: TypeExprKind, span: Span) -> TypeExpr {
-        TypeExpr { kind, span, id: NodeId::next() }
+    pub fn ty(&mut self, kind: TypeExprKind, span: Span) -> TypeExprId {
+        self.arena.alloc_type(kind, span)
+    }
+
+    pub fn intern_str(&mut self, s: &str) -> StrId {
+        self.arena.intern_str(s)
     }
 
     /// From `start` to the end of the last token consumed.

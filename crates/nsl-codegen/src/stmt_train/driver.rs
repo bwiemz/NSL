@@ -233,7 +233,7 @@ impl Compiler<'_> {
             // Milestone B: the pipelined path never reaches the checkpoint
             // arg parsing/emission below — a train block carrying the args
             // would silently train WITHOUT checkpoints. Refuse loudly.
-            for arg in &train.config {
+            for arg in self.arena.args(train.config).to_vec() {
                 if let Some(name_sym) = arg.name {
                     let n = self.resolve_sym(name_sym).to_string();
                     if matches!(
@@ -477,7 +477,7 @@ impl Compiler<'_> {
             param_dtype,
             gemm_mxfp8,
         } = self.extract_train_config(builder, train)?;
-        self.record_model_types(state, &train.config);
+        self.record_model_types(state, self.arena.args(train.config));
 
         // ── 2. Resolve the optimizer/scheduler/callbacks contract ───────
         // Moved to `stmt_train/contract.rs` byte-for-byte (roadmap A1). The
@@ -659,6 +659,7 @@ impl Compiler<'_> {
                 grad_clip,
                 fase_plan: fase_plan.clone(),
                 fase_deferred,
+                precision_bf16,
                 csla_active,
             },
             params: ParamPlan {
@@ -725,6 +726,7 @@ impl Compiler<'_> {
             builder,
             state,
             grad_accumulation_steps,
+            fase_deferred,
             csla_active,
             num_params_val,
             param_list,
@@ -795,7 +797,7 @@ impl Compiler<'_> {
         // A program that assigns the model's fields has them followed, so that
         // the optimizer keeps stepping what the model reads
         // (stmt_train/param_sync.rs).
-        let param_sync = if self.trained_model_is_assigned(model_sym, &param_paths, step_body, &callbacks)
+        let param_sync = if self.trained_model_is_assigned(model_sym, &param_paths, &step_body, &callbacks)
         {
             let (model_var, _) = state.variables[&model_sym];
             Some(self.emit_param_sync_new(
@@ -977,15 +979,15 @@ impl Compiler<'_> {
         let outer_loss_var = outer_loss.and_then(|sym| state.variables.get(&sym).copied());
         let _on_step_binds_loss = callbacks.iter().any(|cb| {
             self.resolve_sym(cb.name) == "on_step"
-                && cb
-                    .params
+                && self.arena
+                    .params(cb.params)
                     .iter()
                     .any(|param| self.resolve_sym(param.name) == "loss")
         });
         let on_epoch_binds_loss = callbacks.iter().any(|cb| {
             matches!(self.resolve_sym(cb.name), "on_epoch" | "on_epoch_end")
-                && cb
-                    .params
+                && self.arena
+                    .params(cb.params)
                     .iter()
                     .any(|param| self.resolve_sym(param.name) == "loss")
         });
@@ -1010,6 +1012,93 @@ impl Compiler<'_> {
         // reads `schedule(step)` for the step it is taking. See
         // `stmt_train/scheduler_step.rs`.
         self.emit_scheduler_lr(builder, SchedulerStepInputs { plan: &plan, emit: &emit })?;
+
+        let step_graph_eligible = precision_bf16
+            && has_dataloader.is_some()
+            && !has_dataloader.is_some_and(|dl| state.cleanup.row_loader_vars.contains(&dl))
+            && self.features.source_ad_enabled
+            && !csla_active
+            && self.features.zero_stage.filter(|&s| s >= 1).is_none()
+            && checkpoint_every == 0
+            && !self.compile_options.diagnostics.debug_training
+            && !self.compile_options.diagnostics.grad_integrity
+            && !self.compile_options.diagnostics.training_reference
+            && !self.compile_options.diagnostics.trace_ops
+            && !self.compile_options.train.cuda_graphs
+            && !self.compile_options.train.optim_state_offload
+            && param_sync.is_none()
+            && fase_deferred
+            && grad_accumulation_steps == 1
+            && fase_plan.recipe.beta1 > 0.0
+            && fase_plan.recipe.beta2 > 0.0;
+        if std::env::var("NSL_CUDA_GRAPH_LOG").ok().as_deref() == Some("1") {
+            eprintln!(
+                "[step-graph] eligible={step_graph_eligible} bf16={precision_bf16} dl={} row={} sad={} csla={} zero={} ckpt={} diag={}/{}/{}/{} cg={} off={} psync={} fd={} ga={}",
+                has_dataloader.is_some(),
+                has_dataloader.is_some_and(|dl| state.cleanup.row_loader_vars.contains(&dl)),
+                self.features.source_ad_enabled,
+                csla_active,
+                self.features.zero_stage.filter(|&s| s >= 1).is_some(),
+                checkpoint_every,
+                self.compile_options.diagnostics.debug_training,
+                self.compile_options.diagnostics.grad_integrity,
+                self.compile_options.diagnostics.training_reference,
+                self.compile_options.diagnostics.trace_ops,
+                self.compile_options.train.cuda_graphs,
+                self.compile_options.train.optim_state_offload,
+                param_sync.is_some(),
+                fase_deferred,
+                grad_accumulation_steps,
+            );
+        }
+
+        let step_graph_ctx = if step_graph_eligible {
+            let batch_val = builder.use_var(step_param_var);
+            let lr_v = builder.use_var(lr_var);
+            let sc_v = builder.use_var(step_count_var);
+            let opt_step = builder.ins().iadd_imm_s(sc_v, 1);
+            let b1_c = builder.ins().f64const(fase_plan.recipe.beta1);
+            let b2_c = builder.ins().f64const(fase_plan.recipe.beta2);
+            let bc1_v = self.compile_call_by_name(
+                builder,
+                "nsl_bias_correction_inv",
+                &[b1_c, opt_step],
+            )?;
+            let bc2_v = self.compile_call_by_name(
+                builder,
+                "nsl_bias_correction_inv",
+                &[b2_c, opt_step],
+            )?;
+            let sg_state = self.compile_call_by_name(
+                builder,
+                "nsl_step_graph_begin",
+                &[batch_val, lr_v, bc1_v, bc2_v],
+            )?;
+            let sg_loss_var = builder.declare_var(cl_types::I64);
+            let sg_replay_blk = builder.create_block();
+            let sg_run_blk = builder.create_block();
+            let sg_join_blk = builder.create_block();
+            let two_i = builder.ins().iconst(cl_types::I64, 2);
+            let is_replay = builder.ins().icmp(IntCC::Equal, sg_state, two_i);
+            builder
+                .ins()
+                .brif(is_replay, sg_replay_blk, &[], sg_run_blk, &[]);
+
+            builder.switch_to_block(sg_replay_blk);
+            builder.seal_block(sg_replay_blk);
+            state.current_block = Some(sg_replay_blk);
+            let replay_loss =
+                self.compile_call_by_name(builder, "nsl_step_graph_replay_loss", &[])?;
+            builder.def_var(sg_loss_var, replay_loss);
+            builder.ins().jump(sg_join_blk, &[]);
+
+            builder.switch_to_block(sg_run_blk);
+            builder.seal_block(sg_run_blk);
+            state.current_block = Some(sg_run_blk);
+            Some((sg_state, sg_loss_var, sg_join_blk))
+        } else {
+            None
+        };
 
         // ── 7b. Forward pass + backward pass ─────────────────────────
         // When source AD is enabled, attempt compile-time backward graph
@@ -1102,7 +1191,10 @@ impl Compiler<'_> {
                 .with_fused_kl_ce_config(fused_kl_ce_cfg, distill_alpha, distill_temp);
 
             // Wire model method bodies and field types for inline expansion
-            extractor.set_model_method_bodies(self.models.model_method_bodies.clone());
+            extractor.set_model_method_bodies(
+                self.models.model_method_bodies.clone(),
+                self.models.model_arenas.clone(),
+            );
             extractor.set_no_grad_defs(self.registry.no_grad_defs.clone());
             // ... and the free functions a step body may call, so a loss
             // written as a function is differentiated at compile time too.
@@ -1111,6 +1203,7 @@ impl Compiler<'_> {
                 self.compile_options.imported_model.functions.clone(),
             );
             extractor.set_type_map(self.type_map);
+            extractor.set_type_overrides(self.type_overrides.clone());
             extractor.set_model_field_types(self.models.model_field_types.clone());
             // CFTP v10 (item 5): thread per-model-field rank info so the
             // source-AD extractor can populate `known_ranks` when it
@@ -1178,8 +1271,12 @@ impl Compiler<'_> {
             // [`resolvable_tensor_rank`].
             self.begin_source_ad_block(&mut extractor, state, Some(step_param_sym));
 
+            let step_stmts = self.arena.stmts(step_body.stmts);
+            let step_returns_loss = step_stmts.last().is_some_and(|&s| {
+                matches!(*self.arena.stmt_kind(s), nsl_ast::stmt::StmtKind::Return(Some(_)))
+            });
             let extraction_ok =
-                extractor.extract_stmts(&step_body.stmts) && extractor.validate_block();
+                extractor.extract_step_stmts(&self.arena, step_stmts) && extractor.validate_block();
 
             // Item 6: refuse a `@fused_lm_ce(enabled = true)` that fused
             // NOTHING.
@@ -1400,7 +1497,7 @@ impl Compiler<'_> {
                 self.compile_call_by_name(builder, "nsl_set_training_mode", &[false_val])?;
 
                 let (grads, loss) =
-                    self.compile_tape_backward(builder, state, step_body, param_list)?;
+                    self.compile_tape_backward(builder, state, &step_body, param_list)?;
                 // Epilogue owns the loss's last ref on the tape fallback too
                 // (see the pure-tape arm below for the ref accounting).
                 (grads, loss, true, std::collections::HashSet::new())
@@ -1423,10 +1520,11 @@ impl Compiler<'_> {
                     PrimalVarsHandles { model_ptr, param_list, step_param_var },
                 )?;
 
-                // 4. Find the loss symbol's VarId and set it as the Wengert
-                //    list output. VarDecl extraction does not set list.output
-                //    (only Return does), so we resolve "loss" by name.
-                let loss_var_id = {
+                // 4. Find the step loss VarId: trailing `return <expr>` sets
+                //    `wengert_list().output`, otherwise fall back to a variable named `"loss"`.
+                let loss_var_id = if step_returns_loss {
+                    extractor.wengert_list().output
+                } else {
                     let mut found = None;
                     for (sym, vid) in extractor.symbol_var_map() {
                         if self.resolve_sym(*sym) == "loss" {
@@ -1435,7 +1533,9 @@ impl Compiler<'_> {
                         }
                     }
                     found.ok_or_else(|| {
-                        CodegenError::new("train step body must assign to a variable named 'loss'")
+                        CodegenError::new(
+                            "train step body must return loss or assign to a variable named 'loss'",
+                        )
                     })?
                 };
                 extractor.set_output(loss_var_id);
@@ -1710,9 +1810,9 @@ impl Compiler<'_> {
                 if std::env::var("NSL_PROFILE_ADJOINT").is_ok() {
                     nsl_log::nsl_log!(INFO, "adjoint-profile", 
                         "[adjoint-profile] {} generated backward ops:",
-                        adjoint.ops.len()
+                        adjoint.len()
                     );
-                    for (k, c) in crate::ew_chain_fusion::histogram(&adjoint.ops) {
+                    for (k, c) in crate::ew_chain_fusion::histogram(&adjoint) {
                         nsl_log::nsl_log!(INFO, "adjoint-profile", "[adjoint-profile]   {c:>5}  {k}");
                     }
                     // D2b prevalence: binaries whose LEFT operand is a
@@ -1721,7 +1821,7 @@ impl Compiler<'_> {
                     // must skip them, so count what that costs.
                     nsl_log::nsl_log!(INFO, "adjoint-profile", 
                         "[adjoint-profile] const-left binary sites: {}",
-                        crate::ew_chain_fusion::const_left_binary_sites(&adjoint.ops)
+                        crate::ew_chain_fusion::const_left_binary_sites(&adjoint)
                     );
                 }
                 // D2b part 2: hand the claims BACK for the forward lowering
@@ -1793,10 +1893,10 @@ impl Compiler<'_> {
                     }
                     ccr_fresh = ccr_fresh.max(
                         effective_primal
-                            .ops
+                            .results
                             .iter()
-                            .map(|o| o.result)
-                            .chain(adjoint.ops.iter().map(|o| o.result))
+                            .copied()
+                            .chain(adjoint.results.iter().copied())
                             .max()
                             .unwrap_or(0)
                             + 1,
@@ -1962,7 +2062,7 @@ impl Compiler<'_> {
                         None
                     } else {
                         Some(crate::source_ad::reachable_result_vars(
-                            &adjoint.ops,
+                            &adjoint,
                             &adjoint_needed,
                         ))
                     };
@@ -2449,7 +2549,7 @@ impl Compiler<'_> {
 
                 if std::env::var("NSL_DEBUG_SOURCE_AD_OWNED").is_ok() {
                     let summarize_owned = |label: &str,
-                                           wengert: &crate::wengert::WengertList,
+                                           wengert: &crate::wengert::WengertTape,
                                            owned: &[(
                         crate::wengert::VarId,
                         Value,
@@ -2458,7 +2558,7 @@ impl Compiler<'_> {
                         let mut counts: std::collections::HashMap<String, usize> =
                             std::collections::HashMap::new();
                         for (var_id, _, _) in owned {
-                            if let Some(op) = wengert.ops.iter().find(|op| op.result == *var_id) {
+                            if let Some(op) = wengert.find_producer(*var_id) {
                                 let key = format!("{:?}", op.op);
                                 *counts.entry(key).or_insert(0) += 1;
                             }
@@ -2489,7 +2589,7 @@ impl Compiler<'_> {
                         let Some(adj_vid) = generator.adjoint_of(*vid) else {
                             continue;
                         };
-                        if let Some(op) = adjoint.ops.iter().find(|op| op.result == adj_vid) {
+                        if let Some(op) = adjoint.find_producer(adj_vid) {
                             let key = format!("{:?}", op.op);
                             *final_grad_counts.entry(key).or_insert(0) += 1;
                         }
@@ -2531,10 +2631,10 @@ impl Compiler<'_> {
                         // Past every id of both tapes: the lowering looks
                         // plans up by id.
                         alias_first_var: effective_primal
-                            .ops
+                            .results
                             .iter()
-                            .chain(adjoint.ops.iter())
-                            .map(|op| op.result + 1)
+                            .chain(adjoint.results.iter())
+                            .map(|&r| r + 1)
                             .fold(start_var, u32::max),
                         accum_list,
                         accum_scale: fase_plan.recipe.accum_scale,
@@ -2549,7 +2649,7 @@ impl Compiler<'_> {
         } else {
             // === Tape AD path (runtime backward) ===
             let (grads, loss) =
-                self.compile_tape_backward(builder, state, step_body, param_list)?;
+                self.compile_tape_backward(builder, state, &step_body, param_list)?;
             // The epilogue owns the loss's last reference on this path too:
             // `loss` holds exactly the born reference, and the step-var sweep skips `loss` (pre-declared for the
             // callback plumbing, so it sits in vars_before_step). Without
@@ -2825,6 +2925,36 @@ impl Compiler<'_> {
             },
         )?;
 
+        let loss_val = if let Some((sg_state, sg_loss_var, sg_join_blk)) = step_graph_ctx {
+            let one_i = builder.ins().iconst(cl_types::I64, 1);
+            let is_cap = builder.ins().icmp(IntCC::Equal, sg_state, one_i);
+            let sg_cap_end_blk = builder.create_block();
+            let sg_no_cap_blk = builder.create_block();
+            builder
+                .ins()
+                .brif(is_cap, sg_cap_end_blk, &[], sg_no_cap_blk, &[]);
+
+            builder.switch_to_block(sg_cap_end_blk);
+            builder.seal_block(sg_cap_end_blk);
+            state.current_block = Some(sg_cap_end_blk);
+            let end_loss =
+                self.compile_call_by_name(builder, "nsl_step_graph_end", &[loss_val])?;
+            builder.def_var(sg_loss_var, end_loss);
+            builder.ins().jump(sg_join_blk, &[]);
+
+            builder.switch_to_block(sg_no_cap_blk);
+            builder.seal_block(sg_no_cap_blk);
+            builder.def_var(sg_loss_var, loss_val);
+            builder.ins().jump(sg_join_blk, &[]);
+
+            builder.switch_to_block(sg_join_blk);
+            builder.seal_block(sg_join_blk);
+            state.current_block = Some(sg_join_blk);
+            builder.use_var(sg_loss_var)
+        } else {
+            loss_val
+        };
+
         // 7h. Step-count increment and the periodic full-train-state
         // checkpoint (`stmt_train/scheduler_step.rs`; the scheduler call
         // itself is at 7a2, before the forward).
@@ -2843,7 +2973,7 @@ impl Compiler<'_> {
             std::collections::HashSet::new();
         let callback_loops = callbacks
             .iter()
-            .any(|cb| self.resolve_sym(cb.name) == "on_step" && has_loop(&cb.body));
+            .any(|cb| self.resolve_sym(cb.name) == "on_step" && has_loop(&self.arena, &cb.body));
         let on_step = callbacks
             .iter()
             .any(|cb| self.resolve_sym(cb.name) == "on_step");
@@ -2857,16 +2987,17 @@ impl Compiler<'_> {
             .find(|sym| on_step && source_ad_loss_owned && self.resolve_sym(*sym) == "loss");
         // A step's `let other = loss` took a reference of its own on the tape
         // path, though its value is the loss's: the sweep frees it.
-        let loss_copies: Vec<nsl_ast::Symbol> = step_body
-            .stmts
+        let loss_copies: Vec<nsl_ast::Symbol> = self
+            .arena
+            .stmts(step_body.stmts)
             .iter()
-            .filter_map(|stmt| {
+            .filter_map(|&stmt_id| {
                 use nsl_ast::{expr::ExprKind, pattern::PatternKind, stmt::StmtKind};
-                let StmtKind::VarDecl { pattern, value: Some(value), .. } = &stmt.kind else {
+                let StmtKind::VarDecl { pattern, value: Some(value), .. } = self.arena.stmt_kind(stmt_id) else {
                     return None;
                 };
                 let (PatternKind::Ident(name), ExprKind::Ident(source)) =
-                    (&pattern.kind, &value.kind)
+                    (self.arena.pattern_kind(*pattern), self.arena.expr_kind(*value))
                 else {
                     return None;
                 };
@@ -2900,7 +3031,7 @@ impl Compiler<'_> {
             if cb_name == "on_step" {
                 let mut owned_loss = None;
                 // Bind callback params: on_step(step, loss)
-                for param in &cb.params {
+                for param in self.arena.params(cb.params).to_vec() {
                     let pname = self.resolve_sym(param.name).to_string();
                     match pname.as_str() {
                         "step" => {
@@ -2993,7 +3124,8 @@ impl Compiler<'_> {
                 // Compile callback body. It runs every step, so it is not the
                 // straight-line code a loader may be created in.
                 state.flags.conditional_depth += 1;
-                for stmt in &cb.body.stmts {
+                let cb_stmts: Vec<_> = self.arena.stmts(cb.body.stmts).to_vec();
+                for stmt in cb_stmts {
                     self.compile_stmt(builder, state, stmt)?;
                 }
                 state.flags.conditional_depth -= 1;
@@ -3267,10 +3399,12 @@ impl Compiler<'_> {
     ) -> Result<Vec<nsl_ast::Symbol>, CodegenError> {
         use nsl_ast::block::TrainSection;
         let mut bodies = Vec::new();
-        for section in &train.sections {
+        for section in self.arena.train_sections(train.sections) {
             match section {
-                TrainSection::Step { body, .. } => bodies.push(body),
-                TrainSection::Callbacks(callbacks) => bodies.extend(callbacks.iter().map(|c| &c.body)),
+                TrainSection::Step { body, .. } => bodies.push(*body),
+                TrainSection::Callbacks(callbacks) => {
+                    bodies.extend(self.arena.callbacks(*callbacks).iter().map(|c| c.body));
+                }
                 _ => {}
             }
         }
@@ -3309,12 +3443,12 @@ impl Compiler<'_> {
     /// list is built from the model's type.
     pub(crate) fn record_model_types(&self, state: &mut FuncState, header: &[nsl_ast::expr::Arg]) {
         for arg in header {
-            let nsl_ast::expr::ExprKind::Ident(sym) = arg.value.kind else {
+            let nsl_ast::expr::ExprKind::Ident(sym) = self.arena.expr_kind(arg.value) else {
                 continue;
             };
-            let ty = self.node_type(arg.value.id);
-            if matches!(ty, Type::Model { .. }) && !state.variable_types.contains_key(&sym) {
-                state.variable_types.insert(sym, ty.clone());
+            let ty = self.node_type(self.arena.expr_id(arg.value));
+            if matches!(ty, Type::Model { .. }) && !state.variable_types.contains_key(sym) {
+                state.variable_types.insert(*sym, ty.clone());
             }
         }
     }
@@ -3331,9 +3465,12 @@ enum Rebinds {
 
 impl Compiler<'_> {
     fn rebinds(&self, block: &nsl_ast::stmt::Block, sym: nsl_ast::Symbol) -> Rebinds {
+        use nsl_ast::arena::AstArena;
         use nsl_ast::expr::ExprKind;
-        use nsl_ast::pattern::{Pattern, PatternKind};
-        use nsl_ast::stmt::{Stmt, StmtKind};
+        use nsl_ast::pattern::PatternKind;
+use nsl_ast::PatternId;
+        use nsl_ast::stmt::StmtKind;
+use nsl_ast::StmtId;
         use nsl_ast::visitor::{walk_stmt, Visitor};
 
         struct Finds<'c, 'a> {
@@ -3349,33 +3486,33 @@ impl Compiler<'_> {
             }
         }
         impl Visitor for Finds<'_, '_> {
-            fn visit_stmt(&mut self, stmt: &Stmt) {
-                match &stmt.kind {
+            fn visit_stmt(&mut self, arena: &AstArena, stmt_id: StmtId) {
+                match arena.stmt_kind(stmt_id) {
                     StmtKind::VarDecl { pattern, value, .. }
-                        if matches!(pattern.kind, PatternKind::Ident(s) if s == self.sym) =>
+                        if matches!(arena.pattern_kind(*pattern), PatternKind::Ident(s) if *s == self.sym) =>
                     {
                         self.by_name();
                         if let Some(value) = value {
-                            self.visit_expr(value);
+                            self.visit_expr(arena, *value);
                         }
                     }
                     StmtKind::Assign { target, value, .. }
-                        if matches!(target.kind, ExprKind::Ident(s) if s == self.sym) =>
+                        if matches!(arena.expr_kind(*target), ExprKind::Ident(s) if *s == self.sym) =>
                     {
                         self.by_name();
-                        self.visit_expr(value);
+                        self.visit_expr(arena, *value);
                     }
-                    _ => walk_stmt(self, stmt),
+                    _ => walk_stmt(self, arena, stmt_id),
                 }
             }
-            fn visit_pattern(&mut self, pattern: &Pattern) {
+            fn visit_pattern(&mut self, _arena: &AstArena, pattern: PatternId) {
                 if self.compiler.pattern_binds_sym(pattern, self.sym) {
                     self.found = Rebinds::Otherwise;
                 }
             }
         }
         let mut finds = Finds { compiler: self, sym, found: Rebinds::No };
-        finds.visit_block(block);
+        finds.visit_block(&self.arena, block);
         finds.found
     }
 
@@ -3424,22 +3561,24 @@ impl Compiler<'_> {
 }
 
 /// Whether a block has a `for` or `while` anywhere in it.
-fn has_loop(block: &nsl_ast::stmt::Block) -> bool {
-    use nsl_ast::stmt::{Stmt, StmtKind};
+fn has_loop(arena: &nsl_ast::arena::AstArena, block: &nsl_ast::stmt::Block) -> bool {
+    use nsl_ast::arena::AstArena;
+    use nsl_ast::stmt::StmtKind;
+use nsl_ast::StmtId;
     use nsl_ast::visitor::{walk_stmt, Visitor};
 
     struct Finds(bool);
     impl Visitor for Finds {
-        fn visit_stmt(&mut self, stmt: &Stmt) {
-            match stmt.kind {
+        fn visit_stmt(&mut self, arena: &AstArena, stmt_id: StmtId) {
+            match arena.stmt_kind(stmt_id) {
                 StmtKind::For { .. } | StmtKind::While { .. } | StmtKind::WhileLet { .. } => {
                     self.0 = true;
                 }
-                _ => walk_stmt(self, stmt),
+                _ => walk_stmt(self, arena, stmt_id),
             }
         }
     }
     let mut finds = Finds(false);
-    finds.visit_block(block);
+    finds.visit_block(arena, block);
     finds.0
 }

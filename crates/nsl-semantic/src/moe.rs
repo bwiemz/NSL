@@ -1,6 +1,6 @@
 use nsl_ast::decl::Decorator;
 use nsl_ast::expr::ExprKind;
-use nsl_ast::Symbol;
+use nsl_ast::{AstArena, Symbol};
 
 use nsl_errors::Diagnostic;
 
@@ -46,6 +46,7 @@ fn validate_weight_prefix_shape(s: &str) -> Option<String> {
 /// Validate @moe decorator arguments.
 /// Returns (num_experts, top_k, capacity_factor, aux_loss_coeff) or None on error.
 pub fn validate_moe_decorator(
+    arena: &AstArena,
     deco: &Decorator,
     resolve_sym: &dyn Fn(Symbol) -> String,
     diagnostics: &mut Vec<Diagnostic>,
@@ -57,14 +58,14 @@ pub fn validate_moe_decorator(
     // coefficient a decorator carries is 0.
     let mut aux_loss_coeff: f64 = 0.0;
 
-    if let Some(ref args) = deco.args {
-        for arg in args {
-            if let Some(ref name_sym) = arg.name {
-                let aname = resolve_sym(*name_sym);
+    if let Some(args) = deco.args {
+        for arg in arena.args(args) {
+            if let Some(name_sym) = arg.name {
+                let aname = resolve_sym(name_sym);
                 match aname.as_str() {
                     "num_experts" => {
-                        if let ExprKind::IntLiteral(n) = &arg.value.kind {
-                            if *n <= 0 {
+                        if let ExprKind::IntLiteral(n) = *arena.expr_kind(arg.value) {
+                            if n <= 0 {
                                 diagnostics.push(
                                     Diagnostic::error(
                                         "@moe: num_experts must be a positive integer".to_string(),
@@ -72,7 +73,7 @@ pub fn validate_moe_decorator(
                                     .with_label(arg.span, "must be > 0"),
                                 );
                             } else {
-                                num_experts = Some(*n as usize);
+                                num_experts = Some(n as usize);
                             }
                         } else {
                             diagnostics.push(
@@ -84,8 +85,8 @@ pub fn validate_moe_decorator(
                         }
                     }
                     "top_k" => {
-                        if let ExprKind::IntLiteral(n) = &arg.value.kind {
-                            if *n != 1 && *n != 2 {
+                        if let ExprKind::IntLiteral(n) = *arena.expr_kind(arg.value) {
+                            if n != 1 && n != 2 {
                                 diagnostics.push(
                                     Diagnostic::error(
                                         "@moe: top_k must be 1 or 2".to_string(),
@@ -93,13 +94,13 @@ pub fn validate_moe_decorator(
                                     .with_label(arg.span, "must be 1 or 2"),
                                 );
                             } else {
-                                top_k = *n as usize;
+                                top_k = n as usize;
                             }
                         }
                     }
                     "capacity_factor" => {
-                        if let ExprKind::FloatLiteral(f) = &arg.value.kind {
-                            if *f < 1.0 {
+                        if let ExprKind::FloatLiteral(f) = *arena.expr_kind(arg.value) {
+                            if f < 1.0 {
                                 diagnostics.push(
                                     Diagnostic::error(
                                         "@moe: capacity_factor must be >= 1.0".to_string(),
@@ -107,7 +108,7 @@ pub fn validate_moe_decorator(
                                     .with_label(arg.span, "must be >= 1.0"),
                                 );
                             } else {
-                                capacity_factor = *f;
+                                capacity_factor = f;
                             }
                         }
                     }
@@ -118,8 +119,8 @@ pub fn validate_moe_decorator(
                     // and ignored, which reads as "balanced by 0.01" to
                     // anyone looking at the decorator. An explicit 0.0 asks
                     // for what happens and is accepted.
-                    "aux_loss_coeff" => match &arg.value.kind {
-                        ExprKind::FloatLiteral(f) if *f == 0.0 => aux_loss_coeff = 0.0,
+                    "aux_loss_coeff" => match *arena.expr_kind(arg.value) {
+                        ExprKind::FloatLiteral(f) if f == 0.0 => aux_loss_coeff = 0.0,
                         ExprKind::IntLiteral(0) => aux_loss_coeff = 0.0,
                         _ => diagnostics.push(
                             Diagnostic::error(
@@ -144,7 +145,8 @@ pub fn validate_moe_decorator(
                     // duplicated here (not factored into a shared crate)
                     // because nsl-semantic does not depend on nsl-codegen.
                     "activation" => {
-                        if let ExprKind::StringLiteral(s) = &arg.value.kind {
+                        if let ExprKind::StringLiteral(sid) = *arena.expr_kind(arg.value) {
+                            let s = arena.str(sid);
                             let kind = s.to_ascii_lowercase();
                             let allowed = matches!(
                                 kind.as_str(),
@@ -191,7 +193,8 @@ pub fn validate_moe_decorator(
                     // codegen will surface the diagnostic at the source
                     // line of the typo.
                     "weight_prefix" => {
-                        if let ExprKind::StringLiteral(s) = &arg.value.kind {
+                        if let ExprKind::StringLiteral(sid) = *arena.expr_kind(arg.value) {
+                            let s = arena.str(sid);
                             if !s.is_empty()
                                 && let Some(msg) = validate_weight_prefix_shape(s)
                             {

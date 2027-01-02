@@ -50,6 +50,7 @@ pub(crate) struct TrainSpec {
     pub(crate) grad_clip: f64,
     pub(crate) fase_plan: FasePlan,
     pub(crate) fase_deferred: bool,
+    pub(crate) precision_bf16: bool,
     /// The `--layerwise-accum` admission decided at planning time.
     pub(crate) csla_active: bool,
 }

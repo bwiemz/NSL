@@ -30,9 +30,9 @@ use std::sync::atomic::{AtomicU64, Ordering};
 use cudarc::cublaslt::sys as lt;
 
 use super::lt_matmul::{
-    Candidate, HEURISTIC_CANDIDATES, Plan, TUNE_SCRATCH_CAP_BYTES, destroy_handles, log_tune,
-    lt_handle, mx_set_scale_pointers, print_fallback_once, shapes_tuned, tune_budget_allows,
-    tune_enabled, tune_two_rounds, workspace,
+    Candidate, MX_ENUM_TILES, Plan, TUNE_SCRATCH_CAP_BYTES, destroy_handles, enumerate_configs_ab,
+    log_tune, lt_handle, merge_unique_candidates, mx_set_scale_pointers, print_fallback_once,
+    shapes_tuned, tune_budget_allows, tune_enabled, tune_two_rounds, workspace,
 };
 
 // ---------------------------------------------------------------------------
@@ -224,10 +224,17 @@ unsafe fn build_fp8_plan(
                 ) == ok
             };
             let sm = scale_mode.to_cublaslt();
+            let fast_accum: i8 = 1;
             if !set_i32(D::CUBLASLT_MATMUL_DESC_TRANSA, 1)
                 || !set_i32(D::CUBLASLT_MATMUL_DESC_TRANSB, 0)
                 || !set_i32(D::CUBLASLT_MATMUL_DESC_A_SCALE_MODE, sm)
                 || !set_i32(D::CUBLASLT_MATMUL_DESC_B_SCALE_MODE, sm)
+                || lt::cublasLtMatmulDescSetAttribute(
+                    desc,
+                    D::CUBLASLT_MATMUL_DESC_FAST_ACCUM,
+                    &fast_accum as *const i8 as *const c_void,
+                    1,
+                ) != ok
                 || !mx_set_scale_pointers(desc, a_scales, b_scales)
             {
                 break 'build false;
@@ -266,7 +273,7 @@ unsafe fn build_fp8_plan(
         return None;
     }
 
-    let mut results: [lt::cublasLtMatmulHeuristicResult_t; HEURISTIC_CANDIDATES] =
+    let mut results: [lt::cublasLtMatmulHeuristicResult_t; 32] =
         unsafe { std::mem::zeroed() };
     let mut returned: i32 = 0;
     let query_ok = unsafe {
@@ -304,7 +311,7 @@ unsafe fn build_fp8_plan(
                     cdesc,
                     cdesc,
                     pref,
-                    HEURISTIC_CANDIDATES as i32,
+                    32,
                     results.as_mut_ptr(),
                     &mut returned,
                 ) == ok;
@@ -313,7 +320,7 @@ unsafe fn build_fp8_plan(
         }
     };
 
-    let candidates: Vec<Candidate> = if query_ok {
+    let mut candidates: Vec<Candidate> = if query_ok {
         results[..returned.max(0) as usize]
             .iter()
             .filter(|r| r.state == ok && r.workspaceSize <= ws_bytes)
@@ -326,10 +333,6 @@ unsafe fn build_fp8_plan(
     } else {
         Vec::new()
     };
-    if candidates.is_empty() {
-        unsafe { destroy_handles(desc, adesc, bdesc, cdesc) };
-        return None;
-    }
 
     let out_bytes = (ldc as usize) * (n as usize) * 4;
     let tune = tune_enabled()
@@ -337,6 +340,28 @@ unsafe fn build_fp8_plan(
         && !crate::deterministic_ops::is_deterministic()
         && out_bytes <= TUNE_SCRATCH_CAP_BYTES
         && tune_budget_allows(shapes_tuned() + FP8_TUNED.load(Ordering::Relaxed));
+    if tune && align >= 256 {
+        let enumerated = unsafe {
+            enumerate_configs_ab(
+                handle,
+                desc,
+                adesc,
+                bdesc,
+                cdesc,
+                ws_bytes,
+                a_ty.to_cuda_dtype(),
+                b_ty.to_cuda_dtype(),
+                c_type,
+                lt::cublasComputeType_t::CUBLAS_COMPUTE_32F,
+                &MX_ENUM_TILES,
+            )
+        };
+        merge_unique_candidates(&mut candidates, enumerated);
+    }
+    if candidates.is_empty() {
+        unsafe { destroy_handles(desc, adesc, bdesc, cdesc) };
+        return None;
+    }
     let mut chosen = 0;
     if tune
         && candidates.len() > 1
@@ -569,7 +594,7 @@ unsafe fn build_nvfp4_plan(
         return None;
     }
 
-    let mut results: [lt::cublasLtMatmulHeuristicResult_t; HEURISTIC_CANDIDATES] =
+    let mut results: [lt::cublasLtMatmulHeuristicResult_t; 32] =
         unsafe { std::mem::zeroed() };
     let mut returned: i32 = 0;
     let query_ok = unsafe {
@@ -607,7 +632,7 @@ unsafe fn build_nvfp4_plan(
                     cdesc,
                     cdesc,
                     pref,
-                    HEURISTIC_CANDIDATES as i32,
+                    32,
                     results.as_mut_ptr(),
                     &mut returned,
                 ) == ok;

@@ -97,6 +97,22 @@ pub(crate) fn gpu_fase_fused_adamw_step_multi_param(
             Self(std::ptr::null_mut())
         }
     }
+    impl Drop for WsSlot {
+        fn drop(&mut self) {
+            if !self.0.is_null() && context::initialized() {
+                unsafe {
+                    let mut old = Box::from_raw(self.0);
+                    for t in old.tabs {
+                        inner::free_managed(t as *mut c_void);
+                    }
+                    inner::free_managed(old.ntab as *mut c_void);
+                    old.blk_cache.free_all();
+                    let _ = cudarc::driver::sys::cuMemFreeHost(old.stage as *mut c_void);
+                }
+                self.0 = std::ptr::null_mut();
+            }
+        }
+    }
 
     inner::set_oom_context("fase_fused_adamw_multi_param");
     let ws_raw = context::current().with_workspace(|c: &mut WsSlot| {
@@ -372,6 +388,22 @@ pub(crate) fn gpu_fase_fused_lion_step_multi(
     impl Default for WsSlot {
         fn default() -> Self {
             Self(std::ptr::null_mut())
+        }
+    }
+    impl Drop for WsSlot {
+        fn drop(&mut self) {
+            if !self.0.is_null() && context::initialized() {
+                unsafe {
+                    let mut old = Box::from_raw(self.0);
+                    for t in old.tabs {
+                        inner::free_managed(t as *mut c_void);
+                    }
+                    inner::free_managed(old.ntab as *mut c_void);
+                    old.blk_cache.free_all();
+                    let _ = cudarc::driver::sys::cuMemFreeHost(old.stage as *mut c_void);
+                }
+                self.0 = std::ptr::null_mut();
+            }
         }
     }
 

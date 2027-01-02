@@ -84,6 +84,7 @@ pub extern "C" fn nsl_args_init(argc: i32, argv: i64) {
     // B.3 Task 5: print fused-adapter kernel-launch count at exit when
     // NSL_KERNEL_LAUNCH_COUNTER=1.  The counter is always live (cheap
     // atomic increment); the env var only gates the report.
+    #[cfg(feature = "experimental-wrga")]
     if events_on || std::env::var("NSL_KERNEL_LAUNCH_COUNTER").ok().as_deref() == Some("1") {
         unsafe extern "C" {
             fn atexit(cb: extern "C" fn()) -> i32;
@@ -97,6 +98,7 @@ pub extern "C" fn nsl_args_init(argc: i32, argv: i64) {
     // NSL_WRGA_GPU_LAUNCH_COUNTER=1.  Distinguishes real-GPU execution
     // from CPU fallback so tests can assert the fused CUDA path actually
     // fired (not just the math came out right).
+    #[cfg(feature = "experimental-wrga")]
     if events_on || std::env::var("NSL_WRGA_GPU_LAUNCH_COUNTER").ok().as_deref() == Some("1") {
         unsafe extern "C" {
             fn atexit(cb: extern "C" fn()) -> i32;
@@ -238,6 +240,7 @@ pub extern "C" fn nsl_args_init(argc: i32, argv: i64) {
     // parity gate asserts EXACT all_reduce/broadcast totals — with
     // replicated data a no-op reduce is otherwise invisible (identical
     // grads make sum/ws == g either way).
+    #[cfg(feature = "experimental-cpdt")]
     if events_on || std::env::var("NSL_ZERO_COUNTER").ok().as_deref() == Some("1") {
         unsafe extern "C" {
             fn atexit(cb: extern "C" fn()) -> i32;
@@ -259,6 +262,7 @@ pub extern "C" fn nsl_args_init(argc: i32, argv: i64) {
     }
 }
 
+#[cfg(feature = "experimental-cpdt")]
 extern "C" fn nsl_zero_count_atexit() {
     let (rank, ws, all_reduce, broadcast, optim_elems, bucket_members, repl_optim_elems) =
         crate::zero::zero_counter_snapshot();
@@ -488,7 +492,10 @@ extern "C" fn nsl_fase_fused_step_count_atexit() {
     // writes one, and a gate pairing them by ARRIVAL ORDER against per-rank
     // facts (which parameters that rank owns) would silently cross them
     // whenever the ranks happen to exit in the other order.
+    #[cfg(feature = "experimental-cpdt")]
     let (rank, _ws, _ar, _bc, _oe, _bm, _repl) = crate::zero::zero_counter_snapshot();
+    #[cfg(not(feature = "experimental-cpdt"))]
+    let rank: i64 = 0;
     let launches = crate::fase_step::nsl_fase_fused_step_count();
     let table_builds = crate::fase_step::nsl_fase_blk_table_builds();
     let batched = crate::fase_step::nsl_fase_multi_batched_params();

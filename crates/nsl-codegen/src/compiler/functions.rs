@@ -4,10 +4,15 @@ use cranelift_codegen::Context;
 use cranelift_frontend::{FunctionBuilder, FunctionBuilderContext};
 use cranelift_module::Module;
 
+use nsl_ast::arena::AstArena;
 use nsl_ast::decl::ModelMember;
-use nsl_ast::expr::{Expr, ExprKind};
-use nsl_ast::stmt::{Stmt, StmtKind};
-use nsl_ast::visitor::{walk_expr, Visitor};
+use nsl_ast::DecoratorSlice;
+use nsl_ast::expr::ExprKind;
+use nsl_ast::ExprId;
+use nsl_ast::PatternId;
+use nsl_ast::stmt::StmtKind;
+use nsl_ast::StmtId;
+use nsl_ast::visitor::{walk_expr, walk_stmt, Visitor};
 use nsl_semantic::types::Type;
 
 use super::{Compiler, PendingLambda};
@@ -17,11 +22,11 @@ use crate::expr::builtin_returns_owned_ref;
 use crate::tuple_ownership::unparen;
 use crate::types::pointer_type;
 
-fn model_def_from_stmt(stmt: &Stmt) -> Option<&nsl_ast::decl::ModelDef> {
-    match &stmt.kind {
-        StmtKind::ModelDef(md) => Some(md),
-        StmtKind::Decorated { stmt: inner, .. } => match &inner.kind {
-            StmtKind::ModelDef(md) => Some(md),
+fn model_def_from_stmt(arena: &AstArena, stmt: StmtId) -> Option<nsl_ast::decl::ModelDef> {
+    match arena.stmt_kind(stmt) {
+        StmtKind::ModelDef(md) => Some(md.clone()),
+        StmtKind::Decorated { stmt: inner, .. } => match arena.stmt_kind(*inner) {
+            StmtKind::ModelDef(md) => Some(md.clone()),
             _ => None,
         },
         _ => None,
@@ -30,72 +35,74 @@ fn model_def_from_stmt(stmt: &Stmt) -> Option<&nsl_ast::decl::ModelDef> {
 
 /// Every name `stmts` bind to a value: variables, and the parameters of
 /// functions, methods and lambdas.
-fn bound_anywhere(stmts: &[Stmt]) -> std::collections::HashSet<nsl_ast::Symbol> {
+fn bound_anywhere(arena: &AstArena, stmts: &[StmtId]) -> std::collections::HashSet<nsl_ast::Symbol> {
     struct Bound(std::collections::HashSet<nsl_ast::Symbol>);
-    impl nsl_ast::visitor::Visitor for Bound {
-        fn visit_stmt(&mut self, stmt: &Stmt) {
-            match &stmt.kind {
-                StmtKind::FnDef(def) => self.0.extend(def.params.iter().map(|p| p.name)),
+    impl Visitor for Bound {
+        fn visit_stmt(&mut self, arena: &AstArena, stmt: StmtId) {
+            match arena.stmt_kind(stmt) {
+                StmtKind::FnDef(def) => {
+                    self.0.extend(arena.params(def.params).iter().map(|p| p.name));
+                }
                 StmtKind::ModelDef(md) => {
-                    for member in &md.members {
-                        if let nsl_ast::decl::ModelMember::Method(def, _) = member {
-                            self.0.extend(def.params.iter().map(|p| p.name));
+                    for member in arena.model_members(md.members) {
+                        if let ModelMember::Method(def, _) = member {
+                            self.0.extend(arena.params(def.params).iter().map(|p| p.name));
                         }
                     }
                 }
                 _ => {}
             }
-            nsl_ast::visitor::walk_stmt(self, stmt);
+            walk_stmt(self, arena, stmt);
         }
-        fn visit_expr(&mut self, expr: &nsl_ast::expr::Expr) {
-            if let nsl_ast::expr::ExprKind::Lambda { params, .. } = &expr.kind {
-                self.0.extend(params.iter().map(|p| p.name));
+        fn visit_expr(&mut self, arena: &AstArena, expr: ExprId) {
+            if let ExprKind::Lambda { params, .. } = arena.expr_kind(expr) {
+                self.0.extend(arena.lambda_params(*params).iter().map(|p| p.name));
             }
-            nsl_ast::visitor::walk_expr(self, expr);
+            walk_expr(self, arena, expr);
         }
-        fn visit_pattern(&mut self, pattern: &nsl_ast::pattern::Pattern) {
-            crate::dict_lifetime::collect_pattern_syms(pattern, &mut self.0);
+        fn visit_pattern(&mut self, arena: &AstArena, pattern: PatternId) {
+            crate::dict_lifetime::collect_pattern_syms(arena, pattern, &mut self.0);
         }
     }
     let mut bound = Bound(Default::default());
-    for stmt in stmts {
-        nsl_ast::visitor::Visitor::visit_stmt(&mut bound, stmt);
+    for &stmt in stmts {
+        bound.visit_stmt(arena, stmt);
     }
     bound.0
 }
 
 /// The names of the functions declared inside a function, a method or a block.
-fn nested_function_names(stmts: &[Stmt]) -> Vec<nsl_ast::Symbol> {
+fn nested_function_names(arena: &AstArena, stmts: &[StmtId]) -> Vec<nsl_ast::Symbol> {
     struct Names {
         depth: u32,
         found: Vec<nsl_ast::Symbol>,
     }
-    impl nsl_ast::visitor::Visitor for Names {
-        fn visit_stmt(&mut self, stmt: &Stmt) {
+    impl Visitor for Names {
+        fn visit_stmt(&mut self, arena: &AstArena, stmt: StmtId) {
             // A decorator or a model is not a level: its functions are not
             // nested in one.
-            match &stmt.kind {
+            match arena.stmt_kind(stmt) {
                 StmtKind::FnDef(def) => {
                     if self.depth > 0 {
                         self.found.push(def.name);
                     }
                     self.depth += 1;
-                    nsl_ast::visitor::walk_stmt(self, stmt);
+                    walk_stmt(self, arena, stmt);
                     self.depth -= 1;
                 }
-                StmtKind::Decorated { .. } => nsl_ast::visitor::walk_stmt(self, stmt),
+                StmtKind::Decorated { .. } => walk_stmt(self, arena, stmt),
                 StmtKind::ModelDef(md) => {
-                    for member in &md.members {
-                        if let nsl_ast::decl::ModelMember::Method(def, _) = member {
+                    for member in arena.model_members(md.members) {
+                        if let ModelMember::Method(def, _) = member {
                             self.depth += 1;
-                            self.visit_block(&def.body);
+                            self.visit_block(arena, &def.body);
                             self.depth -= 1;
                         }
                     }
                 }
                 _ => {
                     self.depth += 1;
-                    nsl_ast::visitor::walk_stmt(self, stmt);
+                    walk_stmt(self, arena, stmt);
                     self.depth -= 1;
                 }
             }
@@ -105,8 +112,8 @@ fn nested_function_names(stmts: &[Stmt]) -> Vec<nsl_ast::Symbol> {
         depth: 0,
         found: Vec::new(),
     };
-    for stmt in stmts {
-        nsl_ast::visitor::Visitor::visit_stmt(&mut names, stmt);
+    for &stmt in stmts {
+        names.visit_stmt(arena, stmt);
     }
     names.found
 }
@@ -167,24 +174,22 @@ impl Compiler<'_> {
     ///
     /// Until this runs, `self.escape` is `disabled()` — every parameter
     /// escapes, i.e. exactly the pre-analysis behaviour.
-    pub fn build_escape_analysis(&mut self, stmts: &[Stmt]) {
+    pub fn build_escape_analysis(&mut self, stmts: &[StmtId]) {
         let mut defs: std::collections::HashMap<String, nsl_ast::decl::FnDef> =
             std::collections::HashMap::new();
 
         fn collect_fn_defs(
             c: &Compiler<'_>,
-            stmts: &[Stmt],
+            stmts: &[StmtId],
             out: &mut std::collections::HashMap<String, nsl_ast::decl::FnDef>,
         ) {
-            for s in stmts {
-                match &s.kind {
+            for &s in stmts {
+                match c.arena.stmt_kind(s) {
                     StmtKind::FnDef(f) => {
                         out.insert(c.resolve_sym(f.name).to_string(), f.clone());
                     }
                     StmtKind::Decorated { stmt, .. } => {
-                        std::slice::from_ref(stmt.as_ref())
-                            .iter()
-                            .for_each(|inner| collect_fn_defs(c, std::slice::from_ref(inner), out));
+                        collect_fn_defs(c, &[*stmt], out);
                     }
                     _ => {}
                 }
@@ -233,7 +238,7 @@ impl Compiler<'_> {
         // the module that declares it.
         let local_models: std::collections::HashSet<String> = stmts
             .iter()
-            .filter_map(model_def_from_stmt)
+            .filter_map(|&s| model_def_from_stmt(&self.arena, s))
             .map(|md| self.resolve_sym(md.name).to_string())
             .collect();
         for (model, methods) in &self.models.model_method_bodies {
@@ -254,10 +259,10 @@ impl Compiler<'_> {
         let resolve = |sym: nsl_ast::Symbol| {
             interner.resolve(sym.0).unwrap_or("<unknown>").to_string()
         };
-        let receiver = |object: &nsl_ast::expr::Expr| {
+        let receiver = |arena: &AstArena, object: ExprId| {
             use crate::escape::Receiver;
             use nsl_semantic::types::Type;
-            let mut ty = self.node_type(object.id).strip_borrow();
+            let mut ty = self.node_type(arena.expr_id(object)).strip_borrow();
             while let Type::Optional(inner) = ty {
                 ty = inner.strip_borrow();
             }
@@ -268,12 +273,21 @@ impl Compiler<'_> {
                 _ => Receiver::Other,
             }
         };
+        let arena_for = |key: &str| -> &AstArena {
+            if let Some(module) = modules.module_of.get(key) {
+                return imported.arena_for_module(module, &self.arena);
+            }
+            if let Some((model, _)) = key.split_once("::") {
+                return self.model_arena(model);
+            }
+            &self.arena
+        };
         let proofs = self.proofs(stmts, &modules, &local_defs, &local_models);
         self.escape = crate::escape::EscapeAnalysis::analyze_with_proofs(
-            &defs, &modules, &proofs, &receiver, &resolve,
+            &defs, &arena_for, &modules, &proofs, &receiver, &resolve,
         );
         // After it: what a loop body keeps of the loop's names asks it.
-        let nested = nested_function_names(stmts);
+        let nested = nested_function_names(&self.arena, stmts);
         self.registry.nested_fns = nested
             .into_iter()
             .map(|name| self.resolve_sym(name).to_string())
@@ -307,25 +321,25 @@ impl Compiler<'_> {
     /// The functions and methods of `stmts` whose [`crate::OwnershipFacts`]
     /// later modules get, by their keys: called as written and not decorated.
     /// Call after `build_new_returns`.
-    fn listed_defs<'s>(&self, stmts: &'s [Stmt]) -> Vec<(String, &'s nsl_ast::decl::FnDef)> {
+    fn listed_defs(&self, stmts: &[StmtId]) -> Vec<(String, nsl_ast::decl::FnDef)> {
         let mut listed = Vec::new();
-        let mut list = |key: String, def: &'s nsl_ast::decl::FnDef| {
+        let mut list = |key: String, def: nsl_ast::decl::FnDef| {
             if self.plain_functions.contains(&key) {
                 listed.push((key, def));
             }
         };
         // A decorated function, model or method is left out.
-        for stmt in stmts {
-            match &stmt.kind {
-                StmtKind::FnDef(def) => list(self.resolve_sym(def.name).to_string(), def),
+        for &stmt in stmts {
+            match self.arena.stmt_kind(stmt) {
+                StmtKind::FnDef(def) => list(self.resolve_sym(def.name).to_string(), def.clone()),
                 StmtKind::ModelDef(md) => {
                     let model = self.resolve_sym(md.name);
-                    for member in &md.members {
-                        if let nsl_ast::decl::ModelMember::Method(def, decorators) = member
+                    for member in self.arena.model_members(md.members) {
+                        if let ModelMember::Method(def, decorators) = member
                             && decorators.is_empty()
                         {
                             let method = self.resolve_sym(def.name);
-                            list(crate::escape::method_key(model, method), def);
+                            list(crate::escape::method_key(model, method), def.clone());
                         }
                     }
                 }
@@ -350,7 +364,7 @@ impl Compiler<'_> {
     /// (`plain_functions` leaves them out).
     fn proofs(
         &self,
-        stmts: &[Stmt],
+        stmts: &[StmtId],
         modules: &crate::escape::Modules,
         local_defs: &std::collections::HashMap<String, nsl_ast::decl::FnDef>,
         local_models: &std::collections::HashSet<String>,
@@ -377,12 +391,13 @@ impl Compiler<'_> {
         let resolve = |sym: nsl_ast::Symbol| self.resolve_sym(sym).to_string();
         let mut own_methods = Vec::new();
         for (model, methods) in &self.models.model_method_bodies {
+            let arena = self.model_arena(model);
             for (method, def) in methods {
                 let key = crate::escape::method_key(model, method);
                 if local_models.contains(model) {
                     own_methods.push(key);
                 } else if !self.adapts(model) && self.plain_functions.contains(&key) {
-                    let receiver = crate::escape::has_self_param(&key, def, &resolve);
+                    let receiver = crate::escape::has_self_param(arena, &key, def, &resolve);
                     let count = def.params.len() - usize::from(receiver);
                     take(key.clone(), &key, Some(count));
                 }
@@ -420,7 +435,7 @@ impl Compiler<'_> {
 
     /// Which functions and methods hand back only new tensors; see
     /// [`crate::new_tensors`].
-    fn build_new_returns(&mut self, stmts: &[Stmt]) {
+    fn build_new_returns(&mut self, stmts: &[StmtId]) {
         type Bodies = std::collections::HashMap<String, Option<Vec<String>>>;
         // Two bodies under one key: neither is known to be the one called.
         fn add(bodies: &mut Bodies, key: String, needs: Option<Vec<String>>) {
@@ -440,10 +455,11 @@ impl Compiler<'_> {
         // The functions and methods of this module that are called as written,
         // for `plain_functions`. `@no_grad` changes nothing about the call.
         let mut as_written = std::collections::HashSet::new();
-        let only_no_grad = |decorators: &[nsl_ast::decl::Decorator]| {
-            decorators
+        let only_no_grad = |decorators: DecoratorSlice| {
+            self.arena
+                .decorators(decorators)
                 .iter()
-                .all(|d| matches!(d.name.as_slice(), [name] if self.resolve_sym(*name) == "no_grad"))
+                .all(|d| matches!(self.arena.symbols(d.name), [name] if self.resolve_sym(*name) == "no_grad"))
         };
         // An adapter rewrites the body of the model it targets.
         let adapted = |model: &str| {
@@ -452,16 +468,17 @@ impl Compiler<'_> {
                 .iter()
                 .any(|site| site.target_model == model)
         };
-        for stmt in stmts {
-            let (stmt, decorated, unchanged) = match &stmt.kind {
+        for &stmt in stmts {
+            let (stmt, decorated, unchanged) = match *self.arena.stmt_kind(stmt) {
                 StmtKind::Decorated { stmt, decorators } => {
-                    (stmt.as_ref(), true, only_no_grad(decorators))
+                    (stmt, true, only_no_grad(decorators))
                 }
                 _ => (stmt, false, true),
             };
-            match &stmt.kind {
+            match self.arena.stmt_kind(stmt) {
                 StmtKind::FnDef(def) => {
-                    let needs = if decorated { None } else { self.new_return_needs(def) };
+                    let def = def.clone();
+                    let needs = if decorated { None } else { self.new_return_needs(&def) };
                     let key = self.resolve_sym(def.name).to_string();
                     if unchanged {
                         as_written.insert(key.clone());
@@ -469,7 +486,7 @@ impl Compiler<'_> {
                     tuple_bodies
                         .entry(key.clone())
                         .and_modify(|seen| *seen = None)
-                        .or_insert(unchanged.then_some(def));
+                        .or_insert(unchanged.then_some(def.clone()));
                     plain_bodies
                         .entry(key.clone())
                         .and_modify(|seen| *seen = None)
@@ -478,25 +495,25 @@ impl Compiler<'_> {
                 }
                 StmtKind::ModelDef(md) => {
                     let model = self.resolve_sym(md.name).to_string();
-                    for member in &md.members {
-                        if let nsl_ast::decl::ModelMember::Method(def, decorators) = member {
+                    for member in self.arena.model_members(md.members) {
+                        if let ModelMember::Method(def, decorators) = member {
                             let plain = !decorated && !adapted(&model) && decorators.is_empty();
                             let needs = if plain { self.new_return_needs(def) } else { None };
                             let method = self.resolve_sym(def.name);
                             let key = crate::escape::method_key(&model, method);
                             let unchanged =
-                                !decorated && !adapted(&model) && only_no_grad(decorators);
+                                !decorated && !adapted(&model) && only_no_grad(*decorators);
                             if unchanged {
                                 as_written.insert(key.clone());
                             }
                             tuple_bodies
                                 .entry(key.clone())
                                 .and_modify(|seen| *seen = None)
-                                .or_insert(unchanged.then_some(def));
+                                .or_insert(unchanged.then_some(def.clone()));
                             plain_bodies
                                 .entry(key.clone())
                                 .and_modify(|seen| *seen = None)
-                                .or_insert(plain.then_some(def));
+                                .or_insert(plain.then_some(def.clone()));
                             add(&mut bodies, key, needs);
                         }
                     }
@@ -513,8 +530,9 @@ impl Compiler<'_> {
             if local_models.contains(model) || adapted(model) {
                 continue;
             }
+            let model_arena = self.model_arena(model);
             for (method, def) in methods {
-                let needs = self.imported_new_return_needs(def, &is_function);
+                let needs = self.imported_new_return_needs(model_arena, def, &is_function);
                 add(&mut bodies, crate::escape::method_key(model, method), needs);
             }
         }
@@ -524,7 +542,7 @@ impl Compiler<'_> {
         // of this module may shadow are judged here alone.
         if self.facts_apply() {
             let facts = &self.compile_options.imported_model.functions.facts;
-            let bound: std::collections::HashSet<&str> = bound_anywhere(stmts)
+            let bound: std::collections::HashSet<&str> = bound_anywhere(&self.arena, stmts)
                 .into_iter()
                 .map(|name| self.resolve_sym(name))
                 .collect();
@@ -546,7 +564,7 @@ impl Compiler<'_> {
             }
         }
         // A function declared inside another takes the name where it is called.
-        for name in nested_function_names(stmts) {
+        for name in nested_function_names(&self.arena, stmts) {
             let name = self.resolve_sym(name).to_string();
             as_written.remove(&name);
             plain_bodies.remove(&name);
@@ -556,7 +574,7 @@ impl Compiler<'_> {
         self.plain_functions = as_written;
         // The position `i` of the tuple `key` returns is under `key#i`.
         for (key, def) in tuple_bodies {
-            let positions = def.and_then(|def| self.tuple_return_needs(def));
+            let positions = def.and_then(|def| self.tuple_return_needs(&def));
             for (i, needs) in positions.into_iter().flatten().enumerate() {
                 add(&mut bodies, format!("{key}#{i}"), needs);
             }
@@ -564,7 +582,7 @@ impl Compiler<'_> {
         self.new_returns = crate::new_tensors::new_returns(bodies);
         let handles = plain_bodies
             .into_iter()
-            .filter(|(_, def)| def.is_some_and(|def| self.returns_handles(def)))
+            .filter(|(_, def)| def.is_some_and(|def| self.returns_handles(&def)))
             .map(|(key, _)| key);
         self.handle_returns = self.new_returns.iter().cloned().chain(handles).collect();
     }
@@ -577,7 +595,7 @@ impl Compiler<'_> {
 
     /// What this compile proved of the functions and methods `stmts` define,
     /// for the modules compiled after it. Call after the escape analysis.
-    pub(crate) fn ownership_facts(&self, stmts: &[Stmt]) -> crate::OwnershipFacts {
+    pub(crate) fn ownership_facts(&self, stmts: &[StmtId]) -> crate::OwnershipFacts {
         let mut facts = crate::OwnershipFacts::default();
         // With a nested function of a builtin's name no verdict is trusted.
         if !self.facts_apply() || self.escape.judges_nested_fns() {
@@ -625,26 +643,26 @@ impl Compiler<'_> {
             compiler: &'a crate::compiler::Compiler<'c>,
             every: bool,
         }
-        impl nsl_ast::visitor::Visitor for Returns<'_, '_> {
-            fn visit_stmt(&mut self, stmt: &Stmt) {
-                match &stmt.kind {
+        impl Visitor for Returns<'_, '_> {
+            fn visit_stmt(&mut self, arena: &AstArena, stmt: StmtId) {
+                match arena.stmt_kind(stmt) {
                     StmtKind::Return(value) => {
-                        self.every &= value.as_ref().is_some_and(|value| {
-                            self.compiler.node_type(value.id).is_tensor()
+                        self.every &= value.is_some_and(|value| {
+                            self.compiler.node_type(arena.expr_id(value)).is_tensor()
                                 && (self.compiler.expr_is_owning_tensor_method_call(value)
                                     || self.compiler.is_new_tensor(value))
                         });
                     }
                     StmtKind::FnDef(_) => self.every = false,
-                    _ => nsl_ast::visitor::walk_stmt(self, stmt),
+                    _ => walk_stmt(self, arena, stmt),
                 }
             }
         }
         let mut returns = Returns { compiler: self, every: true };
-        for stmt in &def.body.stmts {
-            nsl_ast::visitor::Visitor::visit_stmt(&mut returns, stmt);
+        for &stmt in self.arena.stmts(def.body.stmts) {
+            returns.visit_stmt(&self.arena, stmt);
         }
-        returns.every && crate::new_tensors::always_returns(&def.body)
+        returns.every && crate::new_tensors::always_returns(&self.arena, &def.body)
     }
 
     /// [`Compiler::new_return_needs`] for a method of an imported module,
@@ -652,6 +670,7 @@ impl Compiler<'_> {
     /// builtin that makes a new tensor whatever it is given.
     fn imported_new_return_needs(
         &self,
+        arena: &AstArena,
         def: &nsl_ast::decl::FnDef,
         is_function: &dyn Fn(&str) -> bool,
     ) -> Option<Vec<String>> {
@@ -660,20 +679,19 @@ impl Compiler<'_> {
             rests: crate::new_tensors::Rests,
             every: bool,
         }
-        impl nsl_ast::visitor::Visitor for Returns<'_> {
-            fn visit_stmt(&mut self, stmt: &Stmt) {
-                match &stmt.kind {
+        impl Visitor for Returns<'_> {
+            fn visit_stmt(&mut self, arena: &AstArena, stmt: StmtId) {
+                match arena.stmt_kind(stmt) {
                     StmtKind::Return(value) => {
                         self.every &= value
-                            .as_ref()
-                            .is_some_and(|value| self.values.is_new(value, &mut self.rests));
+                            .is_some_and(|value| self.values.is_new(arena, value, &mut self.rests));
                     }
                     StmtKind::FnDef(_) => self.every = false,
-                    _ => nsl_ast::visitor::walk_stmt(self, stmt),
+                    _ => walk_stmt(self, arena, stmt),
                 }
             }
         }
-        if !crate::new_tensors::always_returns(&def.body) {
+        if !crate::new_tensors::always_returns(arena, &def.body) {
             return None;
         }
         let name = |sym: nsl_ast::Symbol| self.resolve_sym(sym).to_string();
@@ -686,13 +704,14 @@ impl Compiler<'_> {
             rests: Default::default(),
             every: true,
         };
-        for stmt in &def.body.stmts {
-            nsl_ast::visitor::Visitor::visit_stmt(&mut returns, stmt);
+        for &stmt in arena.stmts(def.body.stmts) {
+            returns.visit_stmt(arena, stmt);
         }
         // A callee the body binds is not the builtin of its name.
-        let bound = crate::escape::bound_names(&def.body);
+        let bound = crate::escape::bound_names(arena, &def.body);
+        let params = arena.params(def.params);
         let shadowed = returns.rests.names.iter().any(|name| {
-            bound.contains(name) || def.params.iter().any(|param| param.name == *name)
+            bound.contains(name) || params.iter().any(|param| param.name == *name)
         });
         (returns.every && !shadowed && returns.rests.functions.is_empty()).then(Vec::new)
     }
@@ -701,11 +720,11 @@ impl Compiler<'_> {
     /// [`crate::stored_refs`].
     fn build_stored_refs(
         &mut self,
-        stmts: &[Stmt],
+        stmts: &[StmtId],
         functions: &std::collections::HashMap<String, nsl_ast::decl::FnDef>,
     ) {
-        let models: Vec<&nsl_ast::decl::ModelDef> =
-            stmts.iter().filter_map(model_def_from_stmt).collect();
+        let models: Vec<nsl_ast::decl::ModelDef> =
+            stmts.iter().filter_map(|&s| model_def_from_stmt(&self.arena, s)).collect();
         let local_models: std::collections::HashSet<String> = models
             .iter()
             .map(|md| self.resolve_sym(md.name).to_string())
@@ -713,12 +732,16 @@ impl Compiler<'_> {
         let mut local: std::collections::HashMap<String, &nsl_ast::decl::FnDef> =
             functions.iter().map(|(name, def)| (name.clone(), def)).collect();
         let mut imported = std::collections::HashMap::new();
+        let mut imported_arenas: std::collections::HashMap<String, &AstArena> =
+            std::collections::HashMap::new();
         for (model, methods) in &self.models.model_method_bodies {
+            let model_arena = self.model_arena(model);
             for (method, def) in methods {
                 let key = crate::escape::method_key(model, method);
                 if local_models.contains(model) {
                     local.insert(key, def);
                 } else {
+                    imported_arenas.insert(key.clone(), model_arena);
                     imported.insert(key, def);
                 }
             }
@@ -726,10 +749,15 @@ impl Compiler<'_> {
         // A function of an imported module, when one module declares the
         // name and this one does not.
         let mut declared_twice = std::collections::HashSet::new();
-        for fns in self.compile_options.imported_model.functions.by_module.values() {
+        let imp = &self.compile_options.imported_model.functions;
+        for (mod_name, fns) in &imp.by_module {
+            let mod_arena = imp.arena_for_module(mod_name, &self.arena);
             for (name, def) in fns {
-                if !local.contains_key(name) && imported.insert(name.clone(), def).is_some() {
-                    declared_twice.insert(name.clone());
+                if !local.contains_key(name) {
+                    imported_arenas.insert(name.clone(), mod_arena);
+                    if imported.insert(name.clone(), def).is_some() {
+                        declared_twice.insert(name.clone());
+                    }
                 }
             }
         }
@@ -739,43 +767,56 @@ impl Compiler<'_> {
         let resolve = |sym: nsl_ast::Symbol| {
             interner.resolve(sym.0).unwrap_or("<unknown>").to_string()
         };
-        let untaken = |patterns: &[nsl_ast::pattern::Pattern], value: &nsl_ast::expr::Expr| {
+        let untaken = |arena: &AstArena, patterns: &[PatternId], value: ExprId| {
             let mut leaves = Vec::new();
-            let ty = Some(self.node_type(value.id));
-            crate::tuple_ownership::pattern_leaves(self, patterns, ty, &mut leaves);
+            let ty = Some(self.node_type(arena.expr_id(value)));
+            crate::tuple_ownership::pattern_leaves_in(arena, self, patterns, ty, &mut leaves);
             leaves
                 .into_iter()
                 .filter(|(.., ty)| !ty.as_ref().is_some_and(nsl_semantic::types::Type::is_tensor))
                 .map(|(name, ..)| name)
                 .collect()
         };
-        let reads_tuple_tensor = |value: &nsl_ast::expr::Expr| self.reads_tuple_tensor(value);
-        let is_tensor = |value: &nsl_ast::expr::Expr| self.node_type(value.id).is_tensor();
-        let holds_no_tensor =
-            |value: &nsl_ast::expr::Expr| holds_no_tensor(self.node_type(value.id));
-        let is_container =
-            |value: &nsl_ast::expr::Expr| is_container(self.node_type(value.id));
-        let lists_containers =
-            |value: &nsl_ast::expr::Expr| lists_containers(self.node_type(value.id));
-        let declares_tensor =
-            |declared: Option<&nsl_ast::types::TypeExpr>| self.declares_tensor(declared);
-        let is_model = |object: &nsl_ast::expr::Expr| match self.node_type(object.id).strip_borrow() {
-            Type::Model { .. } => true,
-            // The types of an imported body are not known here.
-            Type::Unknown => matches!(object.kind, ExprKind::SelfRef),
-            _ => false,
+        let reads_tuple_tensor =
+            |arena: &AstArena, value: ExprId| self.reads_tuple_tensor(arena, value);
+        let is_tensor =
+            |arena: &AstArena, value: ExprId| self.node_type(arena.expr_id(value)).is_tensor();
+        let holds_no_tensor = |arena: &AstArena, value: ExprId| {
+            holds_no_tensor(self.node_type(arena.expr_id(value)))
         };
-        let lends_elements = |value: &nsl_ast::expr::Expr| {
+        let is_container =
+            |arena: &AstArena, value: ExprId| is_container(self.node_type(arena.expr_id(value)));
+        let lists_containers = |arena: &AstArena, value: ExprId| {
+            lists_containers(self.node_type(arena.expr_id(value)))
+        };
+        let declares_tensor = |arena: &AstArena, declared: Option<nsl_ast::TypeExprId>| {
+            self.declares_tensor(arena, declared)
+        };
+        let is_model = |arena: &AstArena, object: ExprId| {
+            match self.node_type(arena.expr_id(object)).strip_borrow() {
+                Type::Model { .. } => true,
+                // The types of an imported body are not known here.
+                Type::Unknown => matches!(arena.expr_kind(object), ExprKind::SelfRef),
+                _ => false,
+            }
+        };
+        let lends_elements = |arena: &AstArena, value: ExprId| {
             use nsl_semantic::types::Type;
-            let ty = self.node_type(value.id);
+            let ty = self.node_type(arena.expr_id(value));
             !matches!(ty.strip_borrow(), Type::Dict(..) | Type::Str) && !ty.is_tensor()
         };
-        let keeps = |is_local: &dyn Fn(nsl_ast::Symbol) -> bool,
+        let keeps = |arena: &AstArena,
+                     is_local: &dyn Fn(nsl_ast::Symbol) -> bool,
                      name: nsl_ast::Symbol,
                      body: &nsl_ast::stmt::Block| {
-            self.body_may_keep(is_local, name, body)
+            self.body_may_keep(arena, is_local, name, body)
+        };
+        let arena_for = |key: &str| -> &AstArena {
+            imported_arenas.get(key).copied().unwrap_or(&self.arena)
         };
         let program = crate::stored_refs::Program {
+            local_arena: &self.arena,
+            imported_arena: &arena_for,
             local,
             imported,
             stmts,
@@ -809,7 +850,23 @@ impl Compiler<'_> {
 
     // ── Pass 2: Compile function bodies ─────────────────────────────
 
-    pub fn compile_user_functions(&mut self, stmts: &[Stmt]) -> Result<(), CodegenError> {
+    pub fn compile_user_functions(&mut self, stmts: &[StmtId]) -> Result<(), CodegenError> {
+        self.compile_user_functions_selective(stmts, None, None, true)
+    }
+
+    /// Compile user functions selectively for per-definition incremental object
+    /// generation:
+    /// - When `only_fn` is `Some(name)`, only compiles `FnDef` matching `name`.
+    /// - When `skip_fns` is `Some(set)`, skips compiling `FnDef`s in `set`.
+    /// - When `compile_structs_and_models` is false, omits struct/model
+    ///   constructors and methods (emitted in the companion harness object).
+    pub fn compile_user_functions_selective(
+        &mut self,
+        stmts: &[StmtId],
+        skip_fns: Option<&std::collections::HashSet<String>>,
+        only_fn: Option<&str>,
+        compile_structs_and_models: bool,
+    ) -> Result<(), CodegenError> {
         // Interprocedural escape facts must exist before the first body is
         // lowered — call sites consult them for callees not yet compiled.
         if self.escape.is_empty() {
@@ -821,6 +878,7 @@ impl Compiler<'_> {
         // here, before `main` emits the execution fingerprint that must
         // carry it (see the field doc).
         let first_moment_bf16 = crate::stmt_train::contract::program_requests_bf16_first_moment(
+            &self.arena,
             stmts,
             &|sym| self.resolve_sym(sym).to_string(),
         );
@@ -831,7 +889,7 @@ impl Compiler<'_> {
         // -- and so before any train/distill/grad block -- is lowered.
         self.free_fn_bodies = stmts
             .iter()
-            .filter_map(|s| match &s.kind {
+            .filter_map(|&s| match self.arena.stmt_kind(s) {
                 StmtKind::FnDef(fn_def) => {
                     Some((self.resolve_sym(fn_def.name).to_string(), fn_def.clone()))
                 }
@@ -841,8 +899,10 @@ impl Compiler<'_> {
 
         self.registry.new_closure_fns = stmts
             .iter()
-            .filter_map(|s| match &s.kind {
-                StmtKind::FnDef(def) if crate::closure::returns_new_closures(&def.body) => {
+            .filter_map(|&s| match self.arena.stmt_kind(s) {
+                StmtKind::FnDef(def)
+                    if crate::closure::returns_new_closures(&self.arena, &def.body) =>
+                {
                     Some(self.resolve_sym(def.name).to_string())
                 }
                 _ => None,
@@ -851,10 +911,10 @@ impl Compiler<'_> {
 
         let fn_defs: Vec<_> = stmts
             .iter()
-            .filter_map(|s| match &s.kind {
+            .filter_map(|&s| match self.arena.stmt_kind(s) {
                 StmtKind::FnDef(fn_def) => Some(fn_def.clone()),
                 StmtKind::Decorated { stmt, .. } => {
-                    if let StmtKind::FnDef(fn_def) = &stmt.kind {
+                    if let StmtKind::FnDef(fn_def) = self.arena.stmt_kind(*stmt) {
                         Some(fn_def.clone())
                     } else {
                         None
@@ -865,44 +925,86 @@ impl Compiler<'_> {
             .collect();
 
         for fn_def in &fn_defs {
+            let fn_name = self.resolve_sym(fn_def.name);
+            if let Some(only) = only_fn
+                && fn_name != only
+            {
+                continue;
+            }
+            if let Some(skip) = skip_fns
+                && skip.contains(fn_name)
+            {
+                continue;
+            }
             self.compile_fn_def(fn_def)?;
         }
 
-        #[allow(clippy::type_complexity)]
-        let layouts: Vec<(String, Vec<(cl_types::Type, usize)>, usize)> = self
-            .types
-            .struct_layouts
-            .iter()
-            .filter(|(name, _)| {
-                !self.models.model_methods.contains_key(*name)
-                    && !self.models.imported_model_names.contains(*name)
-            })
-            .map(|(name, layout)| {
-                let fields: Vec<_> = layout
-                    .fields
-                    .iter()
-                    .map(|f| (f.cl_type, f.offset))
-                    .collect();
-                (name.clone(), fields, layout.total_size)
-            })
-            .collect();
+        if compile_structs_and_models {
+            #[allow(clippy::type_complexity)]
+            let layouts: Vec<(String, Vec<(cl_types::Type, usize)>, usize)> = self
+                .types
+                .struct_layouts
+                .iter()
+                .filter(|(name, _)| {
+                    !self.models.model_methods.contains_key(*name)
+                        && !self.models.imported_model_names.contains(*name)
+                })
+                .map(|(name, layout)| {
+                    let fields: Vec<_> = layout
+                        .fields
+                        .iter()
+                        .map(|f| (f.cl_type, f.offset))
+                        .collect();
+                    (name.clone(), fields, layout.total_size)
+                })
+                .collect();
 
-        for (name, fields, total_size) in &layouts {
-            self.compile_struct_constructor(name, fields, *total_size)?;
-        }
+            for (name, fields, total_size) in &layouts {
+                self.compile_struct_constructor(name, fields, *total_size)?;
+            }
 
-        // Compile model constructors and methods
-        let model_defs: Vec<_> = stmts
-            .iter()
-            .filter_map(|s| model_def_from_stmt(s).cloned())
-            .collect();
-        for md in &model_defs {
-            self.compile_model_constructor(md)?;
+            // Compile model constructors and methods
+            let model_defs: Vec<_> = stmts
+                .iter()
+                .filter_map(|&s| model_def_from_stmt(&self.arena, s))
+                .collect();
+            for md in &model_defs {
+                self.compile_model_constructor(md)?;
+            }
+            self.compile_model_methods(stmts)?;
+            // M62 Task 6: define bodies for @export model method impls using
+            // WeightPtrsArray self-resolution (weight-pointer array, not struct ptr).
+            self.compile_export_model_methods(stmts)?;
+        } else {
+            #[allow(clippy::type_complexity)]
+            let layouts: Vec<(String, Vec<(cl_types::Type, usize)>, usize)> = self
+                .types
+                .struct_layouts
+                .iter()
+                .filter(|(name, _)| {
+                    self.registry
+                        .functions
+                        .get(*name)
+                        .is_some_and(|(func_id, _)| {
+                            self.module.declarations().get_function_decl(*func_id).linkage
+                                != cranelift_module::Linkage::Import
+                        })
+                        && !self.models.model_methods.contains_key(*name)
+                        && !self.models.imported_model_names.contains(*name)
+                })
+                .map(|(name, layout)| {
+                    let fields: Vec<_> = layout
+                        .fields
+                        .iter()
+                        .map(|f| (f.cl_type, f.offset))
+                        .collect();
+                    (name.clone(), fields, layout.total_size)
+                })
+                .collect();
+            for (name, fields, total_size) in &layouts {
+                self.compile_struct_constructor(name, fields, *total_size)?;
+            }
         }
-        self.compile_model_methods(stmts)?;
-        // M62 Task 6: define bodies for @export model method impls using
-        // WeightPtrsArray self-resolution (weight-pointer array, not struct ptr).
-        self.compile_export_model_methods(stmts)?;
 
         self.compile_pending_lambdas()?;
         Ok(())
@@ -974,7 +1076,7 @@ impl Compiler<'_> {
         builder: &mut FunctionBuilder,
         state: &mut FuncState,
         md: &nsl_ast::decl::ModelDef,
-        init: &nsl_ast::expr::Expr,
+        init: ExprId,
         cl_type: cranelift_codegen::ir::Type,
         slot: impl FnOnce(&mut FunctionBuilder) -> (Value, i64),
     ) -> Result<(), CodegenError> {
@@ -1002,11 +1104,11 @@ impl Compiler<'_> {
         builder: &mut FunctionBuilder,
         state: &mut FuncState,
         md: &nsl_ast::decl::ModelDef,
-        init: &nsl_ast::expr::Expr,
+        init: ExprId,
         (object, offset): (Value, i64),
         val: Value,
     ) -> Result<(), CodegenError> {
-        let ty = self.node_type(init.id);
+        let ty = self.node_type(self.arena.expr_id(init));
         let tensor = ty.is_tensor()
             || matches!(ty, Type::Optional(inner) if inner.is_tensor());
         if !tensor
@@ -1015,14 +1117,15 @@ impl Compiler<'_> {
         {
             return Ok(());
         }
-        match &crate::tuple_ownership::unparen(init).kind {
+        let unp = unparen(&self.arena, init);
+        match *self.arena.expr_kind(unp) {
             ExprKind::MemberAccess { .. } => {
                 // 1 retains; see `nsl_tensor_slot_hold`.
                 let slot = builder.ins().iadd_imm_s(object, offset);
                 let how = builder.ins().iconst(cl_types::I8, 1);
                 self.compile_call_by_name(builder, "nsl_tensor_slot_hold", &[slot, val, how])?;
             }
-            ExprKind::Ident(name) if md.params.iter().any(|p| p.name == *name) => {}
+            ExprKind::Ident(name) if self.arena.params(md.params).iter().any(|p| p.name == name) => {}
             _ => {
                 self.compile_call_by_name(builder, "nsl_tensor_lend_uncounted", &[val])?;
             }
@@ -1035,15 +1138,16 @@ impl Compiler<'_> {
     /// is called can keep it with no reference of its own (`w: Tensor =
     /// [x][0]`), also inside what it returns, where no test of the stored
     /// value sees it. Builtins and tensor methods keep none.
-    fn may_keep_a_temporary(&self, state: &FuncState, init: &Expr) -> bool {
+    fn may_keep_a_temporary(&self, state: &FuncState, init: ExprId) -> bool {
         struct Handed<'a, 'c> {
             compiler: &'a Compiler<'c>,
             state: &'a FuncState,
             found: bool,
         }
         impl Handed<'_, '_> {
-            fn builtin(&self, callee: &Expr) -> bool {
-                match &unparen(callee).kind {
+            fn builtin(&self, arena: &AstArena, callee: ExprId) -> bool {
+                let u = unparen(arena, callee);
+                match arena.expr_kind(u) {
                     ExprKind::Ident(name) => {
                         let text = self.compiler.resolve_sym(*name);
                         builtin_returns_owned_ref(text)
@@ -1051,34 +1155,29 @@ impl Compiler<'_> {
                             && !self.state.variables.contains_key(name)
                     }
                     ExprKind::MemberAccess { object, .. } => {
-                        self.compiler.node_type(object.id).is_tensor()
+                        self.compiler.node_type(arena.expr_id(*object)).is_tensor()
                     }
                     _ => false,
                 }
             }
 
-            fn hand<'e>(&mut self, callee: &Expr, args: impl Iterator<Item = &'e Expr>) {
-                if self.builtin(callee) {
+            fn hand(&mut self, arena: &AstArena, callee: ExprId, args: &[ExprId]) {
+                if self.builtin(arena, callee) {
                     return;
                 }
-                for arg in args {
-                    // A name is a parameter or a constant, not a temporary.
-                    self.found |= !matches!(unparen(arg).kind, ExprKind::Ident(_))
-                        && !holds_no_tensor(self.compiler.node_type(arg.id));
+                for &arg in args {
+                    let u = unparen(arena, arg);
+                    self.found |= !matches!(arena.expr_kind(u), ExprKind::Ident(_))
+                        && !holds_no_tensor(self.compiler.node_type(arena.expr_id(arg)));
                 }
             }
 
-            /// A list, dict or tuple takes a reference to an element only when
-            /// the checker types it as a tensor. Any other computed element
-            /// (`t * 2.0` of an unannotated `t`) may be a temporary that it
-            /// holds with none.
-            fn keep<'e>(&mut self, elements: impl Iterator<Item = &'e Expr>) {
-                for element in elements {
-                    let ty = self.compiler.node_type(element.id);
+            fn keep(&mut self, arena: &AstArena, elements: &[ExprId]) {
+                for &element in elements {
+                    let ty = self.compiler.node_type(arena.expr_id(element));
+                    let u = unparen(arena, element);
                     self.found |= !matches!(
-                        unparen(element).kind,
-                        // A name is no temporary, and a literal's own
-                        // elements are looked at when it is visited.
+                        arena.expr_kind(u),
                         ExprKind::Ident(_)
                             | ExprKind::ListLiteral(_)
                             | ExprKind::TupleLiteral(_)
@@ -1089,34 +1188,41 @@ impl Compiler<'_> {
             }
         }
         impl Visitor for Handed<'_, '_> {
-            fn visit_expr(&mut self, expr: &Expr) {
-                match &expr.kind {
+            fn visit_expr(&mut self, arena: &AstArena, expr: ExprId) {
+                match *arena.expr_kind(expr) {
                     ExprKind::Call { callee, args } => {
-                        self.hand(callee, args.iter().map(|arg| &arg.value));
+                        let vals: Vec<ExprId> =
+                            arena.args(args).iter().map(|arg| arg.value).collect();
+                        self.hand(arena, callee, &vals);
                     }
                     // `x |> f(y)` is `f(x, y)`.
                     ExprKind::Pipe { left, right } => {
-                        let (callee, rest) = match &right.kind {
-                            ExprKind::Call { callee, args } => (callee.as_ref(), args.as_slice()),
-                            _ => (right.as_ref(), &[][..]),
+                        let (callee, mut vals) = match *arena.expr_kind(right) {
+                            ExprKind::Call { callee, args } => (
+                                callee,
+                                arena.args(args).iter().map(|a| a.value).collect::<Vec<_>>(),
+                            ),
+                            _ => (right, Vec::new()),
                         };
-                        let args = std::iter::once(left.as_ref()).chain(rest.iter().map(|a| &a.value));
-                        self.hand(callee, args);
+                        vals.insert(0, left);
+                        self.hand(arena, callee, &vals);
                     }
                     // Its statements can do anything.
                     ExprKind::BlockExpr(_) => self.found = true,
                     ExprKind::ListLiteral(items) | ExprKind::TupleLiteral(items) => {
-                        self.keep(items.iter());
+                        self.keep(arena, arena.exprs(items));
                     }
                     ExprKind::DictLiteral(entries) => {
-                        self.keep(entries.iter().map(|(_, value)| value));
+                        let vals: Vec<ExprId> =
+                            arena.pair_exprs(entries).iter().map(|&(_, v)| v).collect();
+                        self.keep(arena, &vals);
                     }
                     ExprKind::ListComp { element, .. } => {
-                        self.keep(std::iter::once(element.as_ref()));
+                        self.keep(arena, &[element]);
                     }
                     _ => {}
                 }
-                walk_expr(self, expr);
+                walk_expr(self, arena, expr);
             }
         }
         let mut handed = Handed {
@@ -1124,26 +1230,15 @@ impl Compiler<'_> {
             state,
             found: false,
         };
-        handed.visit_expr(init);
+        handed.visit_expr(&self.arena, init);
         handed.found
     }
 
-    /// Release the tensors that `init` made on the way to `val`, the value
-    /// now stored in a field or an element of one, as the end of a `let`
-    /// statement does for its own.
-    ///
-    /// None is released where something `init` calls may have kept one (see
-    /// [`Self::may_keep_a_temporary`]): they stay allocated.
-    ///
-    /// A value with no reference of its own (one handed back by a callee that
-    /// counted none) can be one of those temporaries. Which it is shows only
-    /// when the program runs: the temporary that equals the stored value is
-    /// not released, and its reference is the field's.
     fn free_initializer_temporaries(
         &mut self,
         builder: &mut FunctionBuilder,
         state: &mut FuncState,
-        init: &Expr,
+        init: ExprId,
         val: Value,
     ) -> Result<(), CodegenError> {
         if self.may_keep_a_temporary(state, init) {
@@ -1191,7 +1286,7 @@ impl Compiler<'_> {
             state.current_block = Some(entry);
 
             // Bind constructor params as variables
-            for (i, param) in md.params.iter().enumerate() {
+            for (i, param) in self.arena.params(md.params).iter().enumerate() {
                 let param_val = builder.block_params(entry)[i];
                 let cl_type = if i < sig.params.len() {
                     sig.params[i].value_type
@@ -1222,7 +1317,7 @@ impl Compiler<'_> {
                     .iter()
                     .map(|f| (f.name.clone(), f.cl_type, f.offset))
                     .collect();
-                let members_clone: Vec<_> = md.members.clone();
+                let members_clone: Vec<_> = self.arena.model_members(md.members).to_vec();
                 for member in &members_clone {
                     if let ModelMember::LayerDecl {
                         name,
@@ -1235,9 +1330,9 @@ impl Compiler<'_> {
 
                         // Check if this is a FixedArray field → generate init loop
                         if let nsl_ast::types::TypeExprKind::FixedArray { size, .. } =
-                            &type_ann.kind
+                            *self.arena.type_kind(*type_ann)
                         {
-                            let arr_size = *size;
+                            let arr_size = size;
                             if let Some((_fname, _cl_type, field_offset)) =
                                 field_info.iter().find(|(n, _, _)| *n == field_name)
                             {
@@ -1245,10 +1340,11 @@ impl Compiler<'_> {
                                 // `= [M(a), M(b)]`: element i is item i. The
                                 // loop below would store the LIST in every
                                 // slot, read back later as an `M`.
-                                if let Some(init_expr) = init
-                                    && let nsl_ast::expr::ExprKind::ListLiteral(items) =
-                                        &init_expr.kind
+                                if let Some(init_expr) = *init
+                                    && let ExprKind::ListLiteral(items) =
+                                        *self.arena.expr_kind(init_expr)
                                 {
+                                    let items = self.arena.exprs(items).to_vec();
                                     if items.len() as i64 != arr_size {
                                         return Err(CodegenError::new(format!(
                                             "the list initialising `{field_name}` has {} \
@@ -1256,7 +1352,7 @@ impl Compiler<'_> {
                                             items.len()
                                         )));
                                     }
-                                    for (i, item) in items.iter().enumerate() {
+                                    for (i, item) in items.into_iter().enumerate() {
                                         let offset = (field_offset + i * 8) as i64;
                                         self.store_initializer(
                                             &mut builder, &mut state, md, item, cl_types::I64,
@@ -1265,8 +1361,7 @@ impl Compiler<'_> {
                                     }
                                     continue;
                                 }
-                                if let Some(init_expr) = init {
-                                    let init_expr_clone = init_expr.clone();
+                                if let Some(init_expr) = *init {
                                     // Generate loop: for i in 0..arr_size, compile init, store at ptr+field_offset+i*8
                                     let counter_var = builder.declare_var(cl_types::I64);
                                     let zero = builder.ins().iconst(cl_types::I64, 0);
@@ -1300,7 +1395,7 @@ impl Compiler<'_> {
                                         &mut builder,
                                         &mut state,
                                         md,
-                                        &init_expr_clone,
+                                        init_expr,
                                         cl_types::I64,
                                         |builder| {
                                             let counter = builder.use_var(counter_var);
@@ -1346,7 +1441,7 @@ impl Compiler<'_> {
                         if let Some((_fname, cl_type, offset)) =
                             field_info.iter().find(|(n, _, _)| *n == field_name)
                         {
-                            if let Some(init_expr) = init {
+                            if let Some(init_expr) = *init {
                                 let offset = *offset as i64;
                                 self.store_initializer(
                                     &mut builder, &mut state, md, init_expr, *cl_type,
@@ -1388,6 +1483,7 @@ impl Compiler<'_> {
                 builder
                     .ins()
                     .store(MemFlagsData::trusted(), zero, ptr, slot_off as i32);
+                #[cfg(feature = "experimental-wrga")]
                 crate::wrga_adapter_init::emit_adapter_init_sidetable(
                     self,
                     &mut builder,
@@ -1410,15 +1506,16 @@ impl Compiler<'_> {
         Ok(())
     }
 
-    fn compile_model_methods(&mut self, stmts: &[Stmt]) -> Result<(), CodegenError> {
+    fn compile_model_methods(&mut self, stmts: &[StmtId]) -> Result<(), CodegenError> {
         let model_defs: Vec<_> = stmts
             .iter()
-            .filter_map(|s| model_def_from_stmt(s).cloned())
+            .filter_map(|&s| model_def_from_stmt(&self.arena, s))
             .collect();
 
         for md in &model_defs {
             let model_name = self.resolve_sym(md.name).to_string();
-            for member in &md.members {
+            let members = self.arena.model_members(md.members).to_vec();
+            for member in members {
                 if let ModelMember::Method(fn_def, decos) = member {
                     let method_name = self.resolve_sym(fn_def.name).to_string();
                     let mangled = format!("__nsl_model_{model_name}_{method_name}");
@@ -1448,8 +1545,9 @@ impl Compiler<'_> {
                         state.current_block = Some(entry);
 
                         // @fp8_compute on model method: use FP8 training matmul
-                        if decos.iter().any(|d| {
-                            d.name.len() == 1 && self.resolve_sym(d.name[0]) == "fp8_compute"
+                        if self.arena.decorators(decos).iter().any(|d| {
+                            let syms = self.arena.symbols(d.name);
+                            syms.len() == 1 && self.resolve_sym(syms[0]) == "fp8_compute"
                         }) || self.features.fp8_compute_fns.contains(&method_name)
                             || self.features.fp8_compute_fns.contains(&mangled)
                         {
@@ -1470,8 +1568,9 @@ impl Compiler<'_> {
 
                         // Bind remaining params (skip "self" in AST)
                         let mut cl_param_idx = 1usize;
-                        for param in &fn_def.params {
-                            let pname = self.resolve_sym(param.name).to_string();
+                        let fn_params = self.arena.params(fn_def.params).to_vec();
+                        for param in &fn_params {
+                            let pname = self.resolve_sym(param.name);
                             if pname == "self" {
                                 continue;
                             }
@@ -1488,42 +1587,42 @@ impl Compiler<'_> {
                             cl_param_idx += 1;
                         }
 
-                        // B.2.1 Task 3: run the LoRA forward-pass AST rewrite
-                        // over each statement before lowering. Only active when
-                        // adapter sites target this model class.
-                        //
-                        // WRGA B.3.2 Option 3 phase 3e: the rewrite setup lives
-                        // in `wrga_adapter_rewrite::rewrite_stmts_for_model`,
-                        // shared with `wrga_prescan::rewrite_model_method_bodies_\
-                        // with_adapter_sites` so the Cranelift-compiled body
-                        // and the source-AD-walked `model_method_bodies` copy
-                        // cannot drift.
-                        let rewritten_stmts = crate::wrga_adapter_rewrite::rewrite_stmts_for_model(
-                            self,
-                            &model_name,
-                            fn_def,
-                            &fn_def.body.stmts,
-                        );
+                        #[cfg(feature = "experimental-wrga")]
+                        let rewritten_stmts: Vec<StmtId> =
+                            crate::wrga_adapter_rewrite::rewrite_stmts_for_model(
+                                self,
+                                &model_name,
+                                &fn_def,
+                                fn_def.body.stmts,
+                            );
+                        #[cfg(not(feature = "experimental-wrga"))]
+                        let rewritten_stmts: Vec<StmtId> =
+                            self.arena.stmts(fn_def.body.stmts).to_vec();
 
-                        // B.2.1 Task 5.5: stash model name so
-                        // `compile_member_access` can resolve synthesized
-                        // adapter field accesses on `self` even when the
-                        // rewrite pass synthesizes fresh (untyped) SelfRef
-                        // nodes.
                         self.current_method_model_name = Some(model_name.clone());
                         let is_no_grad =
-                            self.pause_if_no_grad(&mut builder, &mut state, fn_def)?;
+                            self.pause_if_no_grad(&mut builder, &mut state, &fn_def)?;
                         // Compile method body
                         let mut body_err: Option<CodegenError> = None;
                         state.tuples.returns_tuple =
-                            crate::tuple_ownership::declares_tuple(fn_def.return_type.as_ref());
+                            crate::tuple_ownership::declares_tuple(&self.arena, fn_def.return_type);
                         state.returns_tensor =
-                            self.declares_tensor(fn_def.return_type.as_ref());
-                        self.note_return_sources(&mut builder, &mut state, &fn_def.params, &rewritten_stmts);
+                            self.declares_tensor(&self.arena, fn_def.return_type);
+                        self.note_return_sources(
+                            &mut builder,
+                            &mut state,
+                            &fn_params,
+                            &rewritten_stmts,
+                        );
                         self.open_owned_slots(&mut builder, &mut state, &rewritten_stmts);
-                        state.number_names = self.number_names(&fn_def.params, &rewritten_stmts);
-                        self.own_rebound_params(&mut builder, &mut state, &fn_def.params, &rewritten_stmts)?;
-                        for stmt in &rewritten_stmts {
+                        state.number_names = self.number_names(&fn_params, &rewritten_stmts);
+                        self.own_rebound_params(
+                            &mut builder,
+                            &mut state,
+                            &fn_params,
+                            &rewritten_stmts,
+                        )?;
+                        for stmt in rewritten_stmts {
                             if let Err(e) = self.compile_stmt(&mut builder, &mut state, stmt) {
                                 body_err = Some(e);
                                 break;
@@ -1583,13 +1682,13 @@ impl Compiler<'_> {
     /// Must be called *after* `compile_model_methods` (so normal method bodies
     /// are already defined) and *before* `finalize` (so the module has bodies
     /// for all declared FuncIds).
-    pub fn compile_export_model_methods(&mut self, stmts: &[Stmt]) -> Result<(), CodegenError> {
+    pub fn compile_export_model_methods(&mut self, stmts: &[StmtId]) -> Result<(), CodegenError> {
         use crate::context::SelfResolution;
 
         let model_defs: Vec<_> = stmts
             .iter()
-            .filter_map(|s| {
-                if let StmtKind::ModelDef(md) = &s.kind {
+            .filter_map(|&s| {
+                if let StmtKind::ModelDef(md) = self.arena.stmt_kind(s) {
                     Some(md.clone())
                 } else {
                     None
@@ -1599,10 +1698,12 @@ impl Compiler<'_> {
 
         for md in &model_defs {
             let model_name = self.resolve_sym(md.name).to_string();
-            for member in &md.members {
+            let members = self.arena.model_members(md.members).to_vec();
+            for member in members {
                 if let ModelMember::Method(fn_def, decos) = member {
-                    let is_export = decos.iter().any(|d| {
-                        d.name.len() == 1 && self.resolve_sym(d.name[0]) == "export"
+                    let is_export = self.arena.decorators(decos).iter().any(|d| {
+                        let syms = self.arena.symbols(d.name);
+                        syms.len() == 1 && self.resolve_sym(syms[0]) == "export"
                     });
                     if !is_export {
                         continue;
@@ -1641,9 +1742,6 @@ impl Compiler<'_> {
 
                         // Leading Cranelift params: (weight_ptrs: i64, num_weights: i64)
                         let weight_ptrs_val = builder.block_params(entry)[0];
-                        // num_weights is the second param; not used directly in the body
-                        // but callers must pass it.  Bind it to a variable so CLIF does
-                        // not complain about an unused param.
                         let _num_weights_val = builder.block_params(entry)[1];
 
                         let weight_ptrs_var = builder.declare_var(cl_types::I64);
@@ -1654,8 +1752,9 @@ impl Compiler<'_> {
 
                         // Bind non-self method params starting at Cranelift param index 2.
                         let mut cl_param_idx = 2usize;
-                        for param in &fn_def.params {
-                            let pname = self.resolve_sym(param.name).to_string();
+                        let fn_params = self.arena.params(fn_def.params).to_vec();
+                        for param in &fn_params {
+                            let pname = self.resolve_sym(param.name);
                             if pname == "self" {
                                 continue;
                             }
@@ -1677,19 +1776,20 @@ impl Compiler<'_> {
                         self.current_method_model_name = Some(model_name.clone());
 
                         let is_no_grad =
-                            self.pause_if_no_grad(&mut builder, &mut state, fn_def)?;
+                            self.pause_if_no_grad(&mut builder, &mut state, &fn_def)?;
 
                         // Compile method body statements.
                         let mut body_err: Option<CodegenError> = None;
                         state.tuples.returns_tuple =
-                            crate::tuple_ownership::declares_tuple(fn_def.return_type.as_ref());
+                            crate::tuple_ownership::declares_tuple(&self.arena, fn_def.return_type);
                         state.returns_tensor =
-                            self.declares_tensor(fn_def.return_type.as_ref());
-                        self.note_return_sources(&mut builder, &mut state, &fn_def.params, &fn_def.body.stmts);
-                        self.open_owned_slots(&mut builder, &mut state, &fn_def.body.stmts);
-                        state.number_names = self.number_names(&fn_def.params, &fn_def.body.stmts);
-                        self.own_rebound_params(&mut builder, &mut state, &fn_def.params, &fn_def.body.stmts)?;
-                        for stmt in &fn_def.body.stmts {
+                            self.declares_tensor(&self.arena, fn_def.return_type);
+                        let body_stmts = self.arena.stmts(fn_def.body.stmts).to_vec();
+                        self.note_return_sources(&mut builder, &mut state, &fn_params, &body_stmts);
+                        self.open_owned_slots(&mut builder, &mut state, &body_stmts);
+                        state.number_names = self.number_names(&fn_params, &body_stmts);
+                        self.own_rebound_params(&mut builder, &mut state, &fn_params, &body_stmts)?;
+                        for stmt in body_stmts {
                             if let Err(e) = self.compile_stmt(&mut builder, &mut state, stmt) {
                                 body_err = Some(e);
                                 break;
@@ -1785,8 +1885,9 @@ fn decorated(x: Tensor) -> Tensor:
         assert!(errors.is_empty(), "{errors:?}");
         let mut options = crate::CompileOptions::default();
         options.imported_model.facts_out = Some(Default::default());
-        let mut compiler = Compiler::new(&interner, &analysis.type_map, &options).unwrap();
-        let stmts = &parsed.module.stmts;
+        let mut compiler =
+            Compiler::new(&parsed.module.arena, &interner, &analysis.type_map, &options).unwrap();
+        let stmts = parsed.module.stmts();
         compiler.collect_structs(stmts).unwrap();
         compiler.collect_models(stmts).unwrap();
         compiler.declare_runtime_functions().unwrap();
@@ -1814,7 +1915,8 @@ fn decorated(x: Tensor) -> Tensor:
         // Nothing is proven where the facts of another module would not apply.
         let mut linear = options.clone();
         linear.linear_types_enabled = true;
-        let mut compiler = Compiler::new(&interner, &analysis.type_map, &linear).unwrap();
+        let mut compiler =
+            Compiler::new(&parsed.module.arena, &interner, &analysis.type_map, &linear).unwrap();
         compiler.collect_structs(stmts).unwrap();
         compiler.collect_models(stmts).unwrap();
         compiler.declare_runtime_functions().unwrap();

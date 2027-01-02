@@ -14,8 +14,8 @@
 from nsl.nn.losses import l1_loss
 
 model Mlp:
-    w1: Tensor = randn([1024, 2048]) * 0.03
-    w2: Tensor = randn([2048, 1024]) * 0.02
+    param w1: Tensor = randn([1024, 2048]) * 0.03
+    param w2: Tensor = randn([2048, 1024]) * 0.02
 
     fn forward_train(self, x: Tensor) -> Tensor:
         return silu(x @ self.w1) @ self.w2

@@ -754,8 +754,8 @@ pub fn emit_c_abi_dispatch_wrapper(
 
 // ── Runtime-call helpers ──────────────────────────────────────────────────
 
-fn declare_runtime_fn<M: Module + ?Sized>(
-    module: &mut M,
+fn declare_runtime_fn(
+    module: &mut cranelift_object::ObjectModule,
     name: &str,
     params: &[cranelift_codegen::ir::Type],
     returns: &[cranelift_codegen::ir::Type],
@@ -775,9 +775,9 @@ fn declare_runtime_fn<M: Module + ?Sized>(
 
 /// Call `nsl_desc_to_tensor_expect(desc_ptr, tag, device) -> i64` — the
 /// import, held to the declared dtype tag (`-1` = none) and device (`-1` = any).
-fn call_desc_to_tensor_expect<M: Module + ?Sized>(
+fn call_desc_to_tensor_expect(
     builder: &mut FunctionBuilder,
-    module: &mut M,
+    module: &mut cranelift_object::ObjectModule,
     desc_ptr: cranelift_codegen::ir::Value,
     dtype: crate::c_header::ExportDtype,
     device: crate::c_header::ExportDevice,
@@ -797,9 +797,9 @@ fn call_desc_to_tensor_expect<M: Module + ?Sized>(
 
 /// Call `nsl_list_new() -> i64` — allocates the NslList used as the runtime
 /// representation of a tuple.
-fn call_nsl_list_new<M: Module + ?Sized>(
+fn call_nsl_list_new(
     builder: &mut FunctionBuilder,
-    module: &mut M,
+    module: &mut cranelift_object::ObjectModule,
 ) -> Result<cranelift_codegen::ir::Value, CodegenError> {
     let fid = declare_runtime_fn(module, "nsl_list_new", &[], &[cw_types::I64])?;
     let fref = module.declare_func_in_func(fid, builder.func);
@@ -808,9 +808,9 @@ fn call_nsl_list_new<M: Module + ?Sized>(
 }
 
 /// Call `nsl_list_push(list: i64, value: i64)`.
-fn call_nsl_list_push<M: Module + ?Sized>(
+fn call_nsl_list_push(
     builder: &mut FunctionBuilder,
-    module: &mut M,
+    module: &mut cranelift_object::ObjectModule,
     list: cranelift_codegen::ir::Value,
     value: cranelift_codegen::ir::Value,
 ) -> Result<(), CodegenError> {
@@ -821,9 +821,9 @@ fn call_nsl_list_push<M: Module + ?Sized>(
 }
 
 /// Call `nsl_list_get(list: i64, index: i64) -> i64`.
-fn call_nsl_list_get<M: Module + ?Sized>(
+fn call_nsl_list_get(
     builder: &mut FunctionBuilder,
-    module: &mut M,
+    module: &mut cranelift_object::ObjectModule,
     list: cranelift_codegen::ir::Value,
     index: cranelift_codegen::ir::Value,
 ) -> Result<cranelift_codegen::ir::Value, CodegenError> {
@@ -839,9 +839,9 @@ fn call_nsl_list_get<M: Module + ?Sized>(
 }
 
 /// Call `nsl_list_len(list: i64) -> i64`.
-fn call_nsl_list_len<M: Module + ?Sized>(
+fn call_nsl_list_len(
     builder: &mut FunctionBuilder,
-    module: &mut M,
+    module: &mut cranelift_object::ObjectModule,
     list: cranelift_codegen::ir::Value,
 ) -> Result<cranelift_codegen::ir::Value, CodegenError> {
     let fid = declare_runtime_fn(module, "nsl_list_len", &[cw_types::I64], &[cw_types::I64])?;
@@ -851,9 +851,9 @@ fn call_nsl_list_len<M: Module + ?Sized>(
 }
 
 /// Call `nsl_list_free(list: i64)` — frees the i64 vec only, not the values.
-fn call_nsl_list_free<M: Module + ?Sized>(
+fn call_nsl_list_free(
     builder: &mut FunctionBuilder,
-    module: &mut M,
+    module: &mut cranelift_object::ObjectModule,
     list: cranelift_codegen::ir::Value,
 ) -> Result<(), CodegenError> {
     let fid = declare_runtime_fn(module, "nsl_list_free", &[cw_types::I64], &[])?;
@@ -863,9 +863,9 @@ fn call_nsl_list_free<M: Module + ?Sized>(
 }
 
 /// Call `nsl_tensor_to_desc_ffi(tensor: i64, desc: i64)` — C-ABI export in nsl-runtime.
-fn call_tensor_to_desc_ffi<M: Module + ?Sized>(
+fn call_tensor_to_desc_ffi(
     builder: &mut FunctionBuilder,
-    module: &mut M,
+    module: &mut cranelift_object::ObjectModule,
     tensor: cranelift_codegen::ir::Value,
     desc_ptr: cranelift_codegen::ir::Value,
 ) -> Result<(), CodegenError> {
@@ -876,9 +876,9 @@ fn call_tensor_to_desc_ffi<M: Module + ?Sized>(
 }
 
 /// Call `nsl_tensor_free(tensor: i64)` — C-ABI export in nsl-runtime.
-fn call_nsl_tensor_free<M: Module + ?Sized>(
+fn call_nsl_tensor_free(
     builder: &mut FunctionBuilder,
-    module: &mut M,
+    module: &mut cranelift_object::ObjectModule,
     tensor: cranelift_codegen::ir::Value,
 ) -> Result<(), CodegenError> {
     let fid = declare_runtime_fn(module, "nsl_tensor_free", &[cw_types::I64], &[])?;
@@ -889,9 +889,9 @@ fn call_nsl_tensor_free<M: Module + ?Sized>(
 
 /// Call `nsl_model_get_weight_ptrs(model: i64) -> i64` — returns `*const i64`
 /// (pointer to the weight pointers array) or 0 on null model.
-fn call_model_get_weight_ptrs<M: Module + ?Sized>(
+fn call_model_get_weight_ptrs(
     builder: &mut FunctionBuilder,
-    module: &mut M,
+    module: &mut cranelift_object::ObjectModule,
     model_ptr: cranelift_codegen::ir::Value,
 ) -> Result<cranelift_codegen::ir::Value, CodegenError> {
     let fid = declare_runtime_fn(
@@ -906,9 +906,9 @@ fn call_model_get_weight_ptrs<M: Module + ?Sized>(
 }
 
 /// Call `nsl_model_get_num_weights(model: i64) -> i64`.
-fn call_model_get_num_weights<M: Module + ?Sized>(
+fn call_model_get_num_weights(
     builder: &mut FunctionBuilder,
-    module: &mut M,
+    module: &mut cranelift_object::ObjectModule,
     model_ptr: cranelift_codegen::ir::Value,
 ) -> Result<cranelift_codegen::ir::Value, CodegenError> {
     let fid = declare_runtime_fn(
@@ -924,9 +924,9 @@ fn call_model_get_num_weights<M: Module + ?Sized>(
 
 /// Embed a null-terminated error string as a data object and call
 /// `nsl_set_error_cstr` with a pointer to it.
-fn emit_set_error<M: Module + ?Sized>(
+fn emit_set_error(
     builder: &mut FunctionBuilder,
-    module: &mut M,
+    module: &mut cranelift_object::ObjectModule,
     msg: &str,
 ) -> Result<(), CodegenError> {
     emit_cstr_error_call(builder, module, msg, "nsl_set_error_cstr")
@@ -934,17 +934,17 @@ fn emit_set_error<M: Module + ?Sized>(
 
 /// Put `ctx` in front of the error the runtime just set
 /// (`nsl_error_add_context_cstr`), keeping the runtime's reason.
-fn emit_error_context<M: Module + ?Sized>(
+fn emit_error_context(
     builder: &mut FunctionBuilder,
-    module: &mut M,
+    module: &mut cranelift_object::ObjectModule,
     ctx: &str,
 ) -> Result<(), CodegenError> {
     emit_cstr_error_call(builder, module, ctx, "nsl_error_add_context_cstr")
 }
 
-fn emit_cstr_error_call<M: Module + ?Sized>(
+fn emit_cstr_error_call(
     builder: &mut FunctionBuilder,
-    module: &mut M,
+    module: &mut cranelift_object::ObjectModule,
     msg: &str,
     runtime_fn: &str,
 ) -> Result<(), CodegenError> {
@@ -981,9 +981,9 @@ fn emit_cstr_error_call<M: Module + ?Sized>(
 /// parameter; the runtime's reason follows it.
 ///
 /// Leaves the builder positioned in a fresh, sealed continuation block.
-fn emit_null_tensor_guard<M: Module + ?Sized>(
+fn emit_null_tensor_guard(
     builder: &mut FunctionBuilder,
-    module: &mut M,
+    module: &mut cranelift_object::ObjectModule,
     tensor: cranelift_codegen::ir::Value,
     msg: &str,
     tensors_to_free: &[cranelift_codegen::ir::Value],
@@ -1022,9 +1022,9 @@ fn emit_null_tensor_guard<M: Module + ?Sized>(
 /// freed: it may be one of the inputs (`return x`), and results leak by
 /// design on the success path too (see the note at the call site).
 #[allow(clippy::too_many_arguments)]
-fn emit_result_check<M: Module + ?Sized>(
+fn emit_result_check(
     builder: &mut FunctionBuilder,
-    module: &mut M,
+    module: &mut cranelift_object::ObjectModule,
     result: cranelift_codegen::ir::Value,
     dtype: crate::c_header::ExportDtype,
     device: crate::c_header::ExportDevice,

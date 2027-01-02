@@ -1,0 +1,64 @@
+{
+  "sanitizer": {
+    "passed": true,
+    "tools": {
+      "memcheck": {
+        "ok": true,
+        "rc": 0,
+        "error_count": 0,
+        "leaked_bytes": null,
+        "leaked_allocs": null,
+        "peak_rss_gib": 0.008,
+        "killed_reason": null,
+        "stdout_tail": "========= COMPUTE-SANITIZER\ntensor([6.935128])\ntensor([6.932445])\nTINY_SAN_COMPLETE\n========= ERROR SUMMARY: 0 errors\n",
+        "stderr_tail": "g_lookup \u2014 1 blocks, 4KB\n[gpu-mem] step=1 driver=1647MB alloc=6MB reserved=10MB live_blocks=52 persistent_blocks=38 drv_allocs=5 drv_frees=0\n[gpu-mem]    persistent=6MB (3 segs)  transient=4MB (2 segs)  free_blocks=7 hits=123 misses=5 splits=125 coalesces=71\n[gpu-mem]    surfaces: weights=1MB(peak 1MB) optim_m=1MB(peak 1MB) optim_v=1MB(peak 1MB) m_partial=1MB(peak 1MB) activations=0MB(peak 1MB) attn_workspace=0MB(peak 0MB)\n[gpu-mem] step=2 driver=1647MB alloc=6MB reserved=10MB live_blocks=59 persistent_blocks=45 drv_allocs=5 drv_frees=0\n[gpu-mem]    persistent=6MB (3 segs)  transient=4MB (2 segs)  free_blocks=5 hits=198 misses=5 splits=195 coalesces=136\n[gpu-mem]    surfaces: weights=2MB(peak 2MB) optim_m=1MB(peak 1MB) optim_v=1MB(peak 1MB) m_partial=1MB(peak 1MB) activations=0MB(peak 1MB) attn_workspace=0MB(peak 0MB)\n[gpu-alloc-summary] step=2 live blocks:\n  (no context) \u2014 47 blocks, 6468KB\n  matmul_dt \u2014 8 blocks, 288KB\n  binary_dt \u2014 1 blocks, 256KB\n  embedding_lookup \u2014 1 blocks, 4KB\n"
+      },
+      "leakcheck": {
+        "ok": true,
+        "rc": 0,
+        "error_count": 0,
+        "leaked_bytes": 0,
+        "leaked_allocs": 0,
+        "peak_rss_gib": 0.009,
+        "killed_reason": null,
+        "stdout_tail": "========= COMPUTE-SANITIZER\ntensor([6.935128])\ntensor([6.932445])\nTINY_SAN_COMPLETE\n========= LEAK SUMMARY: 0 bytes leaked in 0 allocations\n========= ERROR SUMMARY: 0 errors\n",
+        "stderr_tail": "g_lookup \u2014 1 blocks, 4KB\n[gpu-mem] step=1 driver=1647MB alloc=6MB reserved=10MB live_blocks=52 persistent_blocks=38 drv_allocs=5 drv_frees=0\n[gpu-mem]    persistent=6MB (3 segs)  transient=4MB (2 segs)  free_blocks=7 hits=123 misses=5 splits=125 coalesces=71\n[gpu-mem]    surfaces: weights=1MB(peak 1MB) optim_m=1MB(peak 1MB) optim_v=1MB(peak 1MB) m_partial=1MB(peak 1MB) activations=0MB(peak 1MB) attn_workspace=0MB(peak 0MB)\n[gpu-mem] step=2 driver=1647MB alloc=6MB reserved=10MB live_blocks=59 persistent_blocks=45 drv_allocs=5 drv_frees=0\n[gpu-mem]    persistent=6MB (3 segs)  transient=4MB (2 segs)  free_blocks=5 hits=198 misses=5 splits=195 coalesces=136\n[gpu-mem]    surfaces: weights=2MB(peak 2MB) optim_m=1MB(peak 1MB) optim_v=1MB(peak 1MB) m_partial=1MB(peak 1MB) activations=0MB(peak 1MB) attn_workspace=0MB(peak 0MB)\n[gpu-alloc-summary] step=2 live blocks:\n  (no context) \u2014 47 blocks, 6468KB\n  matmul_dt \u2014 8 blocks, 288KB\n  binary_dt \u2014 1 blocks, 256KB\n  embedding_lookup \u2014 1 blocks, 4KB\n"
+      },
+      "racecheck": {
+        "ok": true,
+        "rc": 0,
+        "error_count": 0,
+        "leaked_bytes": null,
+        "leaked_allocs": null,
+        "peak_rss_gib": 3.316,
+        "killed_reason": null,
+        "stdout_tail": "========= COMPUTE-SANITIZER\ntensor([6.935128])\ntensor([6.932445])\nTINY_SAN_COMPLETE\n========= RACECHECK SUMMARY: 0 hazards displayed (0 errors, 0 warnings)\n",
+        "stderr_tail": "g_lookup \u2014 1 blocks, 4KB\n[gpu-mem] step=1 driver=1451MB alloc=6MB reserved=10MB live_blocks=52 persistent_blocks=38 drv_allocs=5 drv_frees=0\n[gpu-mem]    persistent=6MB (3 segs)  transient=4MB (2 segs)  free_blocks=7 hits=123 misses=5 splits=125 coalesces=71\n[gpu-mem]    surfaces: weights=1MB(peak 1MB) optim_m=1MB(peak 1MB) optim_v=1MB(peak 1MB) m_partial=1MB(peak 1MB) activations=0MB(peak 1MB) attn_workspace=0MB(peak 0MB)\n[gpu-mem] step=2 driver=1451MB alloc=6MB reserved=10MB live_blocks=59 persistent_blocks=45 drv_allocs=5 drv_frees=0\n[gpu-mem]    persistent=6MB (3 segs)  transient=4MB (2 segs)  free_blocks=5 hits=198 misses=5 splits=195 coalesces=136\n[gpu-mem]    surfaces: weights=2MB(peak 2MB) optim_m=1MB(peak 1MB) optim_v=1MB(peak 1MB) m_partial=1MB(peak 1MB) activations=0MB(peak 1MB) attn_workspace=0MB(peak 0MB)\n[gpu-alloc-summary] step=2 live blocks:\n  (no context) \u2014 47 blocks, 6468KB\n  matmul_dt \u2014 8 blocks, 288KB\n  binary_dt \u2014 1 blocks, 256KB\n  embedding_lookup \u2014 1 blocks, 4KB\n"
+      },
+      "synccheck": {
+        "ok": true,
+        "rc": 0,
+        "error_count": 0,
+        "leaked_bytes": null,
+        "leaked_allocs": null,
+        "peak_rss_gib": 0.008,
+        "killed_reason": null,
+        "stdout_tail": "========= COMPUTE-SANITIZER\ntensor([6.935128])\ntensor([6.932445])\nTINY_SAN_COMPLETE\n========= ERROR SUMMARY: 0 errors\n",
+        "stderr_tail": "g_lookup \u2014 1 blocks, 4KB\n[gpu-mem] step=1 driver=1473MB alloc=6MB reserved=10MB live_blocks=52 persistent_blocks=38 drv_allocs=5 drv_frees=0\n[gpu-mem]    persistent=6MB (3 segs)  transient=4MB (2 segs)  free_blocks=7 hits=123 misses=5 splits=125 coalesces=71\n[gpu-mem]    surfaces: weights=1MB(peak 1MB) optim_m=1MB(peak 1MB) optim_v=1MB(peak 1MB) m_partial=1MB(peak 1MB) activations=0MB(peak 1MB) attn_workspace=0MB(peak 0MB)\n[gpu-mem] step=2 driver=1473MB alloc=6MB reserved=10MB live_blocks=59 persistent_blocks=45 drv_allocs=5 drv_frees=0\n[gpu-mem]    persistent=6MB (3 segs)  transient=4MB (2 segs)  free_blocks=5 hits=198 misses=5 splits=195 coalesces=136\n[gpu-mem]    surfaces: weights=2MB(peak 2MB) optim_m=1MB(peak 1MB) optim_v=1MB(peak 1MB) m_partial=1MB(peak 1MB) activations=0MB(peak 1MB) attn_workspace=0MB(peak 0MB)\n[gpu-alloc-summary] step=2 live blocks:\n  (no context) \u2014 47 blocks, 6468KB\n  matmul_dt \u2014 8 blocks, 288KB\n  binary_dt \u2014 1 blocks, 256KB\n  embedding_lookup \u2014 1 blocks, 4KB\n"
+      }
+    }
+  },
+  "soak_500": {
+    "passed": true,
+    "rc": 0,
+    "loss_count": 500,
+    "all_finite": true,
+    "loss_first": 10.536659,
+    "loss_last": 8.398015,
+    "driver_peak_mib": 4782,
+    "driver_steady_delta_mib": 0,
+    "host_rss_steady_delta_mib": 0.03,
+    "stderr_tail": "ptim_m=237MB(peak 237MB) optim_v=475MB(peak 475MB) m_partial=475MB(peak 475MB) activations=0MB(peak 2296MB) attn_workspace=0MB(peak 20MB)\n[gpu-mem] step=5 driver=5809MB alloc=1856MB reserved=4429MB live_blocks=872 persistent_blocks=841 drv_allocs=213 drv_frees=0\n[gpu-mem]    persistent=1313MB (82 segs)  transient=3115MB (131 segs)  free_blocks=259 hits=4924 misses=213 splits=3521 coalesces=2603\n[gpu-mem]    surfaces: weights=667MB(peak 667MB) optim_m=237MB(peak 237MB) optim_v=475MB(peak 475MB) m_partial=475MB(peak 475MB) activations=0MB(peak 2296MB) attn_workspace=0MB(peak 20MB)\n[gpu-mem] step=5 driver=5809MB alloc=1856MB reserved=4429MB live_blocks=872 persistent_blocks=841 drv_allocs=213 drv_frees=0\n[gpu-mem]    persistent=1313MB (82 segs)  transient=3115MB (131 segs)  free_blocks=259 hits=4924 misses=213 splits=3521 coalesces=2603\n[gpu-mem]    surfaces: weights=667MB(peak 667MB) optim_m=237MB(peak 237MB) optim_v=475MB(peak 475MB) m_partial=475MB(peak 475MB) activations=0MB(peak 2296MB) attn_workspace=0MB(peak 20MB)\n[param-storage] teardown: 84 parameters widened back to f32 from bf16-split (84 converted, 336 fused steps over stored parameters, 0 parameter GEMMs on f32 operands)\n"
+  },
+  "passed": true
+}

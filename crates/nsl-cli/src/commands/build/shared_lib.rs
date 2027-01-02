@@ -326,6 +326,7 @@ fn run_build_shared_multi(
                 let dep_data = &graph.modules[dep_path];
 
                 let mut temp_compiler = match nsl_codegen::compiler::Compiler::new(
+                    &dep_data.ast.arena,
                     &interner,
                     &dep_data.type_map,
                     &layout_options,
@@ -334,11 +335,12 @@ fn run_build_shared_multi(
                     Err(e) => crate::pipeline::exit_on_codegen_error_in(&source_map, &e, dep_path),
                 };
 
-                for stmt in &dep_data.ast.stmts {
-                    if let Some(fn_def) = crate::loader::exported_fn(stmt, &interner) {
+                let dep_stmts = dep_data.ast.arena.stmts(dep_data.ast.stmts);
+                for &stmt in dep_stmts {
+                    if let Some(fn_def) = crate::loader::exported_fn(&dep_data.ast.arena, stmt, &interner) {
                         let raw_name = interner.resolve(fn_def.name.0).unwrap_or("<unknown>").to_string();
                         let mangled_name = crate::mangling::mangle(&dep_data.module_prefix, &raw_name);
-                        let sig = temp_compiler.build_fn_signature(fn_def);
+                        let sig = temp_compiler.build_fn_signature(&fn_def);
                         imported_fns.push((raw_name, mangled_name, sig));
                     }
                 }
@@ -348,14 +350,14 @@ fn run_build_shared_multi(
                     temp_compiler.types.struct_layouts.insert(name.clone(), layout.clone());
                 }
 
-                if let Err(e) = temp_compiler.collect_structs(&dep_data.ast.stmts) {
+                if let Err(e) = temp_compiler.collect_structs(dep_stmts) {
                     crate::pipeline::exit_on_codegen_error(
                         &source_map,
                         &e,
                         Some(&format!("collecting structs from '{}'", dep_path.display())),
                     );
                 }
-                if let Err(e) = temp_compiler.collect_models(&dep_data.ast.stmts) {
+                if let Err(e) = temp_compiler.collect_models(dep_stmts) {
                     crate::pipeline::exit_on_codegen_error(
                         &source_map,
                         &e,
@@ -363,11 +365,11 @@ fn run_build_shared_multi(
                     );
                 }
 
-                let model_sigs = temp_compiler.build_model_signatures(&dep_data.ast.stmts);
+                let model_sigs = temp_compiler.build_model_signatures(dep_stmts);
                 imported_fns.extend(model_sigs);
 
-                for stmt in &dep_data.ast.stmts {
-                    if let nsl_ast::stmt::StmtKind::ModelDef(md) = &stmt.kind {
+                for &stmt in dep_stmts {
+                    if let nsl_ast::stmt::StmtKind::ModelDef(md) = *dep_data.ast.arena.stmt_kind(stmt) {
                         let model_name = interner.resolve(md.name.0).unwrap_or("<unknown>").to_string();
                         imported_model_names.insert(model_name);
                     }
@@ -399,14 +401,14 @@ fn run_build_shared_multi(
                     .extend(temp_compiler.models.tensor_fields_without_dims.drain());
 
                 // Extract model method bodies directly from AST
-                for stmt in &dep_data.ast.stmts {
-                    if let nsl_ast::stmt::StmtKind::ModelDef(md) = &stmt.kind {
+                for &stmt in dep_stmts {
+                    if let nsl_ast::stmt::StmtKind::ModelDef(md) = *dep_data.ast.arena.stmt_kind(stmt) {
                         let model_name = interner.resolve(md.name.0).unwrap_or("<unknown>").to_string();
                         let mut body_map = HashMap::new();
-                        for member in &md.members {
-                            if let nsl_ast::decl::ModelMember::Method(fn_def, _) = member {
+                        for member in dep_data.ast.arena.model_members(md.members) {
+                            if let nsl_ast::decl::ModelMember::Method(fn_def, _) = *member {
                                 let method_name = interner.resolve(fn_def.name.0).unwrap_or("<unknown>").to_string();
-                                body_map.insert(method_name, fn_def.clone());
+                                body_map.insert(method_name, fn_def);
                             }
                         }
                         if !body_map.is_empty() {
@@ -421,6 +423,7 @@ fn run_build_shared_multi(
 
             // Task 3 (B.1): forward entry-module decorator configs to codegen
             // and fail fast if --wrga-report is used without --source-ad.
+            #[cfg(feature = "experimental-wrga")]
             if wrga_report.is_some() && !options.source_ad {
                 let has_wrga_decorators = !mod_data.wrga_configs.is_empty()
                     || !mod_data.freeze_configs.is_empty()

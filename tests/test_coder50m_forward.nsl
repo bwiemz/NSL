@@ -7,10 +7,10 @@ from nsl.nn.rope import RotaryEmbedding
 from nsl.nn.decoder import DecoderBlock
 
 model TinyCoder:
-    embed: Tensor = randn([256, 64]) * full([1], 0.02)
-    rope: RotaryEmbedding = RotaryEmbedding(16, 128, 500000.0)
-    blocks: [DecoderBlock; 2] = DecoderBlock(64, 4, 2, 16, 176, 0.0, 2)
-    norm: RMSNorm = RMSNorm(64)
+    param embed: Tensor = randn([256, 64]) * full([1], 0.02)
+    param rope: RotaryEmbedding = RotaryEmbedding(16, 128, 500000.0)
+    param blocks: [DecoderBlock; 2] = DecoderBlock(64, 4, 2, 16, 176, 0.0, 2)
+    param norm: RMSNorm = RMSNorm(64)
 
     fn forward(self, input_ids: Tensor) -> Tensor:
         let emb = embedding_lookup(self.embed, input_ids)

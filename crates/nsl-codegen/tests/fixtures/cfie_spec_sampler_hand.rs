@@ -360,7 +360,7 @@ pub fn emit_draft_sample(cfg: &SpecSamplerConfig) -> (String, SpecSamplerMeta) {
     writeln!(w, "//   vocab_tile = {}", TILE).unwrap();
     writeln!(w, "//   rms_eps    = {} ({})", RMS_EPS, eps).unwrap();
     writeln!(w, "//").unwrap();
-    writeln!(w, ".version {}", crate::gpu_specs::ptx_isa_for_sm(cfg.sm_version)).unwrap();
+    writeln!(w, ".version {}", super::gpu_specs::ptx_isa_for_sm(cfg.sm_version)).unwrap();
     writeln!(w, ".target sm_{}", cfg.sm_version).unwrap();
     writeln!(w, ".address_size 64").unwrap();
     writeln!(w).unwrap();
@@ -476,7 +476,7 @@ pub fn emit_verify_probs(cfg: &SpecSamplerConfig) -> (String, SpecSamplerMeta) {
     writeln!(w, "//   vocab_tile = {}", TILE).unwrap();
     writeln!(w, "//   rms_eps    = {} ({})", RMS_EPS, eps).unwrap();
     writeln!(w, "//").unwrap();
-    writeln!(w, ".version {}", crate::gpu_specs::ptx_isa_for_sm(cfg.sm_version)).unwrap();
+    writeln!(w, ".version {}", super::gpu_specs::ptx_isa_for_sm(cfg.sm_version)).unwrap();
     writeln!(w, ".target sm_{}", cfg.sm_version).unwrap();
     writeln!(w, ".address_size 64").unwrap();
     writeln!(w).unwrap();

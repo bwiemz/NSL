@@ -53,6 +53,16 @@ pub(crate) fn operand16(t: &NslTensor, elems: usize) -> Operand16 {
             if let Some(ptr) = super::bf16_cast_cache::acquire_sub(data, elems) {
                 return Operand16 { ptr, owned: false };
             }
+            if super::cublas_inner::bf16_rounding() == super::cublas_inner::Bf16Rounding::Rne
+                && !super::graph_capture::in_region()
+                && let Some((buf, needs_cast)) =
+                    super::bf16_cast_cache::acquire_transient(data, elems)
+            {
+                if needs_cast {
+                    super::gpu_cast_raw_f32_to_bf16(data, buf, elems);
+                }
+                return Operand16 { ptr: buf, owned: false };
+            }
             let scratch = super::inner::alloc_managed(elems * 2) as u64;
             super::gpu_cast_raw_f32_to_bf16(data, scratch, elems);
             Operand16 { ptr: scratch, owned: true }

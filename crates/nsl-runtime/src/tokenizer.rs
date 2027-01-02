@@ -6,9 +6,13 @@
 use std::ffi::{CStr, CString};
 use std::os::raw::c_char;
 
+#[cfg(feature = "tokenizer-onig")]
 use tokenizers::models::bpe::BPE;
+#[cfg(feature = "tokenizer-onig")]
 use tokenizers::models::TrainerWrapper;
+#[cfg(feature = "tokenizer-onig")]
 use tokenizers::pre_tokenizers::byte_level::ByteLevel;
+#[cfg(feature = "tokenizer-onig")]
 use tokenizers::Tokenizer;
 
 use std::ffi::c_void;
@@ -16,17 +20,25 @@ use std::ffi::c_void;
 use crate::list::NslList;
 use crate::memory::checked_alloc;
 use crate::tensor::NslTensor;
+use crate::tokenizer_fast::{EncodeCache, FastBpeEncoder};
 
 // ---------------------------------------------------------------------------
 // Tokenizer handle management
 // ---------------------------------------------------------------------------
 
-/// Distinguishes between a simple byte tokenizer (no HF overhead) and a
-/// full HuggingFace tokenizer (BPE, trained, or loaded from file).
+/// Distinguishes between a simple byte tokenizer (no HF overhead), our pure-Rust
+/// `FastBpeEncoder`, and (when `tokenizer-onig` is enabled) a full HuggingFace
+/// tokenizer.
 enum TokenizerKind {
     /// Trivial byte tokenizer: token ID == byte value, vocab size 256.
     Byte,
+    /// Pure-Rust BPE tokenizer (no `onig` C dependency).
+    FastBpe {
+        encoder: Box<FastBpeEncoder>,
+        cache: EncodeCache,
+    },
     /// Full HuggingFace tokenizer.
+    #[cfg(feature = "tokenizer-onig")]
     HuggingFace(Box<Tokenizer>),
 }
 
@@ -170,57 +182,54 @@ pub extern "C" fn nsl_bpe_train(
     min_freq: i64,
     special_tokens_list: i64,
 ) -> i64 {
-    let path = unsafe { cstr_to_str(corpus_path_ptr) };
+    #[cfg(feature = "tokenizer-onig")]
+    {
+        let path = unsafe { cstr_to_str(corpus_path_ptr) };
 
-    // Collect special tokens from the NslList of C string pointers
-    let mut special_tokens: Vec<tokenizers::AddedToken> = Vec::new();
-    if special_tokens_list != 0 {
-        let list = NslList::from_ptr(special_tokens_list);
-        for i in 0..list.len as usize {
-            let tok_ptr = list.peek(i);
-            let tok_str = unsafe { cstr_to_str(tok_ptr) };
-            special_tokens.push(tokenizers::AddedToken::from(tok_str.to_string(), true));
+        // Collect special tokens from the NslList of C string pointers
+        let mut special_tokens: Vec<tokenizers::AddedToken> = Vec::new();
+        if special_tokens_list != 0 {
+            let list = NslList::from_ptr(special_tokens_list);
+            for i in 0..list.len as usize {
+                let tok_ptr = list.peek(i);
+                let tok_str = unsafe { cstr_to_str(tok_ptr) };
+                special_tokens.push(tokenizers::AddedToken::from(tok_str.to_string(), true));
+            }
         }
+
+        let bpe_trainer = tokenizers::models::bpe::BpeTrainer::builder()
+            .vocab_size(vocab_size as usize)
+            .min_frequency(min_freq as u64)
+            .special_tokens(special_tokens)
+            .initial_alphabet(ByteLevel::alphabet().into_iter().collect())
+            .build();
+        let mut trainer = TrainerWrapper::BpeTrainer(bpe_trainer);
+
+        let mut tokenizer = Tokenizer::new(tokenizers::ModelWrapper::BPE(BPE::default()));
+        tokenizer.with_pre_tokenizer(Some(
+            tokenizers::PreTokenizerWrapper::ByteLevel(ByteLevel::new(false, true, true)),
+        ));
+        tokenizer.with_decoder(Some(tokenizers::DecoderWrapper::ByteLevel(
+            ByteLevel::default(),
+        )));
+
+        if let Err(e) = tokenizer.train_from_files(&mut trainer, vec![path.to_string()]) {
+            crate::nsl_log!(ERROR, "nsl", "nsl: BPE training failed: {e}");
+            std::process::abort();
+        }
+
+        store_tokenizer(TokenizerKind::HuggingFace(Box::new(tokenizer)))
     }
-
-    let bpe_trainer = tokenizers::models::bpe::BpeTrainer::builder()
-        .vocab_size(vocab_size as usize)
-        .min_frequency(min_freq as u64)
-        .special_tokens(special_tokens)
-        // Seed the full 256-surrogate byte-level alphabet. Without it the
-        // vocabulary only contains characters the corpus happened to exhibit, so
-        // any byte absent from training has no token at all and encoding silently
-        // DROPS it — the tokenizer is not total over its own input domain.
-        // `ByteLevel::alphabet()` returns an `AHashSet`; the builder wants std's.
-        .initial_alphabet(ByteLevel::alphabet().into_iter().collect())
-        .build();
-    let mut trainer = TrainerWrapper::BpeTrainer(bpe_trainer);
-
-    let mut tokenizer = Tokenizer::new(
-        tokenizers::ModelWrapper::BPE(BPE::default()),
-    );
-    // `add_prefix_space = false`, unlike `ByteLevel::default()`. With it on, the
-    // pre-tokenizer PREPENDS a space to every input, so `decode(encode(x))`
-    // returns " " + x — the tokenizer is not a faithful round trip even with a
-    // decoder attached. `tokenizer_bpe::assemble` uses false for the same reason.
-    tokenizer.with_pre_tokenizer(Some(
-        tokenizers::PreTokenizerWrapper::ByteLevel(ByteLevel::new(false, true, true)),
-    ));
-    // A ByteLevel pre-tokenizer REQUIRES the matching decoder. Without one,
-    // `Tokenizer::decode` joins the raw surrogate surfaces with spaces, so
-    // `decode(encode(x))` never returns `x` for any input — every space comes
-    // back as "Ġ" and a space is inserted between tokens. This shipped broken:
-    // 0 of 158 round-trip samples matched.
-    tokenizer.with_decoder(Some(tokenizers::DecoderWrapper::ByteLevel(
-        ByteLevel::default(),
-    )));
-
-    if let Err(e) = tokenizer.train_from_files(&mut trainer, vec![path.to_string()]) {
-        crate::nsl_log!(ERROR, "nsl", "nsl: BPE training failed: {e}");
+    #[cfg(not(feature = "tokenizer-onig"))]
+    {
+        let _ = (corpus_path_ptr, vocab_size, min_freq, special_tokens_list);
+        crate::nsl_log!(
+            ERROR,
+            "nsl",
+            "nsl: BPE training requires building nsl-runtime with '--features tokenizer-onig'"
+        );
         std::process::abort();
     }
-
-    store_tokenizer(TokenizerKind::HuggingFace(Box::new(tokenizer)))
 }
 
 /// Load a tokenizer from a JSON file.
@@ -232,12 +241,29 @@ pub extern "C" fn nsl_bpe_train(
 #[unsafe(no_mangle)]
 pub extern "C" fn nsl_tokenizer_load(path_ptr: i64) -> i64 {
     let path = unsafe { cstr_to_str(path_ptr) };
+    if let Ok(encoder) = FastBpeEncoder::from_tokenizer_file(std::path::Path::new(path)) {
+        return store_tokenizer(TokenizerKind::FastBpe {
+            encoder: Box::new(encoder),
+            cache: EncodeCache::with_budget(16 << 20),
+        });
+    }
+    #[cfg(feature = "tokenizer-onig")]
     match Tokenizer::from_file(path) {
         Ok(tok) => store_tokenizer(TokenizerKind::HuggingFace(Box::new(tok))),
         Err(e) => {
             crate::nsl_log!(ERROR, "nsl", "nsl: failed to load tokenizer from '{path}': {e}");
             std::process::abort();
         }
+    }
+    #[cfg(not(feature = "tokenizer-onig"))]
+    {
+        let err = FastBpeEncoder::from_tokenizer_file(std::path::Path::new(path)).unwrap_err();
+        crate::nsl_log!(
+            ERROR,
+            "nsl",
+            "nsl: failed to load tokenizer from '{path}' ({err}); non-NSL HF tokenizers require '--features tokenizer-onig'"
+        );
+        std::process::abort();
     }
 }
 
@@ -254,6 +280,16 @@ pub extern "C" fn nsl_tokenizer_save(handle: i64, path_ptr: i64) {
             crate::nsl_log!(ERROR, "nsl", "nsl: cannot save byte tokenizer (no serializable model)");
             std::process::abort();
         }
+        TokenizerKind::FastBpe { .. } => {
+            let _ = path;
+            crate::nsl_log!(
+                ERROR,
+                "nsl",
+                "nsl: saving loaded BPE tokenizers requires '--features tokenizer-onig'"
+            );
+            std::process::abort();
+        }
+        #[cfg(feature = "tokenizer-onig")]
         TokenizerKind::HuggingFace(tok) => {
             if let Err(e) = tok.save(path, false) {
                 crate::nsl_log!(ERROR, "nsl", "nsl: failed to save tokenizer to '{path}': {e}");
@@ -278,6 +314,13 @@ pub extern "C" fn nsl_tokenizer_encode(handle: i64, text_ptr: i64) -> i64 {
             let values: Vec<f64> = text.as_bytes().iter().map(|&b| b as f64).collect();
             make_1d_tensor(&values)
         }
+        TokenizerKind::FastBpe { encoder, cache } => {
+            let mut ids = Vec::new();
+            encoder.encode_doc_into(text, cache, &mut ids);
+            let values: Vec<f64> = ids.into_iter().map(|id| id as f64).collect();
+            make_1d_tensor(&values)
+        }
+        #[cfg(feature = "tokenizer-onig")]
         TokenizerKind::HuggingFace(tok) => {
             let encoding = match tok.encode(text, false) {
                 Ok(enc) => enc,
@@ -312,6 +355,15 @@ pub extern "C" fn nsl_tokenizer_decode(handle: i64, tensor_ptr: i64) -> i64 {
             let s = String::from_utf8_lossy(&bytes);
             alloc_cstring(&s)
         }
+        TokenizerKind::FastBpe { encoder, .. } => {
+            let ids: Vec<u32> = ids
+                .iter()
+                .map(|&id| id.clamp(0, i64::from(u32::MAX)) as u32)
+                .collect();
+            let s = encoder.decode(&ids, true);
+            alloc_cstring(&s)
+        }
+        #[cfg(feature = "tokenizer-onig")]
         TokenizerKind::HuggingFace(tok) => {
             let ids: Vec<u32> = ids
                 .iter()
@@ -333,6 +385,8 @@ pub extern "C" fn nsl_tokenizer_decode(handle: i64, tensor_ptr: i64) -> i64 {
 pub extern "C" fn nsl_tokenizer_vocab_size(handle: i64) -> i64 {
     match get_tokenizer(handle) {
         TokenizerKind::Byte => 256,
+        TokenizerKind::FastBpe { encoder, .. } => encoder.vocab_size() as i64,
+        #[cfg(feature = "tokenizer-onig")]
         TokenizerKind::HuggingFace(tok) => tok.get_vocab_size(true) as i64,
     }
 }
@@ -372,6 +426,12 @@ pub extern "C" fn nsl_tokenizer_encode_batch(
 
         let ids: Vec<f64> = match get_tokenizer(handle) {
             TokenizerKind::Byte => text.as_bytes().iter().map(|&b| b as f64).collect(),
+            TokenizerKind::FastBpe { encoder, cache } => {
+                let mut tmp = Vec::new();
+                encoder.encode_doc_into(text, cache, &mut tmp);
+                tmp.into_iter().map(|id| id as f64).collect()
+            }
+            #[cfg(feature = "tokenizer-onig")]
             TokenizerKind::HuggingFace(tok) => {
                 let encoding = match tok.encode(text, false) {
                     Ok(enc) => enc,
@@ -556,6 +616,7 @@ mod tests {
     /// back as "Ġ" plus an inserted separator. It also never seeded the
     /// byte-level alphabet, so a byte absent from the corpus had no token and
     /// encoding silently dropped it.
+    #[cfg(feature = "tokenizer-onig")]
     #[test]
     fn bpe_train_roundtrips_and_covers_every_byte() {
         let dir = std::env::temp_dir().join(format!("nsl_bpe_train_test_{}", std::process::id()));

@@ -53,12 +53,14 @@ impl Compiler<'_> {
         // own LHS symbol when argument extraction fails.
         let (resolved_sym, tensor_name) = {
             let mut s = target_sym;
-            if let Some(args) = &decorator.args
-                && let Some(first) = args.first()
-                && first.name.is_none()
-                && let ExprKind::Ident(sym) = &first.value.kind
-            {
-                s = *sym;
+            if let Some(args_slice) = decorator.args {
+                let args = self.arena.args(args_slice);
+                if let Some(first) = args.first()
+                    && first.name.is_none()
+                    && let ExprKind::Ident(sym) = *self.arena.expr_kind(first.value)
+                {
+                    s = sym;
+                }
             }
             let name = self.resolve_sym(s).to_string();
             (s, name)
@@ -71,21 +73,21 @@ impl Compiler<'_> {
         // Extract every=N and condition="..." from decorator args.
         let mut every_n: Option<i64> = None;
         let mut cond_str: Option<String> = None;
-        if let Some(args) = &decorator.args {
+        if let Some(args_slice) = decorator.args {
             // args[0] is the positional tensor target — resolved above.
-            for arg in args.iter().skip(1) {
+            for arg in self.arena.args(args_slice).iter().skip(1) {
                 let kw = arg.name.map(|s| self.resolve_sym(s).to_string());
                 match kw.as_deref() {
                     Some("every") => {
-                        if let ExprKind::IntLiteral(n) = &arg.value.kind
-                            && *n > 0
+                        if let ExprKind::IntLiteral(n) = *self.arena.expr_kind(arg.value)
+                            && n > 0
                         {
-                            every_n = Some(*n);
+                            every_n = Some(n);
                         }
                     }
                     Some("condition") => {
-                        if let ExprKind::StringLiteral(s) = &arg.value.kind {
-                            cond_str = Some(s.clone());
+                        if let ExprKind::StringLiteral(s) = *self.arena.expr_kind(arg.value) {
+                            cond_str = Some(self.arena.str(s).to_string());
                         }
                     }
                     _ => {}

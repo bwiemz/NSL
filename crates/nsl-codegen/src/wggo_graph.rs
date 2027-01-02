@@ -15,7 +15,7 @@ use std::collections::BTreeMap;
 
 use serde::Serialize;
 
-use crate::wengert::{PrimalOp, VarId, WengertList};
+use crate::wengert::{PrimalOp, WengertTape};
 
 /// Role of a layer in the transformer.  The role drives which decision
 /// variables apply: `Attention` layers pay CSHA decisions, `Ffn` layers
@@ -139,13 +139,13 @@ pub fn infer_role(name: &str) -> LayerRole {
 /// common case where an op consumes a param (or the output of a previous
 /// op in the same layer).  Floating ops (no param ancestor) land in the
 /// synthetic `other` layer.
-pub fn build(list: &WengertList) -> OptGraph {
+pub fn build(list: &WengertTape) -> OptGraph {
     // 1) Partition param ops into layer buckets.
     let mut layer_by_prefix: BTreeMap<String, Layer> = BTreeMap::new();
     let mut op_to_layer: Vec<Option<String>> = vec![None; list.ops.len()];
 
-    for (idx, op) in list.ops.iter().enumerate() {
-        if let PrimalOp::Param(name) = &op.op {
+    for (idx, op) in list.iter().enumerate() {
+        if let PrimalOp::Param(name) = op.op {
             let prefix = layer_prefix(name).unwrap_or_else(|| "other".to_string());
             let entry = layer_by_prefix
                 .entry(prefix.clone())
@@ -165,19 +165,13 @@ pub fn build(list: &WengertList) -> OptGraph {
 
     // 2) Propagate layer assignment to non-param ops: an op inherits the
     //    layer of its earliest-named input ancestor.
-    let var_to_op: BTreeMap<VarId, usize> = list
-        .ops
-        .iter()
-        .enumerate()
-        .map(|(i, op)| (op.result, i))
-        .collect();
-    for (idx, op) in list.ops.iter().enumerate() {
+    for (idx, op) in list.iter().enumerate() {
         if op_to_layer[idx].is_some() {
             continue;
         }
         let mut chosen: Option<String> = None;
-        for &inp in &op.inputs {
-            if let Some(&producer_idx) = var_to_op.get(&inp)
+        for &inp in op.inputs {
+            if let Some(producer_idx) = list.find_producer_idx(inp)
                 && let Some(layer) = op_to_layer[producer_idx].as_ref()
             {
                 chosen = Some(layer.clone());
@@ -214,13 +208,13 @@ pub fn build(list: &WengertList) -> OptGraph {
         .collect();
     let mut dependencies: Vec<std::collections::BTreeSet<u32>> =
         vec![Default::default(); layers.len()];
-    for op in list.ops.iter() {
-        let op_idx = var_to_op.get(&op.result).copied().unwrap_or(usize::MAX);
+    for op in list.iter() {
+        let op_idx = list.find_producer_idx(op.result).unwrap_or(usize::MAX);
         let Some(&consumer_layer) = layer_of.get(&(op_idx as u32)) else {
             continue;
         };
-        for &inp in &op.inputs {
-            if let Some(&producer_op) = var_to_op.get(&inp)
+        for &inp in op.inputs {
+            if let Some(producer_op) = list.find_producer_idx(inp)
                 && let Some(&producer_layer) = layer_of.get(&(producer_op as u32))
                 && producer_layer != consumer_layer
             {
@@ -244,7 +238,6 @@ pub fn build(list: &WengertList) -> OptGraph {
 mod tests {
     use super::*;
     use crate::wengert::{PrimalOp, WengertOp};
-    use std::collections::HashMap;
 
     fn op(id: u32, result: u32, o: PrimalOp, inputs: Vec<u32>) -> WengertOp {
         WengertOp {
@@ -257,7 +250,7 @@ mod tests {
         }
     }
 
-    fn two_block_mlp() -> WengertList {
+    fn two_block_mlp() -> WengertTape {
         // x (#0) input
         // blocks.0.wq (#1) → matmul (#2)
         // blocks.1.wq (#3) → matmul (#4)
@@ -268,12 +261,7 @@ mod tests {
             op(3, 3, PrimalOp::Param("blocks.1.attn.wq".into()), vec![]),
             op(4, 4, PrimalOp::Matmul, vec![3, 2]),
         ];
-        WengertList {
-            ops,
-            output: 4,
-            var_names: HashMap::new(),
-            var_types: HashMap::new(),
-        }
+        WengertTape::from_ops(ops, 4)
     }
 
     #[test]
@@ -392,12 +380,7 @@ mod tests {
 
     #[test]
     fn empty_list_produces_empty_graph() {
-        let empty = WengertList {
-            ops: Vec::new(),
-            output: 0,
-            var_names: HashMap::new(),
-            var_types: HashMap::new(),
-        };
+        let empty = WengertTape::new();
         let g = build(&empty);
         assert_eq!(g.total_ops, 0);
     }

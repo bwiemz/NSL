@@ -6,8 +6,8 @@
 from nsl.nn.losses import mse_loss
 
 model Net:
-    w1: Tensor = randn([4, 8]) * 0.1
-    w2: Tensor = randn([8, 4]) * 0.1
+    param w1: Tensor = randn([4, 8]) * 0.1
+    param w2: Tensor = randn([8, 4]) * 0.1
 
     fn forward(self, x: Tensor) -> Tensor:
         return gelu(x @ self.w1) @ self.w2

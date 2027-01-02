@@ -58,13 +58,27 @@ impl Compiler<'_> {
 
         // Compile step body stmts
         state.flags.in_tape_region = true;
-        for stmt in &step_body.stmts {
+        let stmts = self.arena.stmts(step_body.stmts).to_vec();
+        let mut returned_loss: Option<Value> = None;
+        let last_idx = stmts.len().saturating_sub(1);
+        for (idx, stmt) in stmts.into_iter().enumerate() {
+            if idx == last_idx
+                && let StmtKind::Return(Some(loss_expr)) = *self.arena.stmt_kind(stmt)
+            {
+                let loss_val = self.compile_expr(builder, state, loss_expr)?;
+                self.free_tensor_temporaries(builder, state, Some(loss_val));
+                self.free_linear_consumes(builder, state, Some(loss_val));
+                returned_loss = Some(loss_val);
+                break;
+            }
             self.compile_stmt(builder, state, stmt)?;
         }
         state.flags.in_tape_region = false;
 
-        // Find loss variable — look for "loss" in state.variables by name
-        let loss_val = {
+        // Find loss variable — trailing `return <expr>` or `"loss"` in state.variables
+        let loss_val = if let Some(val) = returned_loss {
+            val
+        } else {
             let mut found = None;
             for (sym, (var, _)) in &state.variables {
                 if self.resolve_sym(*sym) == "loss" {
@@ -73,7 +87,7 @@ impl Compiler<'_> {
                 }
             }
             found.ok_or_else(|| {
-                CodegenError::new("train step body must assign to a variable named 'loss'")
+                CodegenError::new("train step body must return loss or assign to a variable named 'loss'")
             })?
         };
 
@@ -95,17 +109,17 @@ impl Compiler<'_> {
     /// body rebinds the name of the target: source AD takes a name for its
     /// latest value, and the gradient is that of the value on entry.
     pub(crate) fn grad_uses_source_ad(&self, grad: &nsl_ast::block::GradBlock) -> bool {
-        let mut target = &grad.targets;
+        let mut target = grad.targets;
         while let ExprKind::Paren(inner)
         | ExprKind::MemberAccess { object: inner, .. }
-        | ExprKind::Subscript { object: inner, .. } = &target.kind
+        | ExprKind::Subscript { object: inner, .. } = *self.arena.expr_kind(target)
         {
             target = inner;
         }
         let mut rebound = std::collections::HashSet::new();
         self.collect_assignment_targets_from_block(&grad.body, &mut rebound);
         self.features.source_ad_enabled
-            && !matches!(target.kind, ExprKind::Ident(name) if rebound.contains(&name))
+            && !matches!(*self.arena.expr_kind(target), ExprKind::Ident(name) if rebound.contains(&name))
     }
 
     pub(crate) fn compile_grad_block(
@@ -115,14 +129,14 @@ impl Compiler<'_> {
         grad: &nsl_ast::block::GradBlock,
     ) -> Result<(), CodegenError> {
         // 1. Compile targets expression to get param tensor ptr
-        let targets_val = match self.compile_dict_entry(builder, state, &grad.targets)? {
+        let targets_val = match self.compile_dict_entry(builder, state, grad.targets)? {
             Some(stored) => stored,
-            None => self.compile_expr(builder, state, &grad.targets)?,
+            None => self.compile_expr(builder, state, grad.targets)?,
         };
         // The block's own reference: the body may rebind the name the target
         // came from, or free the temporary it is, before the backward pass
         // is done with it.
-        let ty = self.node_type(grad.targets.id);
+        let ty = self.node_type(self.arena.expr_id(grad.targets));
         let held = builder.func.dfg.value_type(targets_val) == cl_types::I64
             && (ty.is_tensor() || ty.is_indeterminate());
         if held {
@@ -145,10 +159,17 @@ impl Compiler<'_> {
         //    with a reference of their own: the name releases it when it is
         //    bound again, and an output with no name is released here.
         //    loss is bound as scalar tensor ptr (I64) — use .item() for f64
-        match grad.outputs.as_ref().map(|pattern| &pattern.kind) {
-            Some(PatternKind::Tuple(parts)) if parts.len() == 2 => {
-                self.bind_grad_output(builder, state, &parts[0], loss_tensor)?;
-                self.bind_grad_output(builder, state, &parts[1], grad_tensor)?;
+        match grad.outputs.map(|pattern| *self.arena.pattern_kind(pattern)) {
+            Some(PatternKind::Tuple(parts_slice)) => {
+                let parts = self.arena.patterns(parts_slice).to_vec();
+                if parts.len() == 2 {
+                    self.bind_grad_output(builder, state, parts[0], loss_tensor)?;
+                    self.bind_grad_output(builder, state, parts[1], grad_tensor)?;
+                } else {
+                    return Err(CodegenError::new(
+                        "grad block output must be `let (loss, grads) = grad(...):`",
+                    ));
+                }
             }
             Some(_) => {
                 return Err(CodegenError::new(
@@ -188,7 +209,10 @@ impl Compiler<'_> {
                 } else {
                     self.compile_options.checkpoint.policies.clone()
                 });
-        extractor.set_model_method_bodies(self.models.model_method_bodies.clone());
+        extractor.set_model_method_bodies(
+            self.models.model_method_bodies.clone(),
+            self.models.model_arenas.clone(),
+        );
         extractor.set_no_grad_defs(self.registry.no_grad_defs.clone());
         // Free functions the block may call: inlined, so a loss written as a
         // function is differentiated here rather than sent to the tape.
@@ -197,6 +221,7 @@ impl Compiler<'_> {
             self.compile_options.imported_model.functions.clone(),
         );
         extractor.set_type_map(self.type_map);
+        extractor.set_type_overrides(self.type_overrides.clone());
         extractor.set_model_field_types(self.models.model_field_types.clone());
         // WRGA B.3.2 Option 3: plumb synth overrides so the extractor
         // resolves sentinel-Ident callees/members emitted by the adapter
@@ -206,10 +231,11 @@ impl Compiler<'_> {
         self.register_source_ad_model_instances(&mut extractor, state);
         self.begin_source_ad_block(&mut extractor, state, None);
 
-        if !matches!(grad.body.stmts.last().map(|s| &s.kind), Some(StmtKind::Expr(_))) {
+        let body_stmts = self.arena.stmts(grad.body.stmts);
+        if !matches!(body_stmts.last().map(|&s| self.arena.stmt_kind(s)), Some(StmtKind::Expr(_))) {
             return Err(CodegenError::new("grad block must end with an expression (the loss)"));
         }
-        let Some(loss_var_id) = extractor.extract_block_value(&grad.body.stmts) else {
+        let Some(loss_var_id) = extractor.extract_block_value(&self.arena, body_stmts) else {
             // Same contract as the train-block site: a recorded refusal
             // (e.g. unresolvable dropout probability) aborts the compile —
             // the tape fallback would silently reintroduce the default the
@@ -226,9 +252,9 @@ impl Compiler<'_> {
         };
         extractor.set_output(loss_var_id);
 
-        let target_var_id = match &grad.targets.kind {
+        let target_var_id = match *self.arena.expr_kind(grad.targets) {
             ExprKind::Ident(_) | ExprKind::MemberAccess { .. } => {
-                self.resolve_source_ad_expr_var_id(&extractor, &grad.targets)
+                self.resolve_source_ad_expr_var_id(&extractor, grad.targets)
             }
             _ => {
                 nsl_log::nsl_log!(WARN, "nsl", 
@@ -272,8 +298,8 @@ impl Compiler<'_> {
         // Only leaves take values from outside, under the name they were read
         // by. A local or a constant that shares an outer variable's name, or
         // names another's value (`let a = w`), is computed by the graph.
-        for op in &extractor.wengert_list().ops {
-            if let crate::wengert::PrimalOp::Input(name) = &op.op {
+        for op in extractor.wengert_list().iter() {
+            if let crate::wengert::PrimalOp::Input(name) = op.op {
                 if primal_vars.contains_key(&op.result) {
                     continue;
                 }
@@ -286,7 +312,7 @@ impl Compiler<'_> {
         // A field the block computes with but that cannot be loaded through
         // the variable it is rooted at (decided before anything is emitted).
         let unloadable = extractor.named_param_var_ids().iter().find(|(name, vid)| {
-            extractor.wengert_list().ops.iter().any(|op| op.inputs.contains(vid))
+            extractor.wengert_list().iter().any(|op| op.inputs.contains(vid))
                 && !self
                     .plan_source_ad_named_param(state, name)
                     .is_some_and(|(_, plan)| plan.resolved)
@@ -356,22 +382,22 @@ impl Compiler<'_> {
         if !leaves.is_empty() {
             let needed: std::collections::HashSet<crate::wengert::VarId> =
                 leaves.iter().map(|&(_, adj)| adj).collect();
-            adjoint.ops = crate::source_ad::eliminate_dead_gradients(&adjoint.ops, &needed);
+            crate::source_ad::eliminate_dead_gradients(&mut adjoint, &needed);
             // P5 item 20 slice B (bit-exact SwiGLU gate fusion; also applied
             // on the train path).
-            let swiglu_fused = crate::source_ad::fuse_swiglu_gate_backward(&mut adjoint.ops, &needed);
+            let swiglu_fused = crate::source_ad::fuse_swiglu_gate_backward(&mut adjoint, &needed);
             if swiglu_fused > 0 {
                 nsl_log::nsl_log!(INFO, "fuse", "[fuse] swiglu gate-backward pairs: {swiglu_fused}");
             }
             // P5 slice C (residual fold — see the train path).
-            crate::source_ad::fuse_rmsnorm_dx_residual(&mut adjoint.ops, &needed);
+            crate::source_ad::fuse_rmsnorm_dx_residual(&mut adjoint, &needed);
 
-            if !adjoint.ops.is_empty() {
+            if !adjoint.is_empty() {
                 // P0.2: arm the gradient-integrity guard for the `grad` block's
                 // adjoint (a live op that cannot resolve an input silently
                 // drops the gradient — see #396), then disarm before the match.
                 self.grad_live_results =
-                    Some(crate::source_ad::reachable_result_vars(&adjoint.ops, &needed));
+                    Some(crate::source_ad::reachable_result_vars(&adjoint, &needed));
                 let grad_block_lowered = crate::wengert_lower::compile_wengert_ops(
                     self, builder, state, &adjoint, full_vars,
                     None, // FASE on_param_grad hook — wired in Task 3
@@ -453,20 +479,20 @@ impl Compiler<'_> {
     pub(crate) fn free_constant_tensors(
         &mut self,
         builder: &mut FunctionBuilder,
-        list: &crate::wengert::WengertList,
+        list: &crate::wengert::WengertTape,
         seeded: &crate::wengert_lower::VarMap,
         lowered: &crate::wengert_lower::LoweredWengert,
         skip: &std::collections::HashSet<crate::wengert::VarId>,
     ) -> Result<Vec<Value>, CodegenError> {
         let mut freed = Vec::new();
-        for op in &list.ops {
-            if !matches!(op.op, crate::wengert::PrimalOp::Constant(_))
-                || seeded.contains_key(&op.result)
-                || skip.contains(&op.result)
+        for op_view in list.iter() {
+            if !matches!(op_view.op, crate::wengert::PrimalOp::Constant(_))
+                || seeded.contains_key(&op_view.result)
+                || skip.contains(&op_view.result)
             {
                 continue;
             }
-            let Some(&value) = lowered.var_map.get(&op.result) else {
+            let Some(&value) = lowered.var_map.get(&op_view.result) else {
                 continue;
             };
             // A tensor is the result of a call; a number, of a constant.
@@ -548,9 +574,11 @@ impl Compiler<'_> {
         // the checker resolved to the builtin rerouted into the grad
         // body's dead nested fn — misaligned-deref abort).
         state.push_fn_binding_scope();
-        for (i, stmt) in grad.body.stmts.iter().enumerate() {
-            if i == grad.body.stmts.len() - 1 {
-                if let StmtKind::Expr(ref expr) = stmt.kind {
+        let body_stmts = self.arena.stmts(grad.body.stmts).to_vec();
+        let last_idx = body_stmts.len().saturating_sub(1);
+        for (i, &stmt) in body_stmts.iter().enumerate() {
+            if i == last_idx {
+                if let StmtKind::Expr(expr) = *self.arena.stmt_kind(stmt) {
                     let holds = self.begin_statement_holds(state, stmt);
                     let base = state.cleanup.tensor_temporaries.len();
                     let loss = self.compile_expr(builder, state, expr)?;

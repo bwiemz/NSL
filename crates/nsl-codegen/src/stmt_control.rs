@@ -14,8 +14,12 @@ use cranelift_codegen::ir::condcodes::IntCC;
 use cranelift_codegen::ir::types as cl_types;
 use cranelift_codegen::ir::{InstBuilder, MemFlagsData};
 use cranelift_frontend::FunctionBuilder;
+use nsl_ast::arena::{ElifSlice, MatchArmSlice};
+use nsl_ast::ExprId;
 use nsl_ast::operator::BinOp;
 use nsl_ast::pattern::PatternKind;
+use nsl_ast::PatternId;
+use nsl_ast::stmt::Block;
 use nsl_semantic::types::Type;
 use crate::compiler::Compiler;
 use crate::context::{FuncState, LoopContext};
@@ -121,8 +125,8 @@ impl Compiler<'_> {
         &mut self,
         builder: &mut FunctionBuilder,
         state: &mut FuncState,
-        body: &nsl_ast::stmt::Block,
-        loop_pattern: Option<&nsl_ast::pattern::Pattern>,
+        body: &Block,
+        loop_pattern: Option<PatternId>,
     ) -> Result<(), CodegenError> {
         // The sweep only runs where a release can actually pair with the
         // retain. `emit_return_local_sweep` is skipped inside dtype methods
@@ -205,14 +209,15 @@ impl Compiler<'_> {
         &mut self,
         builder: &mut FunctionBuilder,
         state: &mut FuncState,
-        condition: &nsl_ast::expr::Expr,
-        then_block: &nsl_ast::stmt::Block,
-        elif_clauses: &[(nsl_ast::expr::Expr, nsl_ast::stmt::Block)],
-        else_block: &Option<nsl_ast::stmt::Block>,
+        condition: ExprId,
+        then_block: &Block,
+        elif_clauses: ElifSlice,
+        else_block: Option<&Block>,
     ) -> Result<(), CodegenError> {
+        let elifs = self.arena.elifs(elif_clauses).to_vec();
         let branches: Vec<_> = std::iter::once(then_block)
-            .chain(elif_clauses.iter().map(|(_, block)| block))
-            .chain(else_block.as_ref())
+            .chain(elifs.iter().map(|elif| &elif.1))
+            .chain(else_block)
             .collect();
         self.begin_paths(state);
         self.materialize_non_owning_aliases_before_branch(builder, state, &branches)?;
@@ -227,7 +232,7 @@ impl Compiler<'_> {
         let mut reaching_loader_var_sets: Vec<Vec<Value>> = Vec::new();
 
         let then_bb = builder.create_block();
-        let next_bb = if !elif_clauses.is_empty() || else_block.is_some() {
+        let next_bb = if !elifs.is_empty() || else_block.is_some() {
             builder.create_block()
         } else {
             merge_block
@@ -241,7 +246,8 @@ impl Compiler<'_> {
         state.cleanup.dataloader_vars = incoming_loader_vars.clone();
         state.flags.conditional_depth += 1;
         state.push_fn_binding_scope();
-        for s in &then_block.stmts {
+        let then_stmts = self.arena.stmts(then_block.stmts).to_vec();
+        for s in then_stmts {
             self.compile_stmt(builder, state, s)?;
         }
         state.pop_fn_binding_scope();
@@ -254,14 +260,14 @@ impl Compiler<'_> {
         }
 
         let mut current_else = next_bb;
-        for (i, (elif_cond, elif_body)) in elif_clauses.iter().enumerate() {
+        for (i, elif) in elifs.iter().enumerate() {
             builder.switch_to_block(current_else);
             builder.seal_block(current_else);
             state.current_block = Some(current_else);
-            let elif_cond_val = self.compile_condition(builder, state, elif_cond)?;
+            let elif_cond_val = self.compile_condition(builder, state, elif.0)?;
 
             let elif_then = builder.create_block();
-            let elif_next = if i + 1 < elif_clauses.len() || else_block.is_some() {
+            let elif_next = if i + 1 < elifs.len() || else_block.is_some() {
                 builder.create_block()
             } else {
                 merge_block
@@ -278,7 +284,8 @@ impl Compiler<'_> {
             state.cleanup.dataloader_vars = incoming_loader_vars.clone();
             state.flags.conditional_depth += 1;
             state.push_fn_binding_scope();
-            for s in &elif_body.stmts {
+            let elif_stmts = self.arena.stmts(elif.1.stmts).to_vec();
+            for s in elif_stmts {
                 self.compile_stmt(builder, state, s)?;
             }
             state.pop_fn_binding_scope();
@@ -302,7 +309,8 @@ impl Compiler<'_> {
             state.cleanup.dataloader_vars = incoming_loader_vars.clone();
             state.flags.conditional_depth += 1;
             state.push_fn_binding_scope();
-            for s in &else_body.stmts {
+            let else_stmts = self.arena.stmts(else_body.stmts).to_vec();
+            for s in else_stmts {
                 self.compile_stmt(builder, state, s)?;
             }
             state.pop_fn_binding_scope();
@@ -359,8 +367,8 @@ impl Compiler<'_> {
         &mut self,
         builder: &mut FunctionBuilder,
         state: &mut FuncState,
-        condition: &nsl_ast::expr::Expr,
-        body: &nsl_ast::stmt::Block,
+        condition: ExprId,
+        body: &Block,
     ) -> Result<(), CodegenError> {
         let header_block = builder.create_block();
         let body_block = builder.create_block();
@@ -415,16 +423,16 @@ impl Compiler<'_> {
         &mut self,
         builder: &mut FunctionBuilder,
         state: &mut FuncState,
-        pattern: &nsl_ast::pattern::Pattern,
-        expr: &nsl_ast::expr::Expr,
-        body: &nsl_ast::stmt::Block,
+        pattern: PatternId,
+        expr: ExprId,
+        body: &Block,
     ) -> Result<(), CodegenError> {
         // Pre-declare the pattern variable before the loop (once per function, not per iteration)
         let mut carried = Vec::new();
-        let bound = match &pattern.kind {
+        let bound = match *self.arena.pattern_kind(pattern) {
             PatternKind::Ident(sym) => {
                 carried = self.predeclare_pattern(builder, state, pattern);
-                Some(*sym)
+                Some(sym)
             }
             PatternKind::Wildcard => None,
             _ => {
@@ -471,7 +479,8 @@ impl Compiler<'_> {
         // defensive, but a tracked `val` would otherwise be a
         // freed-then-read bug, not a leak).
         self.free_condition_temporaries(builder, state, expr_base, val);
-        let ty = self.node_type(expr.id).clone();
+        let expr_node_id = self.arena.expr_id(expr);
+        let ty = self.node_type(expr_node_id).clone();
         let cond = if ty.is_tensor() {
             // `while let` asks whether there is a value, not what it holds.
             builder.ins().icmp_imm_s(IntCC::NotEqual, val, 0)
@@ -490,7 +499,7 @@ impl Compiler<'_> {
             let var = builder.declare_var(ty);
             builder.def_var(var, val);
             state.variables.insert(sym, (var, ty));
-            let value_ty = self.node_type(expr.id).clone();
+            let value_ty = self.node_type(expr_node_id).clone();
             self.mark_borrowed_binding(state, sym, &value_ty);
             self.note_slot(builder, state, sym, true);
             state.pattern_bound_symbols.insert(sym);
@@ -534,9 +543,9 @@ impl Compiler<'_> {
         &mut self,
         builder: &mut FunctionBuilder,
         state: &mut FuncState,
-        pattern: &nsl_ast::pattern::Pattern,
-        iterable: &nsl_ast::expr::Expr,
-        body: &nsl_ast::stmt::Block,
+        pattern: PatternId,
+        iterable: ExprId,
+        body: &Block,
     ) -> Result<(), CodegenError> {
         let base = state.cleanup.tensor_temporaries.len();
         self.begin_paths(state);
@@ -555,12 +564,12 @@ impl Compiler<'_> {
         &mut self,
         builder: &mut FunctionBuilder,
         state: &mut FuncState,
-        pattern: &nsl_ast::pattern::Pattern,
-        iterable: &nsl_ast::expr::Expr,
-        body: &nsl_ast::stmt::Block,
+        pattern: PatternId,
+        iterable: ExprId,
+        body: &Block,
     ) -> Result<(), CodegenError> {
         // Check if iterating over a fixed model array
-        let iter_type = self.node_type(iterable.id).clone();
+        let iter_type = self.node_type(self.arena.expr_id(iterable)).clone();
         if let Type::FixedModelArray {
             element_model,
             size,
@@ -592,8 +601,8 @@ impl Compiler<'_> {
         let iteration = self.begin_pattern_iteration(builder, state, pattern, iterable)?;
         // The rows of a tensor are owned by the loop's name, like a `let` of
         // the body; any other element is a borrow from the list.
-        let row = match &pattern.kind {
-            PatternKind::Ident(name) if iteration.makes_rows() => Some(*name),
+        let row = match *self.arena.pattern_kind(pattern) {
+            PatternKind::Ident(name) if iteration.makes_rows() => Some(name),
             PatternKind::Wildcard => None,
             _ if iteration.makes_rows() => {
                 return Err(CodegenError::new(
@@ -681,9 +690,9 @@ impl Compiler<'_> {
         &mut self,
         builder: &mut FunctionBuilder,
         state: &mut FuncState,
-        pattern: &nsl_ast::pattern::Pattern,
-        iterable: &nsl_ast::expr::Expr,
-        body: &nsl_ast::stmt::Block,
+        pattern: PatternId,
+        iterable: ExprId,
+        body: &Block,
         element_model: nsl_ast::Symbol,
         size: i64,
     ) -> Result<(), CodegenError> {
@@ -691,8 +700,8 @@ impl Compiler<'_> {
         let base_val = self.compile_expr(builder, state, iterable)?;
 
         // Declare loop variable
-        let loop_var_sym = match &pattern.kind {
-            PatternKind::Ident(sym) => *sym,
+        let loop_var_sym = match *self.arena.pattern_kind(pattern) {
+            PatternKind::Ident(sym) => sym,
             _ => {
                 return Err(CodegenError::new(
                     "only ident patterns supported in model array for-loops",
@@ -787,15 +796,15 @@ impl Compiler<'_> {
         &mut self,
         builder: &mut FunctionBuilder,
         state: &mut FuncState,
-        pattern: &nsl_ast::pattern::Pattern,
-        iterable: &nsl_ast::expr::Expr,
-        body: &nsl_ast::stmt::Block,
+        pattern: PatternId,
+        iterable: ExprId,
+        body: &Block,
     ) -> Result<(), CodegenError> {
         let dl_val = self.compile_loader_handle(builder, state, iterable)?;
 
         // Extract loop variable symbol (must be simple ident)
-        let loop_var_sym = match &pattern.kind {
-            PatternKind::Ident(sym) => *sym,
+        let loop_var_sym = match *self.arena.pattern_kind(pattern) {
+            PatternKind::Ident(sym) => sym,
             _ => {
                 return Err(CodegenError::new(
                     "a data loader's loop binds one name: write `for batch in loader:` and take \
@@ -954,13 +963,14 @@ impl Compiler<'_> {
         &mut self,
         builder: &mut FunctionBuilder,
         state: &mut FuncState,
-        subject: &nsl_ast::expr::Expr,
-        arms: &[nsl_ast::expr::MatchArm],
+        subject: ExprId,
+        arms_slice: MatchArmSlice,
     ) -> Result<(), CodegenError> {
+        let arms = self.arena.match_arms(arms_slice).to_vec();
         let branches: Vec<_> = arms.iter().map(|arm| &arm.body).collect();
         self.begin_paths(state);
         self.materialize_non_owning_aliases_before_branch(builder, state, &branches)?;
-        let subject_ty = self.node_type(subject.id).clone();
+        let subject_ty = self.node_type(self.arena.expr_id(subject)).clone();
         let subject_val = self.compile_expr(builder, state, subject)?;
         // A subject made for this statement (`match x * 2.0:`) lives until
         // the arms are done with it, not until their first statement ends.
@@ -969,8 +979,9 @@ impl Compiler<'_> {
         let merge_block = builder.create_block();
 
         let mut exhausted = false;
-        for arm in arms {
-            let test = self.compile_pattern_test(builder, state, &arm.pattern, subject_val, &subject_ty)?;
+        for arm in &arms {
+            let test =
+                self.compile_pattern_test(builder, state, arm.pattern, subject_val, &subject_ty)?;
             exhausted = test.is_none() && arm.guard.is_none();
             // Where a failed pattern or guard goes; an arm that accepts
             // everything has no such place.
@@ -985,10 +996,10 @@ impl Compiler<'_> {
             let mut shadowed = None;
             let mut lent_before = None;
             let mut lent_subject = None;
-            if let PatternKind::Ident(name) = &arm.pattern.kind
+            if let PatternKind::Ident(name) = *self.arena.pattern_kind(arm.pattern)
                 && test.is_none()
             {
-                lent_subject = self.lend_subject(state, subject, &subject_ty, *name, arm);
+                lent_subject = self.lend_subject(state, subject, &subject_ty, name, arm);
                 // A subject made for this statement is freed after the arms.
                 // The name is not that temporary: what stores it or loops
                 // over it takes a reference of its own, as from any name.
@@ -1003,25 +1014,25 @@ impl Compiler<'_> {
                 let ty = builder.func.dfg.value_type(value);
                 let var = builder.declare_var(ty);
                 builder.def_var(var, value);
-                shadowed = state.variables.insert(*name, (var, ty)).map(|before| {
-                    (*name, before, state.variable_types.get(name).cloned())
+                shadowed = state.variables.insert(name, (var, ty)).map(|before| {
+                    (name, before, state.variable_types.get(&name).cloned())
                 });
                 // It holds no reference to the subject.
-                self.mark_borrowed_binding(state, *name, &subject_ty);
-                self.note_slot(builder, state, *name, true);
-                state.pattern_bound_symbols.insert(*name);
-                lent_before = Some((*name, state.non_owning_symbols.contains(name)));
+                self.mark_borrowed_binding(state, name, &subject_ty);
+                self.note_slot(builder, state, name, true);
+                state.pattern_bound_symbols.insert(name);
+                lent_before = Some((name, state.non_owning_symbols.contains(&name)));
                 // A value of unknown type gets no reference where it goes, so
                 // the names bound from this one are borrows too. Where the
                 // arm may keep a temporary one, it is never freed (a leak).
                 if subject_ty.is_indeterminate() {
-                    state.non_owning_symbols.insert(*name);
-                    if made_here && self.arm_may_keep(state, *name, arm) {
+                    state.non_owning_symbols.insert(name);
+                    if made_here && self.arm_may_keep(state, name, arm) {
                         self.compile_call_by_name(builder, "nsl_tensor_retain", &[value])?;
                     }
                 }
             }
-            if let (Some(guard), Some(next)) = (&arm.guard, next_block) {
+            if let (Some(guard), Some(next)) = (arm.guard, next_block) {
                 // Freed where the guard ran: a later arm does not pass
                 // through here.
                 let base = state.cleanup.tensor_temporaries.len();
@@ -1032,7 +1043,8 @@ impl Compiler<'_> {
 
             state.flags.conditional_depth += 1;
             state.push_fn_binding_scope();
-            for s in &arm.body.stmts {
+            let arm_stmts = self.arena.stmts(arm.body.stmts).to_vec();
+            for s in arm_stmts {
                 self.compile_stmt(builder, state, s)?;
             }
             state.pop_fn_binding_scope();
@@ -1090,12 +1102,14 @@ impl Compiler<'_> {
     fn lend_subject(
         &self,
         state: &mut FuncState,
-        subject: &nsl_ast::expr::Expr,
+        subject: ExprId,
         subject_ty: &Type,
         name: nsl_ast::Symbol,
         arm: &nsl_ast::expr::MatchArm,
     ) -> Option<nsl_ast::Symbol> {
-        let nsl_ast::expr::ExprKind::Ident(subject) = unparen(subject).kind else {
+        let nsl_ast::expr::ExprKind::Ident(subject) =
+            *self.arena.expr_kind(unparen(&self.arena, subject))
+        else {
             return None;
         };
         if subject == name || !subject_ty.is_indeterminate() {
@@ -1126,16 +1140,16 @@ impl Compiler<'_> {
         &mut self,
         builder: &mut FunctionBuilder,
         state: &mut FuncState,
-        pattern: &nsl_ast::pattern::Pattern,
+        pattern: PatternId,
         subject: Value,
         subject_ty: &Type,
     ) -> Result<Option<Value>, CodegenError> {
-        let variant = match &pattern.kind {
+        let variant = match *self.arena.pattern_kind(pattern) {
             PatternKind::Wildcard => return Ok(None),
             PatternKind::Literal(literal) => {
                 let value = self.compile_expr(builder, state, literal)?;
                 let ty = if subject_ty.is_indeterminate() {
-                    self.node_type(literal.id).clone()
+                    self.node_type(self.arena.expr_id(literal)).clone()
                 } else {
                     subject_ty.clone()
                 };
@@ -1143,7 +1157,8 @@ impl Compiler<'_> {
                     .compile_scalar_binop(builder, state, BinOp::Eq, subject, value, &ty, true)
                     .map(Some);
             }
-            PatternKind::Or(alternatives) => {
+            PatternKind::Or(alternatives_slice) => {
+                let alternatives = self.arena.patterns(alternatives_slice).to_vec();
                 let mut any: Option<Value> = None;
                 for alternative in alternatives {
                     let Some(test) =
@@ -1160,13 +1175,14 @@ impl Compiler<'_> {
             }
             // A bare name is a variant of the subject's enum if it has one of
             // that name, and otherwise binds the subject.
-            PatternKind::Ident(name) => match self.variant_tag(subject_ty, &[*name]) {
+            PatternKind::Ident(name) => match self.variant_tag(subject_ty, &[name]) {
                 Some(tag) => tag,
                 None => return Ok(None),
             },
             PatternKind::Constructor { path, .. } => {
-                self.variant_tag(subject_ty, path).ok_or_else(|| {
-                    let name = path.last().map_or("", |s| self.resolve_sym(*s));
+                let path_syms = self.arena.symbols(path);
+                self.variant_tag(subject_ty, path_syms).ok_or_else(|| {
+                    let name = path_syms.last().map_or("", |s| self.resolve_sym(*s));
                     CodegenError::new(format!("unknown enum variant '{name}' in match"))
                 })?
             }
@@ -1196,7 +1212,7 @@ impl Compiler<'_> {
         &mut self,
         builder: &mut FunctionBuilder,
         state: &mut FuncState,
-        body: &nsl_ast::stmt::Block,
+        body: &Block,
         context: LoopContext,
         predeclared: &[nsl_ast::Symbol],
     ) -> Result<(), CodegenError> {
@@ -1208,7 +1224,8 @@ impl Compiler<'_> {
         state.loop_stack.push(context);
         state.holds.enter_loop();
         state.push_fn_binding_scope();
-        for s in &body.stmts {
+        let stmts = self.arena.stmts(body.stmts).to_vec();
+        for s in stmts {
             self.compile_stmt(builder, state, s)?;
         }
         state.pop_fn_binding_scope();

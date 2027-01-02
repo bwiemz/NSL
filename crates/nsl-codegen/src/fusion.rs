@@ -2,7 +2,8 @@
 //! Synthesizes single PTX kernels from chains of elementwise ops.
 //! let-binding = hard fusion barrier (no DAG infrastructure).
 
-use nsl_ast::expr::{Expr, ExprKind};
+use nsl_ast::arena::{AstArena, ExprId};
+use nsl_ast::expr::ExprKind;
 use nsl_ast::operator::{BinOp, UnaryOp};
 use nsl_ast::Symbol;
 
@@ -380,16 +381,14 @@ pub fn synthesize_fused_chain_ptx(sig: &crate::ew_chain_fusion::ChainSig, kname:
 /// Analyze an expression tree and extract a fusible elementwise chain.
 /// Returns the op names and input expressions if fusion is profitable.
 /// let-binding = hard fusion barrier (only inline expressions are fused).
-pub fn analyze_fusible_chain<'a, F>(
-    expr: &'a Expr,
-    resolve_name: &F,
-) -> Option<(Vec<String>, Vec<&'a Expr>)>
-where
-    F: Fn(Symbol) -> Option<String>,
-{
+pub fn analyze_fusible_chain(
+    arena: &AstArena,
+    expr: ExprId,
+    resolve_name: &dyn Fn(Symbol) -> Option<String>,
+) -> Option<(Vec<String>, Vec<ExprId>)> {
     let mut ops = Vec::new();
     let mut inputs = Vec::new();
-    collect_fusible_ops(expr, &mut ops, &mut inputs, resolve_name);
+    collect_fusible_ops(arena, expr, &mut ops, &mut inputs, resolve_name);
 
     if ops.len() < 2 {
         return None;
@@ -398,15 +397,14 @@ where
     Some((ops, inputs))
 }
 
-fn collect_fusible_ops<'a, F>(
-    expr: &'a Expr,
+fn collect_fusible_ops(
+    arena: &AstArena,
+    expr: ExprId,
     ops: &mut Vec<String>,
-    inputs: &mut Vec<&'a Expr>,
-    resolve_name: &F,
-) where
-    F: Fn(Symbol) -> Option<String>,
-{
-    match &expr.kind {
+    inputs: &mut Vec<ExprId>,
+    resolve_name: &dyn Fn(Symbol) -> Option<String>,
+) {
+    match *arena.expr_kind(expr) {
         ExprKind::BinaryOp { left, op, right } => {
             let op_name = match op {
                 BinOp::Add => "add",
@@ -419,28 +417,29 @@ fn collect_fusible_ops<'a, F>(
                     return;
                 }
             };
-            collect_fusible_ops(left, ops, inputs, resolve_name);
-            collect_fusible_ops(right, ops, inputs, resolve_name);
+            collect_fusible_ops(arena, left, ops, inputs, resolve_name);
+            collect_fusible_ops(arena, right, ops, inputs, resolve_name);
             ops.push(op_name.to_string());
         }
         ExprKind::UnaryOp {
             op: UnaryOp::Neg,
             operand,
         } => {
-            collect_fusible_ops(operand, ops, inputs, resolve_name);
+            collect_fusible_ops(arena, operand, ops, inputs, resolve_name);
             ops.push("neg".to_string());
         }
         ExprKind::Call { callee, args } => {
-            if let ExprKind::Ident(name_sym) = &callee.kind
-                && let Some(name) = resolve_name(*name_sym)
+            if let ExprKind::Ident(name_sym) = *arena.expr_kind(callee)
+                && let Some(name) = resolve_name(name_sym)
                 && is_fusible_op(&name)
             {
+                let args = arena.args(args);
                 if name == "clamp" && args.len() != 1 {
                     inputs.push(expr);
                     return;
                 }
                 if args.len() == 1 {
-                    collect_fusible_ops(&args[0].value, ops, inputs, resolve_name);
+                    collect_fusible_ops(arena, args[0].value, ops, inputs, resolve_name);
                     ops.push(name);
                     return;
                 }
@@ -553,60 +552,48 @@ mod tests {
 
     #[test]
     fn test_analyze_fusible_chain_add_relu() {
+        use nsl_ast::arena::AstArena;
         use nsl_ast::expr::*;
         use nsl_ast::operator::BinOp;
-        use nsl_ast::{NodeId, Span, Symbol};
+        use nsl_ast::{Span, Symbol};
         use string_interner::StringInterner;
 
+        let mut arena = AstArena::new();
         let mut interner = StringInterner::default();
         let sym_x = Symbol(interner.get_or_intern("x"));
         let sym_b = Symbol(interner.get_or_intern("b"));
         let sym_relu = Symbol(interner.get_or_intern("relu"));
 
-        let x = Expr {
-            kind: ExprKind::Ident(sym_x),
-            span: Span::dummy(),
-            id: NodeId::dummy(),
-        };
-        let b = Expr {
-            kind: ExprKind::Ident(sym_b),
-            span: Span::dummy(),
-            id: NodeId::dummy(),
-        };
-        let add = Expr {
-            kind: ExprKind::BinaryOp {
-                left: Box::new(x),
+        let x = arena.alloc_expr(ExprKind::Ident(sym_x), Span::dummy());
+        let b = arena.alloc_expr(ExprKind::Ident(sym_b), Span::dummy());
+        let add = arena.alloc_expr(
+            ExprKind::BinaryOp {
+                left: x,
                 op: BinOp::Add,
-                right: Box::new(b),
+                right: b,
             },
-            span: Span::dummy(),
-            id: NodeId::dummy(),
-        };
-        let relu_name = Expr {
-            kind: ExprKind::Ident(sym_relu),
-            span: Span::dummy(),
-            id: NodeId::dummy(),
-        };
-        let relu_arg = Arg {
+            Span::dummy(),
+        );
+        let relu_name = arena.alloc_expr(ExprKind::Ident(sym_relu), Span::dummy());
+        let relu_args = arena.alloc_args([Arg {
             name: None,
             value: add,
             span: Span::dummy(),
-        };
-        let relu_call = Expr {
-            kind: ExprKind::Call {
-                callee: Box::new(relu_name),
-                args: vec![relu_arg],
+        }]);
+        let relu_call = arena.alloc_expr(
+            ExprKind::Call {
+                callee: relu_name,
+                args: relu_args,
             },
-            span: Span::dummy(),
-            id: NodeId::dummy(),
-        };
+            Span::dummy(),
+        );
 
         let resolve =
             |sym: Symbol| -> Option<String> { interner.resolve(sym.0).map(|s| s.to_string()) };
 
-        let result = analyze_fusible_chain(&relu_call, &resolve);
+        let result = analyze_fusible_chain(&arena, relu_call, &resolve);
         assert!(result.is_some());
-        let (ops, inputs): (Vec<String>, Vec<&Expr>) = result.unwrap();
+        let (ops, inputs) = result.unwrap();
         assert_eq!(ops, vec!["add", "relu"]);
         assert_eq!(inputs.len(), 2);
     }
@@ -689,42 +676,35 @@ mod tests {
 
     #[test]
     fn test_single_op_not_fused() {
+        use nsl_ast::arena::AstArena;
         use nsl_ast::expr::*;
-        use nsl_ast::{NodeId, Span, Symbol};
+        use nsl_ast::{Span, Symbol};
         use string_interner::StringInterner;
 
+        let mut arena = AstArena::new();
         let mut interner = StringInterner::default();
         let sym_x = Symbol(interner.get_or_intern("x"));
         let sym_relu = Symbol(interner.get_or_intern("relu"));
 
-        let x = Expr {
-            kind: ExprKind::Ident(sym_x),
-            span: Span::dummy(),
-            id: NodeId::dummy(),
-        };
-        let relu_name = Expr {
-            kind: ExprKind::Ident(sym_relu),
-            span: Span::dummy(),
-            id: NodeId::dummy(),
-        };
-        let relu_arg = Arg {
+        let x = arena.alloc_expr(ExprKind::Ident(sym_x), Span::dummy());
+        let relu_name = arena.alloc_expr(ExprKind::Ident(sym_relu), Span::dummy());
+        let relu_args = arena.alloc_args([Arg {
             name: None,
             value: x,
             span: Span::dummy(),
-        };
-        let relu_call = Expr {
-            kind: ExprKind::Call {
-                callee: Box::new(relu_name),
-                args: vec![relu_arg],
+        }]);
+        let relu_call = arena.alloc_expr(
+            ExprKind::Call {
+                callee: relu_name,
+                args: relu_args,
             },
-            span: Span::dummy(),
-            id: NodeId::dummy(),
-        };
+            Span::dummy(),
+        );
 
         let resolve =
             |sym: Symbol| -> Option<String> { interner.resolve(sym.0).map(|s| s.to_string()) };
 
-        let result = analyze_fusible_chain(&relu_call, &resolve);
+        let result = analyze_fusible_chain(&arena, relu_call, &resolve);
         assert!(result.is_none());
     }
 }

@@ -8,10 +8,9 @@ impl<'a> TypeChecker<'a> {
         self.current_scope = scope;
 
         // Declare constructor params
-        for param in &model_def.params {
+        for param in self.arena.params(model_def.params) {
             let param_ty = param
                 .type_ann
-                .as_ref()
                 .map(|t| self.resolve_type(t))
                 .unwrap_or(Type::Unknown);
             self.declare_symbol(param.name, param_ty, param.span, false, true);
@@ -23,9 +22,10 @@ impl<'a> TypeChecker<'a> {
         let mut methods: Vec<(Symbol, Type)> = Vec::new();
 
         // Pass 1: Collect fields and method signatures
-        for member in &model_def.members {
-            match member {
+        for member in self.arena.model_members(model_def.members) {
+            match *member {
                 ModelMember::LayerDecl {
+                    modifier,
                     name,
                     type_ann,
                     init,
@@ -33,35 +33,98 @@ impl<'a> TypeChecker<'a> {
                     span,
                 } => {
                     let ty = self.resolve_field_type(type_ann);
-                    self.declare_symbol(*name, ty.clone(), *span, false, false);
-                    fields.push((*name, ty.clone()));
+                    let fname = self.resolve_name(name);
+                    match modifier {
+                        FieldModifier::Param => {
+                            let valid = ty.is_tensor()
+                                || matches!(
+                                    ty,
+                                    Type::FixedTensorArray { .. }
+                                        | Type::Model { .. }
+                                        | Type::FixedModelArray { .. }
+                                )
+                                || ty.is_indeterminate();
+                            if !valid {
+                                self.diagnostics.push(
+                                    Diagnostic::error(format!(
+                                        "`param` field `{fname}` must have a tensor or model type, got {}",
+                                        display_type(&ty)
+                                    ))
+                                    .with_code("E0203")
+                                    .with_rule("model.invalid_param_field")
+                                    .with_label(span, "expected tensor or submodule field")
+                                    .with_suggestion(nsl_errors::Suggestion::new(
+                                        span,
+                                        format!("{fname}: {}", display_type(&ty)),
+                                        "remove `param` for non-trainable scalar/config fields",
+                                    )),
+                                );
+                            }
+                        }
+                        FieldModifier::Buffer => {
+                            let valid = ty.is_tensor()
+                                || matches!(ty, Type::FixedTensorArray { .. })
+                                || ty.is_indeterminate();
+                            if !valid {
+                                self.diagnostics.push(
+                                    Diagnostic::error(format!(
+                                        "`buffer` field `{fname}` must have a tensor type, got {}",
+                                        display_type(&ty)
+                                    ))
+                                    .with_code("E0206")
+                                    .with_rule("model.invalid_buffer_field")
+                                    .with_label(span, "expected tensor buffer field")
+                                    .with_suggestion(nsl_errors::Suggestion::new(
+                                        span,
+                                        format!("{fname}: {}", display_type(&ty)),
+                                        "remove `buffer` for non-tensor fields",
+                                    )),
+                                );
+                            }
+                        }
+                        FieldModifier::Plain => {
+                            if ty.is_tensor() || matches!(ty, Type::FixedTensorArray { .. }) {
+                                self.diagnostics.push(
+                                    Diagnostic::warning(format!(
+                                        "model tensor field `{fname}` should declare `param` or `buffer`"
+                                    ))
+                                    .with_code("W0204")
+                                    .with_rule("model.missing_field_modifier")
+                                    .with_label(span, "add `param` or `buffer` modifier")
+                                    .with_suggestion(nsl_errors::Suggestion::new(
+                                        span,
+                                        format!("param {fname}: {}", display_type(&ty)),
+                                        "mark trainable parameters with `param` or non-trainable state with `buffer`",
+                                    )),
+                                );
+                            }
+                        }
+                    }
+                    self.declare_symbol(name, ty.clone(), span, false, false);
+                    fields.push((name, ty.clone()));
                     if let Some(init_expr) = init {
-                        // C5: an annotated field's creation initializer stores
-                        // the annotation's f32/f64 dtype, as a `let` does (step
-                        // 3); any other dtype the initializer is known to make
-                        // differs from what the field claims to hold (step 5's
-                        // field check, on the dtype only).
                         let init_ty = self.check_expr(init_expr);
                         let init_ty = self.creation_dtype_from_annotation(init_expr, init_ty, Some(&ty));
-                        self.check_field_init_dtype(*name, &ty, &init_ty, init_expr.span);
+                        self.check_field_init_dtype(name, &ty, &init_ty, self.arena.expr_span(init_expr));
                         match &ty {
                             Type::FixedModelArray { element_model, size } => {
                                 self.check_model_array_init(*element_model, *size, init_expr);
                             }
                             Type::FixedTensorArray { size, .. } => {
-                                self.check_tensor_array_init(*name, *size, init_expr);
+                                self.check_tensor_array_init(name, *size, init_expr);
                             }
                             _ => {}
                         }
                     }
-                    for deco in decorators {
-                        if deco.name.len() == 1 {
+                    for deco in self.arena.decorators(decorators) {
+                        let dsyms = self.arena.symbols(deco.name);
+                        if dsyms.len() == 1 {
                             let dname = self
                                 .interner
-                                .resolve(deco.name[0].0)
+                                .resolve(dsyms[0].0)
                                 .unwrap_or("")
                                 .to_string();
-                            // M32: @moe decorator validation
+                            #[cfg(feature = "experimental-cpdt")]
                             if dname == "moe" {
                                 let resolve = |s: nsl_ast::Symbol| -> String {
                                     self.interner
@@ -70,12 +133,13 @@ impl<'a> TypeChecker<'a> {
                                         .to_string()
                                 };
                                 crate::moe::validate_moe_decorator(
+                                    self.arena,
                                     deco,
                                     &resolve,
                                     &mut self.diagnostics,
                                 );
                             }
-                            // M33: @speculative decorator validation
+                            #[cfg(feature = "experimental-cfie")]
                             if dname == "speculative" {
                                 let resolve = |s: nsl_ast::Symbol| -> String {
                                     self.interner
@@ -84,12 +148,13 @@ impl<'a> TypeChecker<'a> {
                                         .to_string()
                                 };
                                 crate::speculative::validate_speculative_decorator(
+                                    self.arena,
                                     deco,
                                     &resolve,
                                     &mut self.diagnostics,
                                 );
                             }
-                            // M34: @context_parallel decorator validation
+                            #[cfg(feature = "experimental-cpdt")]
                             if dname == "context_parallel" {
                                 let resolve = |s: nsl_ast::Symbol| -> String {
                                     self.interner
@@ -98,12 +163,12 @@ impl<'a> TypeChecker<'a> {
                                         .to_string()
                                 };
                                 crate::context_parallel::validate_context_parallel_decorator(
+                                    self.arena,
                                     deco,
                                     &resolve,
                                     &mut self.diagnostics,
                                 );
                             }
-                            // M35: @fp8_compute decorator validation
                             if dname == "fp8_compute" {
                                 let resolve = |s: nsl_ast::Symbol| -> String {
                                     self.interner
@@ -112,12 +177,13 @@ impl<'a> TypeChecker<'a> {
                                         .to_string()
                                 };
                                 crate::fp8::validate_fp8_compute_decorator(
+                                    self.arena,
                                     deco,
                                     &resolve,
                                     &mut self.diagnostics,
                                 );
                             }
-                            // M43: @pipeline decorator validation
+                            #[cfg(feature = "experimental-cpdt")]
                             if dname == "pipeline" {
                                 let resolve = |s: nsl_ast::Symbol| -> String {
                                     self.interner
@@ -126,6 +192,7 @@ impl<'a> TypeChecker<'a> {
                                         .to_string()
                                 };
                                 crate::pipeline::validate_pipeline_decorator(
+                                    self.arena,
                                     deco,
                                     &resolve,
                                     &mut self.diagnostics,
@@ -135,11 +202,6 @@ impl<'a> TypeChecker<'a> {
                     }
                 }
                 ModelMember::Method(fn_def, decos) => {
-                    // A model's constructor is its parameter list and its
-                    // field initialisers (spec §4). `fn __init__` was
-                    // compiled as an ordinary method nothing calls, and a
-                    // call passing it arguments failed Cranelift's verifier
-                    // on the argument count.
                     if self.resolve_name(fn_def.name) == "__init__" {
                         let model = self.resolve_name(model_def.name);
                         self.diagnostics.push(
@@ -151,11 +213,12 @@ impl<'a> TypeChecker<'a> {
                             .with_label(fn_def.span, "not a constructor"),
                         );
                     }
-                    // Spec §4 declares methods with or without `self`.
-                    // Anywhere but first it was skipped by name here and in
-                    // code generation, but counted by position elsewhere.
-                    if let Some(param) =
-                        fn_def.params.iter().skip(1).find(|p| self.resolve_name(p.name) == "self")
+                    if let Some(param) = self
+                        .arena
+                        .params(fn_def.params)
+                        .iter()
+                        .skip(1)
+                        .find(|p| self.resolve_name(p.name) == "self")
                     {
                         self.diagnostics.push(
                             Diagnostic::error(
@@ -165,21 +228,19 @@ impl<'a> TypeChecker<'a> {
                             .with_label(param.span, "not the first parameter"),
                         );
                     }
-                    let method_ty = self.build_fn_type(fn_def);
+                    let method_ty = self.build_fn_type(&fn_def);
                     methods.push((fn_def.name, method_ty));
 
-                    for deco in decos {
-                        if deco.name.len() != 1 {
+                    for deco in self.arena.decorators(decos) {
+                        let dsyms = self.arena.symbols(deco.name);
+                        if dsyms.len() != 1 {
                             continue;
                         }
                         let dname = self
                             .interner
-                            .resolve(deco.name[0].0)
+                            .resolve(dsyms[0].0)
                             .unwrap_or("")
                             .to_string();
-                        // `@checkpoint` is read on top-level functions
-                        // only (`checker/stmt.rs`). On a method it used to
-                        // be accepted with any arguments and do nothing.
                         if dname == "checkpoint" {
                             self.diagnostics.push(
                                 Diagnostic::error(
@@ -188,13 +249,12 @@ impl<'a> TypeChecker<'a> {
                                 .with_label(deco.span, "unsupported @checkpoint target"),
                             );
                         }
-                        // `@fp8_compute` on a method is what codegen reads
-                        // (compiler/functions.rs); validate it here too.
                         if dname == "fp8_compute" {
                             let resolve = |s: nsl_ast::Symbol| -> String {
                                 self.interner.resolve(s.0).unwrap_or("").to_string()
                             };
                             crate::fp8::validate_fp8_compute_decorator(
+                                self.arena,
                                 deco,
                                 &resolve,
                                 &mut self.diagnostics,
@@ -212,13 +272,10 @@ impl<'a> TypeChecker<'a> {
             methods: methods.clone(),
         };
 
-        // Pass 2: Check method bodies with complete self type. The method's
-        // signature is the one pass 1 resolved (resolving it again
-        // reported its errors again).
+        // Pass 2: Check method bodies with complete self type.
         let mut method_types = methods.iter().map(|(_, ty)| ty.clone());
-        for member in &model_def.members {
-            if let ModelMember::Method(fn_def, _decos) = member {
-                // Pass 1 pushed one signature per method, in member order.
+        for member in self.arena.model_members(model_def.members) {
+            if let ModelMember::Method(fn_def, _decos) = *member {
                 let method_ty = method_types.next().unwrap_or(Type::Unknown);
 
                 let method_scope =
@@ -227,30 +284,58 @@ impl<'a> TypeChecker<'a> {
                 let prev_return = self.current_return_type.take();
                 self.current_scope = method_scope;
 
-                // Declare self with complete model type
                 let self_sym = Symbol(self.interner.get_or_intern_static("self"));
                 self.declare_symbol(self_sym, complete_self_type.clone(), fn_def.span, false, true);
 
-                // Set return type
                 if let Type::Function { ret, .. } = &method_ty {
                     self.current_return_type = Some(*ret.clone());
                 }
 
-                // Declare params (skip self)
-                self.declare_params_from_signature(fn_def, &method_ty);
+                self.declare_params_from_signature(&fn_def, &method_ty);
 
-                // Check method body
-                for s in &fn_def.body.stmts {
+                let prev_callees = std::mem::take(&mut self.current_callees);
+                let prev_masked = std::mem::take(&mut self.fn_callees_masked);
+                let prev_local_eff = std::mem::replace(
+                    &mut self.current_local_effects,
+                    crate::effects::EffectSet::PURE,
+                );
+                let prev_provides = std::mem::replace(
+                    &mut self.active_provides,
+                    crate::effects::EffectSet::PURE,
+                );
+                let prev_fails = self.current_fails.take();
+
+                let method_full_name = format!(
+                    "{}.{}",
+                    self.resolve_name(model_def.name),
+                    self.resolve_name(fn_def.name)
+                );
+                if let Some(ns) = fn_def.needs_span {
+                    let needs = self.resolve_effect_list(fn_def.needs);
+                    self.effect_checker.declare_needs(&method_full_name, needs, ns);
+                }
+                if fn_def.fails_span.is_some() {
+                    let fails_syms = self.resolve_fails_list(fn_def.fails);
+                    self.current_fails = Some(fails_syms);
+                }
+
+                for &s in self.arena.stmts(fn_def.body.stmts) {
                     self.check_stmt(s);
                 }
                 if let Type::Function { ret, .. } = &method_ty {
-                    let name = format!(
-                        "{}.{}",
-                        self.resolve_name(model_def.name),
-                        self.resolve_name(fn_def.name)
-                    );
-                    self.check_missing_return("method", &name, fn_def, ret);
+                    self.check_missing_return("method", &method_full_name, &fn_def, ret);
                 }
+
+                let masked_callees = std::mem::replace(&mut self.fn_callees_masked, prev_masked);
+                let _ = std::mem::replace(&mut self.current_callees, prev_callees);
+                let local_effects = std::mem::replace(&mut self.current_local_effects, prev_local_eff);
+                self.active_provides = prev_provides;
+                self.current_fails = prev_fails;
+                self.effect_checker.register_function_with_provides(
+                    &method_full_name,
+                    local_effects,
+                    masked_callees,
+                );
 
                 self.current_scope = prev_method;
                 self.current_return_type = prev_return;
@@ -273,28 +358,31 @@ impl<'a> TypeChecker<'a> {
         self.class_bindings.insert((self.current_scope, model_def.name));
     }
 
-    /// A `[Tensor; N]` field takes a list of `N` tensors, or one initializer
-    /// that is run for each element.
-    fn check_tensor_array_init(&mut self, field: Symbol, size: i64, init: &Expr) {
+    fn check_tensor_array_init(&mut self, field: Symbol, size: i64, init: ExprId) {
         let name = self.resolve_name(field);
-        let items: Vec<&Expr> = match &init.kind {
+        let items: Vec<ExprId> = match *self.arena.expr_kind(init) {
             ExprKind::ListLiteral(items) => {
-                if items.len() as i64 != size {
+                let slice = self.arena.exprs(items);
+                if slice.len() as i64 != size {
                     self.diagnostics.push(
                         Diagnostic::error(format!(
                             "field `{name}` holds {size} tensors; this list has {}",
-                            items.len()
+                            slice.len()
                         ))
-                        .with_label(init.span, format!("expected {size} elements")),
+                        .with_label(self.arena.expr_span(init), format!("expected {size} elements")),
                     );
                     return;
                 }
-                items.iter().collect()
+                slice.to_vec()
             }
             _ => vec![init],
         };
         for item in items {
-            let item_ty = self.type_map.get(&item.id).cloned().unwrap_or(Type::Unknown);
+            let item_ty = self
+                .type_map
+                .get(&self.arena.expr_id(item))
+                .cloned()
+                .unwrap_or(Type::Unknown);
             let unset = matches!(item_ty, Type::NoneType);
             if !(item_ty.is_tensor() || item_ty.is_indeterminate() || unset) {
                 self.diagnostics.push(
@@ -302,39 +390,38 @@ impl<'a> TypeChecker<'a> {
                         "an element of field `{name}` must be a tensor, found {}",
                         display_type(&item_ty)
                     ))
-                    .with_label(item.span, "not a tensor"),
+                    .with_label(self.arena.expr_span(item), "not a tensor"),
                 );
             }
         }
     }
 
-    /// The initialiser of a `[M; n]` field is either one expression the
-    /// constructor evaluates once per element (`= M()`), or a list of `n`
-    /// expressions, element `i` from item `i` (`= [M(1), M(2)]`). Each
-    /// element must be an `M`. Codegen stores one pointer per element; a
-    /// list or a value of another model stored there was read later as an
-    /// `M` ("invalid tensor handle" on `block.w`).
-    fn check_model_array_init(&mut self, element_model: Symbol, size: i64, init: &Expr) {
+    fn check_model_array_init(&mut self, element_model: Symbol, size: i64, init: ExprId) {
         let model = self.resolve_name(element_model);
-        let elements: Vec<&Expr> = match &init.kind {
+        let elements: Vec<ExprId> = match *self.arena.expr_kind(init) {
             ExprKind::ListLiteral(items) => {
-                if items.len() as i64 != size {
+                let slice = self.arena.exprs(items);
+                if slice.len() as i64 != size {
                     self.diagnostics.push(
                         Diagnostic::error(format!(
                             "a `[{model}; {size}]` field initialised with a list needs {size} \
                              elements, one per array element; this list has {}",
-                            items.len()
+                            slice.len()
                         ))
-                        .with_label(init.span, format!("expected {size} elements")),
+                        .with_label(self.arena.expr_span(init), format!("expected {size} elements")),
                     );
                     return;
                 }
-                items.iter().collect()
+                slice.to_vec()
             }
             _ => vec![init],
         };
         for element in elements {
-            let element_ty = self.type_map.get(&element.id).cloned().unwrap_or(Type::Unknown);
+            let element_ty = self
+                .type_map
+                .get(&self.arena.expr_id(element))
+                .cloned()
+                .unwrap_or(Type::Unknown);
             let fits = match &element_ty {
                 Type::Model { name, .. } => *name == element_model,
                 other => other.is_indeterminate(),
@@ -350,7 +437,7 @@ impl<'a> TypeChecker<'a> {
                          {found}; initialise the field with `{model}(...)` (one constructor call \
                          per element) or a list of {size} of them"
                     ))
-                    .with_label(element.span, format!("not a `{model}`")),
+                    .with_label(self.arena.expr_span(element), format!("not a `{model}`")),
                 );
             }
         }

@@ -22,14 +22,7 @@
 //!   - Multi-worker inference: each thread sees its own state.
 //!   - No locking overhead: `Cell::set` / `Cell::get` are non-atomic.
 
-use std::cell::Cell;
 use std::sync::atomic::{AtomicBool, AtomicU32, Ordering};
-
-thread_local! {
-    /// `(segment_ids_ptr, doc_starts_ptr)` — raw device pointers stored
-    /// by the train block per step, read by the CSHA call sites.
-    static PACKING_METADATA: Cell<(i64, i64)> = const { Cell::new((0, 0)) };
-}
 
 /// Set the thread-local packing metadata. Called by the train block at
 /// each step body (after `batch["input_ids"]` prefetch).
@@ -46,23 +39,23 @@ thread_local! {
 /// and no-packing branches).
 #[unsafe(no_mangle)]
 pub extern "C" fn nsl_packing_metadata_set(segment_ids_ptr: i64, doc_starts_ptr: i64) {
-    PACKING_METADATA.with(|c| c.set((segment_ids_ptr, doc_starts_ptr)));
+    crate::context::TrainStepCtx::current().set_packing(segment_ids_ptr, doc_starts_ptr);
 }
 
-/// Read the thread-local `segment_ids_ptr`. Returns 0 when uninitialized
+/// Read the active `TrainStepCtx` `segment_ids_ptr`. Returns 0 when uninitialized
 /// (no `set` has been called on this thread) — sentinel-0 takes the
 /// kernel's identity-mask path.
 #[unsafe(no_mangle)]
 pub extern "C" fn nsl_packing_metadata_get_segment_ids() -> i64 {
-    PACKING_METADATA.with(|c| c.get().0)
+    crate::context::TrainStepCtx::current().packing_segment_ids()
 }
 
-/// Read the thread-local `doc_starts_ptr`. Returns 0 when uninitialized
+/// Read the active `TrainStepCtx` `doc_starts_ptr`. Returns 0 when uninitialized
 /// — sentinel-0 takes the kernel's identity-position path (no RoPE
 /// reset).
 #[unsafe(no_mangle)]
 pub extern "C" fn nsl_packing_metadata_get_doc_starts() -> i64 {
-    PACKING_METADATA.with(|c| c.get().1)
+    crate::context::TrainStepCtx::current().packing_doc_starts()
 }
 
 static STEPS_SEEN: AtomicU32 = AtomicU32::new(0);

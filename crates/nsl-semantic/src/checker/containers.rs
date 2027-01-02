@@ -132,11 +132,11 @@ fn orderable(ty: &Type) -> bool {
     }
 }
 
-fn int_literal(expr: &Expr) -> Option<i64> {
-    match &expr.kind {
-        ExprKind::IntLiteral(n) => Some(*n),
-        ExprKind::UnaryOp { op: UnaryOp::Neg, operand } => int_literal(operand).map(|n| -n),
-        ExprKind::Paren(inner) => int_literal(inner),
+fn int_literal(arena: &AstArena, expr: ExprId) -> Option<i64> {
+    match *arena.expr_kind(expr) {
+        ExprKind::IntLiteral(n) => Some(n),
+        ExprKind::UnaryOp { op: UnaryOp::Neg, operand } => int_literal(arena, operand).map(|n| -n),
+        ExprKind::Paren(inner) => int_literal(arena, inner),
         _ => None,
     }
 }
@@ -305,7 +305,7 @@ impl TypeChecker<'_> {
                 let got = self.describe(ty);
                 self.error(
                     format!("str.{method}() takes {wanted}, not {got}"),
-                    arg.value.span,
+                    self.arena.expr_span(arg.value),
                     "here",
                 );
             }
@@ -396,35 +396,33 @@ impl TypeChecker<'_> {
 
     /// [`Self::refuse_retyping_outer`] for every name an unpacking `let` has
     /// just bound.
-    pub(crate) fn refuse_retyping_by_pattern(&mut self, pattern: &Pattern) {
+    pub(crate) fn refuse_retyping_by_pattern(&mut self, pattern: PatternId) {
         for (name, ty, span) in self.bound_by(pattern) {
             self.refuse_retyping_outer(name, &ty, span);
         }
     }
 
     /// The names `pattern` has just bound in the current scope.
-    fn bound_by(&self, pattern: &Pattern) -> Vec<(Symbol, Type, Span)> {
-        match &pattern.kind {
+    fn bound_by(&self, pattern: PatternId) -> Vec<(Symbol, Type, Span)> {
+        let span = self.arena.pattern_span(pattern);
+        match *self.arena.pattern_kind(pattern) {
             PatternKind::Ident(name) | PatternKind::Rest(Some(name)) => self
                 .scopes
-                .lookup(self.current_scope, *name)
-                .map(|(_, info)| (*name, info.ty.clone(), pattern.span))
+                .lookup(self.current_scope, name)
+                .map(|(_, info)| (name, info.ty.clone(), span))
                 .into_iter()
                 .collect(),
-            PatternKind::Tuple(parts) | PatternKind::List(parts) => {
-                parts.iter().flat_map(|part| self.bound_by(part)).collect()
-            }
+            PatternKind::Tuple(parts) | PatternKind::List(parts) => self
+                .arena
+                .patterns(parts)
+                .iter()
+                .flat_map(|&part| self.bound_by(part))
+                .collect(),
             _ => Vec::new(),
         }
     }
 
-    /// A `for` or `while let` leaves what it bound in the function's variable
-    /// of that name (a `match` arm and a comprehension do not). Where that is
-    /// a value of another type, the variable cannot be used afterwards; inside
-    /// an enclosing loop, or a train body that runs again, whose next turn
-    /// could use it, the loop itself is refused. Call with the loop's scope
-    /// current, its pattern declared.
-    pub(crate) fn note_retyping_by_loop(&mut self, pattern: &Pattern) {
+    pub(crate) fn note_retyping_by_loop(&mut self, pattern: PatternId) {
         let function = self.scopes.enclosing_function(self.current_scope);
         // The blocks around the loop, innermost first, then what holds them.
         let mut around = Vec::new();
@@ -557,36 +555,48 @@ impl TypeChecker<'_> {
         }
     }
 
-    /// `t[...]`: an index takes one position of its axis away, a slice keeps a
-    /// range of it, and axes not mentioned are kept whole. An index for each
-    /// of several axes, `t[i, j]`, reads one element, a float.
-    pub(crate) fn tensor_subscript(&mut self, tensor: &Type, index: &SubscriptKind, span: Span) -> Type {
-        let axes = match index {
-            SubscriptKind::MultiDim(axes) => axes.as_slice(),
-            one => std::slice::from_ref(one),
+    pub(crate) fn tensor_subscript(&mut self, tensor: &Type, index: nsl_ast::SubscriptId, span: Span) -> Type {
+        let mut collected = Vec::new();
+        let axes: &[nsl_ast::SubscriptId] = match *self.arena.subscript(index) {
+            SubscriptKind::MultiDim(axes) => self.arena.subscript_slice(axes),
+            _ => {
+                collected.push(index);
+                &collected
+            }
         };
-        for axis in axes {
-            match axis {
-                SubscriptKind::Index(index) => {
-                    let ty = self.type_map.get(&index.id).cloned().unwrap_or(Type::Unknown);
-                    // A float has been refused already (`refuse_float_subscript`).
+        for &axis_id in axes {
+            match *self.arena.subscript(axis_id) {
+                SubscriptKind::Index(idx) => {
+                    let ty = self
+                        .type_map
+                        .get(&self.arena.expr_id(idx))
+                        .cloned()
+                        .unwrap_or(Type::Unknown);
                     if !ty.is_indeterminate() && ty != Type::Bool && dtype_rank(&ty).0 == 0 {
                         self.error(
                             format!("a tensor index must be an int, not {}", self.describe(&ty)),
-                            index.span,
+                            self.arena.expr_span(idx),
                             "`gather` and `embedding_lookup` index by a tensor",
                         );
                         return Type::Error;
                     }
                 }
                 SubscriptKind::Slice { step: Some(step), .. } => {
-                    self.error("a tensor slice has no step", step.span, "take every position with `a:b`");
+                    self.error(
+                        "a tensor slice has no step",
+                        self.arena.expr_span(step),
+                        "take every position with `a:b`",
+                    );
                     return Type::Error;
                 }
                 SubscriptKind::Slice { .. } | SubscriptKind::MultiDim(_) => {}
             }
         }
-        if axes.len() > 1 && axes.iter().all(|axis| matches!(axis, SubscriptKind::Index(_))) {
+        if axes.len() > 1
+            && axes
+                .iter()
+                .all(|&a| matches!(*self.arena.subscript(a), SubscriptKind::Index(_)))
+        {
             return Type::Float;
         }
         let rank = tensor.as_tensor_parts().map_or(0, |(shape, ..)| shape.rank());
@@ -600,8 +610,8 @@ impl TypeChecker<'_> {
         }
         tensor_with_dims(tensor, |dims| {
             let mut at = 0;
-            for axis in axes {
-                match axis {
+            for &axis_id in axes {
+                match *self.arena.subscript(axis_id) {
                     SubscriptKind::Index(_) => {
                         dims.remove(at);
                     }
@@ -615,21 +625,30 @@ impl TypeChecker<'_> {
         })
     }
 
-    /// The type of `t[...]` as the target of an assignment, if `t` is a
-    /// tensor: one element, which is a number. (Read, `t[i]` is a row.)
-    pub(crate) fn tensor_element_target(&mut self, target: &Expr) -> Option<Type> {
-        let ExprKind::Subscript { object, index } = &target.kind else { return None };
-        let object_ty = self.type_map.get(&object.id).filter(|ty| ty.is_tensor())?;
-        let rank = object_ty.as_tensor_parts().map_or(0, |(shape, ..)| shape.rank());
-        let axes = match index.as_ref() {
-            SubscriptKind::MultiDim(axes) => axes.as_slice(),
-            one => std::slice::from_ref(one),
+    pub(crate) fn tensor_element_target(&mut self, target: ExprId) -> Option<Type> {
+        let ExprKind::Subscript { object, index } = *self.arena.expr_kind(target) else {
+            return None;
         };
-        let by_index = axes.iter().all(|axis| matches!(axis, SubscriptKind::Index(_)));
+        let object_ty = self
+            .type_map
+            .get(&self.arena.expr_id(object))
+            .filter(|ty| ty.is_tensor())?;
+        let rank = object_ty.as_tensor_parts().map_or(0, |(shape, ..)| shape.rank());
+        let mut one = Vec::new();
+        let axes: &[nsl_ast::SubscriptId] = match *self.arena.subscript(index) {
+            SubscriptKind::MultiDim(axes) => self.arena.subscript_slice(axes),
+            _ => {
+                one.push(index);
+                &one
+            }
+        };
+        let by_index = axes
+            .iter()
+            .all(|&a| matches!(*self.arena.subscript(a), SubscriptKind::Index(_)));
         if !by_index || (rank != 0 && axes.len() != rank) {
             self.error(
                 "an assignment into a tensor writes one element",
-                target.span,
+                self.arena.expr_span(target),
                 match rank {
                     0 | 1 => "give one index for each dimension".to_string(),
                     _ => format!("give an index for each of its {rank} dimensions"),
@@ -652,12 +671,12 @@ impl TypeChecker<'_> {
         }
     }
 
-    /// `tuple[index]`. A tuple of mixed types is only indexable by a literal:
-    /// nothing else says which element's type the result has.
-    pub(crate) fn tuple_element(&mut self, elems: &[Type], index: &SubscriptKind, span: Span) -> Type {
-        let SubscriptKind::Index(index) = index else { return Type::Unknown };
+    pub(crate) fn tuple_element(&mut self, elems: &[Type], index: nsl_ast::SubscriptId, span: Span) -> Type {
+        let SubscriptKind::Index(index) = *self.arena.subscript(index) else {
+            return Type::Unknown;
+        };
         let Some(first) = elems.first() else { return Type::Unknown };
-        if let Some(i) = int_literal(index) {
+        if let Some(i) = int_literal(self.arena, index) {
             let at = if i < 0 { i + elems.len() as i64 } else { i };
             if let Some(ty) = usize::try_from(at).ok().and_then(|at| elems.get(at)) {
                 return ty.clone();
@@ -680,16 +699,9 @@ impl TypeChecker<'_> {
         Type::Error
     }
 
-    /// The type all of `types` share, for a list or dict literal. Ints and
-    /// floats together are floats, as arithmetic would join them, also inside
-    /// nested literals: `[(1, 2.5), (2, 3)]` holds pairs of an int and a float.
-    ///
-    /// Elements of unrelated types make the container's element type unknown,
-    /// which is fine for handles. A float among them, at any depth, is an
-    /// error: a slot read back without its type would show the float's bits.
-    pub(crate) fn common_element<'e>(
+    pub(crate) fn common_element(
         &mut self,
-        exprs: impl Iterator<Item = &'e Expr> + Clone,
+        exprs: impl Iterator<Item = ExprId> + Clone,
         types: &[Type],
         what: &str,
     ) -> Type {
@@ -706,8 +718,6 @@ impl TypeChecker<'_> {
                 None => return self.no_common_element(expr, ty, &common, types, what),
             }
         }
-        // A nested literal is built as the joined type; a container that
-        // already exists keeps what it holds.
         for (expr, ty) in exprs.zip(types) {
             let adapted = self.adapt_literal(expr, ty.clone(), &common);
             if !fits(&adapted, &common) {
@@ -717,72 +727,95 @@ impl TypeChecker<'_> {
         common
     }
 
-    fn no_common_element(&mut self, expr: &Expr, ty: &Type, common: &Type, types: &[Type], what: &str) -> Type {
+    fn no_common_element(&mut self, expr: ExprId, ty: &Type, common: &Type, types: &[Type], what: &str) -> Type {
         if !types.iter().any(holds_float) {
             return Type::Unknown;
         }
         self.error(
             format!("{what} have different types: {} and {}", self.describe(common), self.describe(ty)),
-            expr.span,
+            self.arena.expr_span(expr),
             "every element must have the same type",
         );
         Type::Error
     }
 
-    /// The type of `expr`, checked as `ty`, where a `target` is wanted. A
-    /// literal of ints makes a container of floats if that is the target;
-    /// a container that already exists cannot change what it holds.
-    pub(crate) fn adapt_literal(&mut self, expr: &Expr, ty: Type, target: &Type) -> Type {
-        let mut fits_as = |parts: Vec<(&Expr, &Type)>| {
-            parts.into_iter().all(|(part, target)| {
-                let ty = self.type_map.get(&part.id).cloned().unwrap_or(Type::Unknown);
-                is_assignable(&self.adapt_literal(part, ty, target), target)
-            })
-        };
+    pub(crate) fn adapt_literal(&mut self, expr: ExprId, ty: Type, target: &Type) -> Type {
+        let expr_id = self.arena.expr_id(expr);
         let target = target.strip_borrow();
-        let fits = match (&expr.kind, target) {
+        let pairs = match (*self.arena.expr_kind(expr), target) {
             (ExprKind::Paren(inner), _) => {
                 let ty = self.adapt_literal(inner, ty, target);
-                self.type_map.insert(expr.id, ty.clone());
+                self.type_map.insert(expr_id, ty.clone());
                 return ty;
             }
-            (ExprKind::ListLiteral(items), Type::List(elem)) if !elem.is_indeterminate() => {
-                fits_as(items.iter().map(|item| (item, elem.as_ref())).collect())
-            }
+            (ExprKind::ListLiteral(items), Type::List(elem)) if !elem.is_indeterminate() => Some(
+                self.arena
+                    .exprs(items)
+                    .iter()
+                    .map(|&item| (item, (**elem).clone()))
+                    .collect::<Vec<_>>(),
+            ),
             (ExprKind::DictLiteral(entries), Type::Dict(_, elem)) if !elem.is_indeterminate() => {
-                fits_as(entries.iter().map(|(_, value)| (value, elem.as_ref())).collect())
+                Some(
+                    self.arena
+                        .pair_exprs(entries)
+                        .iter()
+                        .map(|&(_, value)| (value, (**elem).clone()))
+                        .collect::<Vec<_>>(),
+                )
             }
-            (ExprKind::TupleLiteral(items), Type::Tuple(elems)) if items.len() == elems.len() => {
-                fits_as(items.iter().zip(elems).collect())
+            (ExprKind::TupleLiteral(items), Type::Tuple(elems))
+                if self.arena.exprs(items).len() == elems.len() =>
+            {
+                Some(
+                    self.arena
+                        .exprs(items)
+                        .iter()
+                        .copied()
+                        .zip(elems.iter().cloned())
+                        .collect::<Vec<_>>(),
+                )
             }
-            _ => false,
+            _ => None,
         };
+        let fits = pairs.is_some_and(|parts| {
+            parts.into_iter().all(|(part, target)| {
+                let ty = self
+                    .type_map
+                    .get(&self.arena.expr_id(part))
+                    .cloned()
+                    .unwrap_or(Type::Unknown);
+                is_assignable(&self.adapt_literal(part, ty, &target), &target)
+            })
+        });
         if !fits {
             return ty;
         }
-        self.type_map.insert(expr.id, target.clone());
+        self.type_map.insert(expr_id, target.clone());
         target.clone()
     }
 
-    /// `[]` and `{}` have no element type until something is stored. The
-    /// first value stored through a name decides it; later ones must fit.
-    /// `d.k = v` on a dict stores as `d["k"] = v` does.
-    pub(crate) fn learn_element_type(&mut self, target: &Expr, value: &Type) {
-        let object = match &target.kind {
+    pub(crate) fn learn_element_type(&mut self, target: ExprId, value: &Type) {
+        let object = match *self.arena.expr_kind(target) {
             ExprKind::Subscript { object, .. } => object,
             ExprKind::MemberAccess { object, .. }
-                if matches!(self.type_map.get(&object.id), Some(Type::Dict(..))) => object,
+                if matches!(self.type_map.get(&self.arena.expr_id(object)), Some(Type::Dict(..))) =>
+            {
+                object
+            }
             _ => return,
         };
         self.learn_container_type(object, value);
     }
 
-    pub(crate) fn learn_container_type(&mut self, container: &Expr, value: &Type) {
-        let ExprKind::Ident(name) = &container.kind else { return };
+    pub(crate) fn learn_container_type(&mut self, container: ExprId, value: &Type) {
+        let ExprKind::Ident(name) = *self.arena.expr_kind(container) else {
+            return;
+        };
         if value.is_indeterminate() {
             return;
         }
-        let Some(info) = self.scopes.lookup_mut(self.current_scope, *name) else { return };
+        let Some(info) = self.scopes.lookup_mut(self.current_scope, name) else { return };
         match &mut info.ty {
             Type::List(elem) if elem.is_indeterminate() => **elem = value.clone(),
             Type::Dict(key, elem) if elem.is_indeterminate() && key.is_indeterminate() => {
@@ -793,8 +826,6 @@ impl TypeChecker<'_> {
         }
     }
 
-    /// The arguments of `map(f, xs)` and `filter(f, xs)`: the list first, as
-    /// its element type is what `f` takes.
     pub(crate) fn check_map_arguments(&mut self, args: &[Arg], span: Span) -> Vec<Type> {
         let [function, list] = args else {
             self.error(
@@ -802,15 +833,15 @@ impl TypeChecker<'_> {
                 span,
                 "a function, then a list",
             );
-            return args.iter().map(|a| self.check_expr(&a.value)).collect();
+            return args.iter().map(|a| self.check_expr(a.value)).collect();
         };
-        let list_ty = self.check_expr(&list.value);
+        let list_ty = self.check_expr(list.value);
         let elem = self.iterated_type(&list_ty, list.span);
         let wanted = Type::Function {
             params: vec![elem.clone()],
             ret: Box::new(Type::Unknown),
         };
-        let function_ty = self.check_expr_as(&function.value, Some(&wanted));
+        let function_ty = self.check_expr_as(function.value, Some(&wanted));
         if let Type::Function { params, .. } = &function_ty {
             match params.as_slice() {
                 [Type::Unknown] if elem.is_indeterminate() => self.error(
@@ -858,7 +889,7 @@ impl TypeChecker<'_> {
             return;
         }
         for (arg, ty) in args.iter().zip(types) {
-            self.refuse_non_sequence(name, arg.value.span, ty);
+            self.refuse_non_sequence(name, self.arena.expr_span(arg.value), ty);
         }
     }
 
@@ -892,11 +923,12 @@ impl TypeChecker<'_> {
                 span,
                 "in this call",
             );
-            return args.iter().map(|a| self.check_expr(&a.value)).collect();
+        return args.iter().map(|a| self.check_expr(a.value)).collect();
         }
         let list = &args[0];
-        let list_ty = self.check_expr(&list.value);
-        self.refuse_non_sequence("sorted", list.value.span, &list_ty);
+        let list_ty = self.check_expr(list.value);
+        let list_span = self.arena.expr_span(list.value);
+        self.refuse_non_sequence("sorted", list_span, &list_ty);
         let elem = sequence_element(&list_ty);
         if let Type::Tuple(items) = list_ty.strip_borrow()
             && elem.is_none()
@@ -904,7 +936,7 @@ impl TypeChecker<'_> {
         {
             self.error(
                 format!("cannot sort {}: its elements have different types", self.describe(&list_ty)),
-                list.value.span,
+                list_span,
                 "in this call",
             );
         }
@@ -918,23 +950,24 @@ impl TypeChecker<'_> {
             if given.contains(&name) {
                 self.error(format!("`{name}` is given twice"), arg.span, "in this call");
             }
+            let val_span = self.arena.expr_span(arg.value);
             let ty = match name.as_str() {
                 "key" => {
                     let wanted = Type::Function {
                         params: vec![elem.clone()],
                         ret: Box::new(Type::Unknown),
                     };
-                    let ty = self.check_expr_as(&arg.value, Some(&wanted));
-                    key = Some((self.check_key(&ty, &elem, arg.value.span), arg.value.span));
+                    let ty = self.check_expr_as(arg.value, Some(&wanted));
+                    key = Some((self.check_key(&ty, &elem, val_span), val_span));
                     ty
                 }
                 "reverse" => {
-                    let ty = self.check_expr(&arg.value);
+                    let ty = self.check_expr(arg.value);
                     if !(ty.is_indeterminate() || matches!(ty.strip_borrow(), Type::Bool | Type::Int))
                     {
                         self.error(
                             format!("`reverse` is true or false, not {}", self.describe(&ty)),
-                            arg.value.span,
+                            val_span,
                             "in this call",
                         );
                     }
@@ -946,7 +979,7 @@ impl TypeChecker<'_> {
                         arg.span,
                         "it takes `key=` and `reverse=`",
                     );
-                    self.check_expr(&arg.value)
+                    self.check_expr(arg.value)
                 }
             };
             given.push(name);
@@ -962,8 +995,6 @@ impl TypeChecker<'_> {
                         "annotate the parameter it reads, or the list it comes from",
                     );
                 } else if !orderable(&compared) || compared.is_tensor() {
-                    // A key that is a tensor would have to be kept alive for
-                    // the sort: its number serves as well.
                     self.error(
                         format!("cannot order by {}", self.describe(&compared)),
                         at,
@@ -974,7 +1005,7 @@ impl TypeChecker<'_> {
             }
             None if !orderable(&elem) => self.error(
                 format!("cannot order {}", self.describe(&elem)),
-                list.value.span,
+                list_span,
                 "give a `key` that returns a number or a str",
             ),
             None => {}
@@ -1097,8 +1128,8 @@ impl TypeChecker<'_> {
     }
 
     /// `list.append(value)`.
-    pub(crate) fn check_append(&mut self, list: &Expr, elem: &Type, arg: &Arg, value: &Type) {
-        let value = &self.adapt_literal(&arg.value, value.clone(), elem);
+    pub(crate) fn check_append(&mut self, list: ExprId, elem: &Type, arg: &Arg, value: &Type) {
+        let value = &self.adapt_literal(arg.value, value.clone(), elem);
         if elem.is_indeterminate() {
             self.learn_container_type(list, value);
         } else if !fits(value, elem) {
@@ -1112,61 +1143,61 @@ impl TypeChecker<'_> {
 
     /// Check a `case` pattern against its subject's type and declare what it
     /// binds. `alternative` is true inside `a | b`, which binds nothing.
-    pub(crate) fn check_match_pattern(&mut self, pattern: &Pattern, subject: &Type, alternative: bool) {
+    pub(crate) fn check_match_pattern(&mut self, pattern: PatternId, subject: &Type, alternative: bool) {
+        let pat_span = self.arena.pattern_span(pattern);
         let variants = match subject.strip_borrow() {
             Type::Enum { name, variants, .. } => {
                 Some((self.resolve_name(*name), variants.iter().map(|v| v.0).collect::<Vec<_>>()))
             }
             _ => None,
         };
-        match &pattern.kind {
+        match *self.arena.pattern_kind(pattern) {
             PatternKind::Wildcard => {}
             PatternKind::Ident(name) => match &variants {
-                Some((_, variants)) if variants.contains(name) => {}
-                // It used to bind the subject, so a misspelled variant
-                // accepted every value.
+                Some((_, variants)) if variants.contains(&name) => {}
                 Some((owner, variants)) => {
                     let all: Vec<String> = variants.iter().map(|v| self.resolve_name(*v)).collect();
-                    let name = self.resolve_name(*name);
+                    let name = self.resolve_name(name);
                     self.error(
                         format!("`{owner}` has no variant `{name}`"),
-                        pattern.span,
+                        pat_span,
                         format!("one of {}, or `_` for any other", all.join(", ")),
                     );
                 }
                 None if alternative && !subject.is_indeterminate() => {
-                    self.error("a name cannot be one of several alternatives", pattern.span, "it accepts everything");
+                    self.error("a name cannot be one of several alternatives", pat_span, "it accepts everything");
                 }
                 None => self.declare_pattern(pattern, subject),
             },
             PatternKind::Literal(literal) => {
                 let ty = self.check_expr(literal);
                 if !subject.is_indeterminate() && !ty.is_indeterminate() {
-                    self.check_comparable(subject, BinOp::Eq, &ty, pattern.span);
+                    self.check_comparable(subject, BinOp::Eq, &ty, pat_span);
                 }
             }
             PatternKind::Constructor { path, args } => {
+                let path_syms = self.arena.symbols(path);
                 if !args.is_empty() {
                     self.error(
                         "a pattern cannot unpack a variant's values yet",
-                        pattern.span,
+                        pat_span,
                         "match the variant by name alone",
                     );
-                } else if let (Some((owner, variants)), Some(name)) = (&variants, path.last())
+                } else if let (Some((owner, variants)), Some(name)) = (&variants, path_syms.last())
                     && !variants.contains(name)
                 {
                     let name = self.resolve_name(*name);
-                    self.error(format!("`{owner}` has no variant `{name}`"), pattern.span, "unknown variant");
+                    self.error(format!("`{owner}` has no variant `{name}`"), pat_span, "unknown variant");
                 }
             }
             PatternKind::Or(patterns) => {
-                for p in patterns {
+                for &p in self.arena.patterns(patterns).to_vec().iter() {
                     self.check_match_pattern(p, subject, true);
                 }
             }
             _ => self.error(
                 "this pattern is not supported in `case`",
-                pattern.span,
+                pat_span,
                 "use a literal, an enum variant, a name or `_`",
             ),
         }

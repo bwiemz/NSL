@@ -65,7 +65,7 @@ pub(crate) struct CslaParam {
 /// source-AD arm) to the window-backward emission site just before
 /// the optimizer gate.
 pub(crate) struct CslaPending {
-    pub(crate) adjoint: crate::wengert::WengertList,
+    pub(crate) adjoint: crate::wengert::WengertTape,
     pub(crate) slots: Vec<(crate::wengert::VarId, CslaSlotKind)>,
     pub(crate) seed_base: crate::wengert_lower::VarMap,
     pub(crate) param_adj_set: std::collections::HashSet<crate::wengert::VarId>,
@@ -251,8 +251,8 @@ impl Compiler<'_> {
             let mut produced_range: std::collections::HashMap<crate::wengert::VarId, usize> =
                 std::collections::HashMap::new();
             for (ri, r) in ranges.iter().enumerate() {
-                for op in &pending.adjoint.ops[r.start..r.end] {
-                    produced_range.insert(op.result, ri);
+                for &res in &pending.adjoint.results[r.start..r.end] {
+                    produced_range.insert(res, ri);
                 }
             }
             let mut carry_set: std::collections::BTreeSet<crate::wengert::VarId> =
@@ -262,8 +262,9 @@ impl Compiler<'_> {
             let mut carry_freed_by_marker: std::collections::HashSet<crate::wengert::VarId> =
                 Default::default();
             for (ri, r) in ranges.iter().enumerate() {
-                for op in &pending.adjoint.ops[r.start..r.end] {
-                    for &input in &op.inputs {
+                for idx in r.start..r.end {
+                    let is_free = matches!(pending.adjoint.ops[idx], crate::wengert::PrimalOp::FreeTensor);
+                    for &input in pending.adjoint.inputs(idx) {
                         let Some(&pr) = produced_range.get(&input) else {
                             continue;
                         };
@@ -273,7 +274,7 @@ impl Compiler<'_> {
                             if *e < ri {
                                 *e = ri;
                             }
-                            if matches!(op.op, crate::wengert::PrimalOp::FreeTensor) {
+                            if is_free {
                                 carry_freed_by_marker.insert(input);
                             }
                         }
@@ -293,8 +294,8 @@ impl Compiler<'_> {
                 vec![Vec::new(); n_ranges];
             for (ri, r) in ranges.iter().enumerate() {
                 let mut seen = std::collections::HashSet::new();
-                for op in &pending.adjoint.ops[r.start..r.end] {
-                    for &input in &op.inputs {
+                for idx in r.start..r.end {
+                    for &input in pending.adjoint.inputs(idx) {
                         if carry_slot.contains_key(&input)
                             && produced_range[&input] < ri
                             && seen.insert(input)
@@ -305,19 +306,12 @@ impl Compiler<'_> {
                 }
                 imports_per_range[ri].sort_unstable();
             }
-            // Fixpoint-extended last-use POSITIONS (review D1b-3): frees must
-            // key off list-membership-extended last use — a slot or carry
-            // consumed by a list-building op in range R whose LIST is read in
-            // range S>R must survive to S (lists hold raw, un-refcounted
-            // element pointers; freeing at the direct read would dangle
-            // them). Seeding stays direct-read-based (only actual op inputs
-            // need values).
             let extended_last_pos: std::collections::HashMap<crate::wengert::VarId, usize> = {
                 let mut lu: std::collections::HashMap<crate::wengert::VarId, usize> =
                     std::collections::HashMap::new();
-                for (idx, op) in pending.adjoint.ops.iter().enumerate() {
-                    for &input in &op.inputs {
-                        lu.insert(input, idx);
+                for op in pending.adjoint.iter() {
+                    for &input in op.inputs {
+                        lu.insert(input, op.idx);
                     }
                 }
                 crate::ccr::extend_last_use_through_lists(&pending.adjoint, &mut lu);
@@ -330,15 +324,6 @@ impl Compiler<'_> {
                     .unwrap_or(last_ri)
             };
 
-            // Carried Tensor-typed values with NO FreeTensor consumer get an
-            // explicit free after their (fixpoint-extended) last consuming
-            // range's replay — the belt for values the last-use-frees pass
-            // protected or never saw. Skips at emission time (below) also
-            // exclude hook-freed raw grads (review D1b-1: a range boundary
-            // landing ON a reduce_to_shape grad op makes its raw-grad input a
-            // carry that the hook's extra free already releases — freeing it
-            // again here would be a double free). List-typed carries are
-            // never freed (matching free_eligible's List exclusion).
             let mut carry_explicit_free: Vec<Vec<crate::wengert::VarId>> =
                 vec![Vec::new(); n_ranges];
             for &v in &carry_vids {
@@ -346,7 +331,7 @@ impl Compiler<'_> {
                     continue;
                 }
                 if !matches!(
-                    pending.adjoint.var_types.get(&v),
+                    pending.adjoint.var_type(v),
                     Some(crate::wengert::WengertType::Tensor) | None
                 ) {
                     continue;
@@ -354,14 +339,10 @@ impl Compiler<'_> {
                 let last_pos = extended_last_pos
                     .get(&v)
                     .copied()
-                    .unwrap_or(pending.adjoint.ops.len().saturating_sub(1));
+                    .unwrap_or(pending.adjoint.len().saturating_sub(1));
                 let ri = range_of_pos(last_pos).max(carry_last_read[&v]);
                 carry_explicit_free[ri].push(v);
             }
-            // Primal-slot schedule: which ranges read each buffered slot
-            // (seed only there — direct reads) and which range is a slot's
-            // fixpoint-extended LAST reader (free it there, with the
-            // loss-slot b<N-1 conditional).
             let mut slot_seed_per_range: Vec<Vec<usize>> = vec![Vec::new(); n_ranges];
             let mut slot_free_per_range: Vec<Vec<usize>> = vec![Vec::new(); n_ranges];
             {
@@ -373,8 +354,8 @@ impl Compiler<'_> {
                     .collect();
                 for (ri, r) in ranges.iter().enumerate() {
                     let mut seen = std::collections::HashSet::new();
-                    for op in &pending.adjoint.ops[r.start..r.end] {
-                        for &input in &op.inputs {
+                    for idx in r.start..r.end {
+                        for &input in pending.adjoint.inputs(idx) {
                             if let Some(&si) = slot_of.get(&input)
                                 && seen.insert(si)
                             {
@@ -410,7 +391,8 @@ impl Compiler<'_> {
                     usize,
                 > = std::collections::HashMap::new();
                 for (ri, r) in ranges.iter().enumerate() {
-                    for op in &pending.adjoint.ops[r.start..r.end] {
+                    for idx in r.start..r.end {
+                        let op = pending.adjoint.op_view(idx);
                         let is_extract = matches!(
                             op.op,
                             crate::wengert::PrimalOp::FlashAttentionBackwardExtract { .. }
@@ -448,22 +430,14 @@ impl Compiler<'_> {
                 }
             }
 
-            // Fused-CE cluster guard (F3 twin): the three
-            // FusedLinearCeBackwardExtract components of one op share the
-            // Value-keyed `fused_ce_bwd_cache` (component 0 launches and
-            // populates; 1/2 read; 2 evicts) and the LSE is consumed
-            // exactly once — a split across replay ranges would relaunch
-            // the backward kernel per range and hit a consumed-LSE
-            // CodegenError. Structurally the extracts sit together in the
-            // prologue range (the fused op is the CCR epilogue's loss
-            // head); this guard makes any future violation loud.
             {
                 let mut fce_range: std::collections::HashMap<
                     crate::wengert::VarId,
                     usize,
                 > = std::collections::HashMap::new();
                 for (ri, r) in ranges.iter().enumerate() {
-                    for op in &pending.adjoint.ops[r.start..r.end] {
+                    for idx in r.start..r.end {
+                        let op = pending.adjoint.op_view(idx);
                         if !matches!(
                             op.op,
                             crate::wengert::PrimalOp::FusedLinearCeBackwardExtract { .. }
@@ -488,10 +462,6 @@ impl Compiler<'_> {
                 }
             }
 
-            // LSE tape-carry: which range frees each buffered logsumexp —
-            // the last (fixpoint-extended) range reading ANY of its fwd-out
-            // vids; that range necessarily seeds the vid, so the loaded LSE
-            // value is in scope for the null-safe free.
             let lse_free_range: Vec<usize> = pending
                 .lse_slots
                 .iter()
@@ -504,16 +474,6 @@ impl Compiler<'_> {
                 })
                 .collect();
 
-            // Review D1b-2: zero-copy VIEWS OF θ (transpose/reshape chains
-            // rooted at a trainable param) alias parameter storage, so a
-            // read through one AFTER that param's per-layer update would see
-            // half-updated weights — invisible to the classification, which
-            // tracks only the param's DIRECT reads. Refuse any read of a
-            // view-of-θ in a range strictly after θ's update range. Views of
-            // epilogue-group params (update range = MAX — after every
-            // range) can never trip this: the tied-embedding LM head is the
-            // canonical safe case. Both primal-side view chains (buffered
-            // slots) and adjoint-side view chains are tracked transitively.
             {
                 let idx_update_range: std::collections::HashMap<i64, usize> = layer_group
                     .iter()
@@ -541,8 +501,9 @@ impl Compiler<'_> {
                     crate::wengert::VarId,
                 > = pending.primal_view_of.clone();
                 for (ri, r) in ranges.iter().enumerate() {
-                    for op in &pending.adjoint.ops[r.start..r.end] {
-                        for &input in &op.inputs {
+                    for idx in r.start..r.end {
+                        let op = pending.adjoint.op_view(idx);
+                        for &input in op.inputs {
                             if let Some(&p) = view_param.get(&input) {
                                 let ur = update_range_of_vid
                                     .get(&p)
@@ -561,8 +522,8 @@ impl Compiler<'_> {
                                 }
                             }
                         }
-                        if crate::wengert::is_view_producing_op(&op.op) {
-                            for &input in &op.inputs {
+                        if crate::wengert::is_view_producing_op(op.op) {
+                            for &input in op.inputs {
                                 if update_range_of_vid.contains_key(&input) {
                                     view_param.insert(op.result, input);
                                 } else if let Some(&p) = view_param.get(&input) {
@@ -905,9 +866,16 @@ impl Compiler<'_> {
                     && std::env::var("NSL_FASE_FUSED_STEP").ok().as_deref() != Some("0")
                     && std::env::var("NSL_FASE_MULTI_STEP").ok().as_deref() != Some("0")
                 {
-                    Self::match_adamw_program(&crate::fase_optimizer::emit_final_step(
-                        &fase_plan.recipe,
-                    ))
+                    #[cfg(feature = "experimental-fase")]
+                    {
+                        Self::match_adamw_program(&crate::fase_optimizer::emit_final_step(
+                            &fase_plan.recipe,
+                        ))
+                    }
+                    #[cfg(not(feature = "experimental-fase"))]
+                    {
+                        None
+                    }
                 } else {
                     None
                 };
@@ -928,9 +896,12 @@ impl Compiler<'_> {
                              replace. Drop the conflicting option",
                         ));
                     }
+                    #[cfg(feature = "experimental-fase")]
                     let sc = Self::match_adamw_program(&crate::fase_optimizer::emit_final_step(
                         &fase_plan.recipe,
                     ));
+                    #[cfg(not(feature = "experimental-fase"))]
+                    let sc: Option<crate::stmt_fase::FusedAdamwScalars> = None;
                     if sc.is_none() {
                         return Err(CodegenError::new(
                             "--zero-elementwise requires the fused-AdamW update \
@@ -1192,12 +1163,7 @@ impl Compiler<'_> {
                     }
                 }
 
-                let slice = crate::wengert::WengertList {
-                    ops: pending.adjoint.ops[range.start..range.end].to_vec(),
-                    output: pending.adjoint.output,
-                    var_names: pending.adjoint.var_names.clone(),
-                    var_types: pending.adjoint.var_types.clone(),
-                };
+                let slice = pending.adjoint.slice(range.start..range.end);
 
                 // b-loop over the buffered micro-batches, oldest first.
                 let b_var = builder.declare_var(cl_types::I64);
@@ -1782,7 +1748,7 @@ pub(crate) struct CslaPre {
 /// are the driver's.
 pub(crate) struct CslaSaveInputs<'a> {
     /// The final adjoint tape (cloned into the pending carrier).
-    pub(crate) adjoint: &'a crate::wengert::WengertList,
+    pub(crate) adjoint: &'a crate::wengert::WengertTape,
     /// The FASE hook entries, keyed by adjoint gradient VarId.
     pub(crate) adj_vid_to_hook_entry: &'a std::collections::HashMap<crate::wengert::VarId, ParamHookEntry>,
     /// The window save-list and dict-list variables (allocated when CSLA is on).
@@ -1869,7 +1835,7 @@ impl Compiler<'_> {
         if !self.csha_forward_saves.is_empty()
             || adjoint.ops.iter().any(|op| {
                 matches!(
-                    op.op,
+                    op,
                     crate::wengert::PrimalOp::FusedCshaBackward { .. }
                         | crate::wengert::PrimalOp::CshaFusedBackwardExtract { .. }
                 )
@@ -2221,7 +2187,7 @@ fn check_window_slots(
     slots: &std::collections::HashSet<crate::wengert::VarId>,
     freed: &dyn Fn(&crate::wengert::VarId) -> bool,
     shape_stubs: &std::collections::HashSet<crate::wengert::VarId>,
-    adjoint: &crate::wengert::WengertList,
+    adjoint: &crate::wengert::WengertTape,
     lowered: &crate::wengert_lower::VarMap,
 ) -> Result<(), CodegenError> {
     let mut slot_ids: Vec<crate::wengert::VarId> = slots.iter().copied().collect();
@@ -2233,7 +2199,6 @@ fn check_window_slots(
         )));
     }
     let mut unbuffered: Vec<crate::wengert::VarId> = adjoint
-        .ops
         .iter()
         .flat_map(|op| op.inputs.iter().copied())
         .filter(|v| shape_stubs.contains(v) && lowered.contains_key(v) && !slots.contains(v))
@@ -2251,13 +2216,13 @@ fn check_window_slots(
 #[cfg(test)]
 mod tests {
     use super::check_window_slots;
-    use crate::wengert::{PrimalOp, VarId, WengertList, WengertOp};
-    use std::collections::{HashMap, HashSet};
+    use crate::wengert::{PrimalOp, VarId, WengertTape, WengertOp};
+    use std::collections::HashSet;
 
     /// A one-op adjoint reading `inputs`, and a lowering that defined `defined`.
-    fn case(inputs: Vec<VarId>, defined: &[VarId]) -> (WengertList, crate::wengert_lower::VarMap) {
-        let adjoint = WengertList {
-            ops: vec![WengertOp {
+    fn case(inputs: Vec<VarId>, defined: &[VarId]) -> (WengertTape, crate::wengert_lower::VarMap) {
+        let adjoint = WengertTape::from_ops(
+            vec![WengertOp {
                 id: crate::wengert::adjoint_op_id(0),
                 result: 1000,
                 op: PrimalOp::Passthrough("reduce_to_shape".into()),
@@ -2265,10 +2230,8 @@ mod tests {
                 saved_for_backward: false,
                 checkpointed: false,
             }],
-            output: 0,
-            var_names: HashMap::new(),
-            var_types: HashMap::new(),
-        };
+            0,
+        );
         // Any Value will do: the check only asks whether the key exists.
         let mut func = cranelift_codegen::ir::Function::new();
         let block = func.dfg.make_block();

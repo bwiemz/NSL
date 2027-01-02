@@ -42,9 +42,11 @@
 use std::collections::HashMap;
 use std::hash::{Hash, Hasher};
 
+use nsl_ast::arena::AstArena;
 use nsl_ast::expr::ExprKind;
 use nsl_ast::pattern::PatternKind;
-use nsl_ast::stmt::{Stmt, StmtKind};
+use nsl_ast::stmt::StmtKind;
+use nsl_ast::StmtId;
 
 use crate::compiler::Compiler;
 use crate::error::CodegenError;
@@ -101,11 +103,11 @@ pub fn wggo_mode_enabled(options: &crate::CompileOptions) -> bool {
 /// only on graph shape and leaf identity, which is exactly what the plan
 /// depends on. Spans/saved-for-backward bookkeeping are ignored for the
 /// same reason.
-pub fn fingerprint_wengert(list: &crate::wengert::WengertList) -> u64 {
+pub fn fingerprint_wengert(list: &crate::wengert::WengertTape) -> u64 {
     if std::env::var("NSL_WGGO_PREPASS_DEBUG").is_ok() {
         nsl_log::nsl_log!(INFO, "wggo-prepass-debug", "[wggo-prepass-debug] ops={}", list.ops.len());
-        for (i, op) in list.ops.iter().enumerate() {
-            nsl_log::nsl_log!(INFO, "wggo-prepass-debug", "[wggo-prepass-debug] {i}: {:?} <- {:?} ({})", op.result, op.inputs, primal_op_tag(&op.op));
+        for op in list.iter() {
+            nsl_log::nsl_log!(INFO, "wggo-prepass-debug", "[wggo-prepass-debug] {}: {:?} <- {:?} ({})", op.idx, op.result, op.inputs, primal_op_tag(op.op));
         }
     }
     let mut h = std::collections::hash_map::DefaultHasher::new();
@@ -121,9 +123,9 @@ pub fn fingerprint_wengert(list: &crate::wengert::WengertList) -> u64 {
     // step body actually READS fails the pre-pass extraction instead — the
     // honest no-preplan fallback.
     let referenced: std::collections::HashSet<crate::wengert::VarId> = list
-        .ops
+        .inputs_pool
         .iter()
-        .flat_map(|op| op.inputs.iter().copied())
+        .copied()
         .collect();
     // NOTE deliberately NO `list.output` exemption here: the pre-pass
     // extraction never sets `output` (it stays the default VarId 0 — the
@@ -133,9 +135,9 @@ pub fn fingerprint_wengert(list: &crate::wengert::WengertList) -> u64 {
     // exact nondeterministic mismatch this filter exists to prevent. A
     // train step's real output is a computed loss (never a bare leaf), so
     // the exemption bought nothing.
-    let is_dead_leaf = |op: &crate::wengert::WengertOp| {
+    let is_dead_leaf = |op: crate::wengert::WengertOpRef<'_>| {
         matches!(
-            &op.op,
+            op.op,
             crate::wengert::PrimalOp::Input(_) | crate::wengert::PrimalOp::Param(_)
         ) && !referenced.contains(&op.result)
     };
@@ -147,11 +149,11 @@ pub fn fingerprint_wengert(list: &crate::wengert::WengertList) -> u64 {
     // that sorted position, not from op order.
     let mut leaves: Vec<(&str, crate::wengert::VarId)> = Vec::new();
     let mut hashed_ops: u64 = 0;
-    for op in &list.ops {
+    for op in list.iter() {
         if is_dead_leaf(op) {
             continue;
         }
-        match &op.op {
+        match op.op {
             crate::wengert::PrimalOp::Input(name) | crate::wengert::PrimalOp::Param(name) => {
                 leaves.push((name.as_str(), op.result));
                 hashed_ops += 1;
@@ -181,14 +183,14 @@ pub fn fingerprint_wengert(list: &crate::wengert::WengertList) -> u64 {
     // Pass 2: non-leaf ops in list order, with canonically-renumbered
     // result/input VarIds (leaves resolve to their name-derived ids).
     hashed_ops.hash(&mut h);
-    for op in &list.ops {
+    for op in list.iter() {
         if matches!(
-            &op.op,
+            op.op,
             crate::wengert::PrimalOp::Input(_) | crate::wengert::PrimalOp::Param(_)
         ) {
             continue;
         }
-        for &input in &op.inputs {
+        for &input in op.inputs {
             let id = *canon.entry(input).or_insert_with(|| {
                 let n = next;
                 next += 1;
@@ -202,7 +204,7 @@ pub fn fingerprint_wengert(list: &crate::wengert::WengertList) -> u64 {
             n
         });
         rid.hash(&mut h);
-        std::mem::discriminant(&op.op).hash(&mut h);
+        std::mem::discriminant(op.op).hash(&mut h);
     }
     let fp = h.finish();
     if std::env::var("NSL_WGGO_PREPASS_DEBUG").is_ok() {
@@ -265,13 +267,15 @@ fn primal_op_tag(op: &crate::wengert::PrimalOp) -> String {
 /// this is the "module can lower a packing decision" signal that gates the
 /// plan's packing axes.
 pub fn stmts_contain_masked_sdpa(
-    stmts: &[nsl_ast::stmt::Stmt],
+    arena: &AstArena,
+    stmts: &[StmtId],
     interner: &nsl_lexer::Interner,
 ) -> bool {
     // Either masked builtin makes the module packing-capable: the Stage-B
     // decomposed form and the Stage-C fused-capable packed form both give
     // the plan a real segment_id lowering channel.
     stmts_contain_any_call(
+        arena,
         stmts,
         interner,
         &[
@@ -282,11 +286,13 @@ pub fn stmts_contain_masked_sdpa(
 }
 
 fn stmts_contain_any_call(
-    stmts: &[nsl_ast::stmt::Stmt],
+    arena: &AstArena,
+    stmts: &[StmtId],
     interner: &nsl_lexer::Interner,
     names: &[&str],
 ) -> bool {
-    use nsl_ast::expr::{Expr, ExprKind};
+    use nsl_ast::expr::ExprKind;
+use nsl_ast::ExprId;
     use nsl_ast::visitor::{walk_expr, walk_stmt, Visitor};
 
     struct Finder<'a> {
@@ -295,19 +301,19 @@ fn stmts_contain_any_call(
         found: bool,
     }
     impl Visitor for Finder<'_> {
-        fn visit_expr(&mut self, expr: &Expr) {
+        fn visit_expr(&mut self, arena: &AstArena, expr_id: ExprId) {
             if self.found {
                 return;
             }
-            if let ExprKind::Call { callee, .. } = &expr.kind
-                && let ExprKind::Ident(sym) = &callee.kind
+            if let ExprKind::Call { callee, .. } = arena.expr_kind(expr_id)
+                && let ExprKind::Ident(sym) = arena.expr_kind(*callee)
                 && let Some(name) = self.interner.resolve(sym.0)
                 && self.names.contains(&name)
             {
                 self.found = true;
                 return;
             }
-            walk_expr(self, expr);
+            walk_expr(self, arena, expr_id);
         }
     }
 
@@ -316,11 +322,11 @@ fn stmts_contain_any_call(
         names,
         found: false,
     };
-    for st in stmts {
+    for &st in stmts {
         if f.found {
             break;
         }
-        walk_stmt(&mut f, st);
+        walk_stmt(&mut f, arena, st);
     }
     f.found
 }
@@ -329,7 +335,7 @@ fn stmts_contain_any_call(
 /// by the planner itself (today: the `--wggo-memory-budget` refusal, see
 /// `wggo::run_on_wengert_with_weights`); a block the pre-pass cannot plan
 /// simply yields no pre-plan.
-pub fn run(compiler: &mut Compiler, stmts: &[Stmt]) -> Result<Vec<WggoPrePlan>, CodegenError> {
+pub fn run(compiler: &mut Compiler, stmts: &[StmtId]) -> Result<Vec<WggoPrePlan>, CodegenError> {
     if !compiler.features.source_ad_enabled {
         return Ok(Vec::new());
     }
@@ -350,16 +356,20 @@ pub fn run(compiler: &mut Compiler, stmts: &[Stmt]) -> Result<Vec<WggoPrePlan>, 
 
 fn walk_stmts(
     compiler: &mut Compiler,
-    stmts: &[Stmt],
+    stmts: &[StmtId],
     prefix_types: &mut HashMap<nsl_ast::Symbol, nsl_semantic::types::Type>,
     train_blocks_seen: &mut usize,
     out: &mut Vec<WggoPrePlan>,
 ) -> Result<(), CodegenError> {
-    for stmt in stmts {
-        match &stmt.kind {
+    for &stmt_id in stmts {
+        let kind = compiler.arena.stmt_kind(stmt_id).clone();
+        let stmt_span = compiler.arena.stmt_span(stmt_id);
+        let stmt_node_id = compiler.arena.stmt_id(stmt_id);
+        match kind {
             StmtKind::VarDecl { pattern, value, .. } => {
-                if let (PatternKind::Ident(sym), Some(init)) = (&pattern.kind, value)
-                    && let Some(ty) = compiler.type_map.get(&init.id)
+                if let (PatternKind::Ident(sym), Some(init)) =
+                    (compiler.arena.pattern_kind(pattern), value)
+                    && let Some(ty) = compiler.type_map.get(&compiler.arena.expr_id(init))
                 {
                     prefix_types.insert(*sym, ty.clone());
                 }
@@ -371,8 +381,9 @@ fn walk_stmts(
                 // this is the fallback for any future error path inside it
                 // that forgets a span — the train block is the statement the
                 // budget was checked against, so it is the right one.
-                if let Some(mut preplan) = plan_train_block(compiler, train, stmt.id, prefix_types)
-                    .map_err(|e| e.with_span_if_unset(stmt.span))?
+                if let Some(mut preplan) =
+                    plan_train_block(compiler, &train, stmt_node_id, prefix_types)
+                        .map_err(|e| e.with_span_if_unset(stmt_span))?
                 {
                     preplan.is_first_train_block = is_first;
                     out.push(preplan);
@@ -430,7 +441,7 @@ fn walk_stmts(
                 // recursion `stmts_contain_train_block` uses.
                 walk_stmts(
                     compiler,
-                    std::slice::from_ref(inner),
+                    &[inner],
                     prefix_types,
                     train_blocks_seen,
                     out,
@@ -449,7 +460,8 @@ fn walk_stmts(
             StmtKind::For { body, .. }
             | StmtKind::While { body, .. }
             | StmtKind::WhileLet { body, .. } => {
-                walk_stmts(compiler, &body.stmts, prefix_types, train_blocks_seen, out)?;
+                let body_stmts = compiler.arena.stmts(body.stmts).to_vec();
+                walk_stmts(compiler, &body_stmts, prefix_types, train_blocks_seen, out)?;
             }
             _ => {}
         }
@@ -460,7 +472,7 @@ fn walk_stmts(
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::wengert::{PrimalOp, VarId, WengertList, WengertOp};
+    use crate::wengert::{PrimalOp, VarId, WengertTape, WengertOp};
 
     fn op(id: u64, result: u64, op: PrimalOp, inputs: Vec<u64>) -> WengertOp {
         WengertOp {
@@ -473,13 +485,8 @@ mod tests {
         }
     }
 
-    fn list(ops: Vec<WengertOp>, output: u64) -> WengertList {
-        WengertList {
-            ops,
-            output: output as VarId,
-            var_names: std::collections::HashMap::new(),
-            var_types: std::collections::HashMap::new(),
-        }
+    fn list(ops: Vec<WengertOp>, output: u64) -> WengertTape {
+        WengertTape::from_ops(ops, output as VarId)
     }
 
     /// The load-bearing property: leaf emission order follows symbol
@@ -614,11 +621,12 @@ mod tests {
 /// its entire body, so the caret on the whole block is a page of excerpt
 /// for a one-line fact.
 pub(crate) fn model_arg_span(
+    arena: &AstArena,
     train: &nsl_ast::block::TrainBlock,
     interner: &nsl_lexer::Interner,
 ) -> nsl_errors::Span {
-    train
-        .config
+    arena
+        .args(train.config)
         .iter()
         .find(|arg| arg.name.is_some_and(|n| interner.resolve(n.0) == Some("model")))
         .map(|arg| arg.span)
@@ -633,12 +641,12 @@ fn plan_train_block(
 ) -> Result<Option<WggoPrePlan>, CodegenError> {
     // `train(model = <ident>)` — pure AST, same extraction as the in-place
     // path's config scan.
-    let Some(model_sym) = train.config.iter().find_map(|arg| {
+    let Some(model_sym) = compiler.arena.args(train.config).iter().find_map(|arg| {
         let name_sym = arg.name?;
         if compiler.resolve_sym(name_sym) != "model" {
             return None;
         }
-        match &arg.value.kind {
+        match compiler.arena.expr_kind(arg.value) {
             ExprKind::Ident(sym) => Some(*sym),
             _ => None,
         }
@@ -664,10 +672,12 @@ fn plan_train_block(
         return Ok(None);
     };
 
-    let Some((step_body, step_param_sym)) = train.sections.iter().find_map(|s| match s {
-        nsl_ast::block::TrainSection::Step { body, param } => Some((body, *param)),
-        _ => None,
-    }) else {
+    let Some((step_body, step_param_sym)) =
+        compiler.arena.train_sections(train.sections).iter().find_map(|s| match s {
+            nsl_ast::block::TrainSection::Step { body, param } => Some((*body, *param)),
+            _ => None,
+        })
+    else {
         return Ok(None);
     };
 
@@ -678,9 +688,12 @@ fn plan_train_block(
     let result = (|| {
         let fused_ce_cfg = compiler.active_fused_ce_config.clone();
         let mut extractor = crate::source_ad::WengertExtractor::new(compiler.interner)
-            .with_checkpoint_policies(compiler.compile_options.checkpoint.policies.clone())
-            .with_fused_ce_config(fused_ce_cfg);
-        extractor.set_model_method_bodies(compiler.models.model_method_bodies.clone());
+        .with_checkpoint_policies(compiler.compile_options.checkpoint.policies.clone())
+        .with_fused_ce_config(fused_ce_cfg);
+        extractor.set_model_method_bodies(
+            compiler.models.model_method_bodies.clone(),
+            compiler.models.model_arenas.clone(),
+        );
         // The same functions the real extraction inlines: a method that calls
         // one, as the stdlib attention does, fails here without them.
         extractor.set_no_grad_defs(compiler.registry.no_grad_defs.clone());
@@ -689,6 +702,7 @@ fn plan_train_block(
             compiler.compile_options.imported_model.functions.clone(),
         );
         extractor.set_type_map(compiler.type_map);
+        extractor.set_type_overrides(compiler.type_overrides.clone());
         extractor.set_model_field_types(compiler.models.model_field_types.clone());
         extractor.set_model_field_ranks(compiler.models.model_field_ranks.clone());
         // Item 4: the prepass must see the SAME fusion decision the real
@@ -719,7 +733,7 @@ fn plan_train_block(
             extractor.register_input_with_rank(step_param_sym, None);
         }
 
-        if !extractor.extract_stmts(&step_body.stmts) {
+        if !extractor.extract_stmts(&compiler.arena, compiler.arena.stmts(step_body.stmts)) {
             // Source-AD extraction failed here; the in-place path may still
             // succeed (it registers codegen-time state we don't model) or
             // fall back to tape AD — either way, planning stays in place.
@@ -775,7 +789,7 @@ fn plan_train_block(
                 compiler.features.dataset_packing_stats.clone(),
                 model_geometry,
             )
-            .map_err(|e| e.with_span_if_unset(model_arg_span(train, compiler.interner)))
+            .map_err(|e| e.with_span_if_unset(model_arg_span(&compiler.arena, train, compiler.interner)))
         }) {
             Ok(s) => s,
             // A schedule refusal here is a compiler defect (this is a
@@ -802,7 +816,7 @@ fn plan_train_block(
         let overrides = crate::wggo_overrides::WggoOverrides::from_applied(&plan.applied);
         let contains_attention = extractor.wengert_list().ops.iter().any(|op| {
             matches!(
-                op.op,
+                op,
                 crate::wengert::PrimalOp::ScaledDotProductAttention { .. }
                     | crate::wengert::PrimalOp::ScaledDotProductAttentionPacked
                     | crate::wengert::PrimalOp::FlashAttentionBackwardExtract { .. }
@@ -815,7 +829,7 @@ fn plan_train_block(
         // forward_packed as an uncalled method).
         if extractor.wengert_list().ops.iter().any(|op| {
             matches!(
-                op.op,
+                op,
                 crate::wengert::PrimalOp::ScaledDotProductAttentionPacked
                     | crate::wengert::PrimalOp::FlashAttentionBackwardExtractPacked { .. }
             )
@@ -841,7 +855,7 @@ fn plan_train_block(
 #[cfg(test)]
 mod repro_tests {
     use super::*;
-    use crate::wengert::{PrimalOp, VarId, WengertList, WengertOp};
+    use crate::wengert::{PrimalOp, VarId, WengertTape, WengertOp};
 
     fn op(id: u64, result: u64, op: PrimalOp, inputs: Vec<u64>) -> WengertOp {
         WengertOp {
@@ -854,13 +868,8 @@ mod repro_tests {
         }
     }
 
-    fn list(ops: Vec<WengertOp>, output: u64) -> WengertList {
-        WengertList {
-            ops,
-            output: output as VarId,
-            var_names: std::collections::HashMap::new(),
-            var_types: std::collections::HashMap::new(),
-        }
+    fn list(ops: Vec<WengertOp>, output: u64) -> WengertTape {
+        WengertTape::from_ops(ops, output as VarId)
     }
 
     /// Exact op lists dumped from two flaky prepass extractions of the same

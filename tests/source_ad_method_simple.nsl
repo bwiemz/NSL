@@ -2,8 +2,8 @@
 # Just matmul + elementwise ops inside a model method
 
 model SimpleModel:
-    w1: Tensor = randn([4, 8])
-    w2: Tensor = randn([8, 1])
+    param w1: Tensor = randn([4, 8])
+    param w2: Tensor = randn([8, 1])
 
     fn forward(self, x: Tensor) -> Tensor:
         let h = relu(x @ self.w1)

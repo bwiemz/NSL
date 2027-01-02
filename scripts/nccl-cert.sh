@@ -195,9 +195,9 @@ run_tier "TIER 1  real NCCL collectives on this GPU (ws=1)" \
 # Tier 2 — the same-device refusal, through the product path
 # ---------------------------------------------------------------------------
 run_tier "TIER 2  ws=2 behaviour through the product path" \
-    cargo test -p nsl-cli --features nccl --release \
-        --test zero_gpu_collectives_gate \
-        -- --ignored --exact nccl_two_rank_parity_or_documented_refusal \
+    cargo test -p nsl-cli --features nccl,experimental-cpdt --release \
+        --test experimental_suite \
+        -- --ignored --exact zero_gpu_collectives_gate::nccl_two_rank_parity_or_documented_refusal \
            --test-threads=1
 
 # ---------------------------------------------------------------------------

@@ -374,7 +374,7 @@ fn a_recording_tape_gets_the_tensor_ops() {
     free(&[p, g, m, v]);
 }
 
-#[cfg(feature = "interop")]
+#[cfg(feature = "interop-onnx")]
 #[test]
 fn an_onnx_trace_gets_the_tensor_ops() {
     let [p, g, m, v] = four(&[4], DTYPE_F32);

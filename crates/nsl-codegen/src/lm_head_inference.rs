@@ -94,8 +94,9 @@ pub fn parse_const_shape_dims(name: &str) -> Vec<i64> {
     parsed.unwrap_or_default()
 }
 
+use nsl_ast::arena::{AstArena, ExprId, StmtId};
 use nsl_ast::visitor::{walk_stmt, Visitor};
-use nsl_ast::{expr::ExprKind, stmt::Stmt, Module};
+use nsl_ast::{expr::ExprKind, Module};
 use nsl_lexer::Interner;
 
 /// How aggressively the compiler may install a fused LM head that the user
@@ -195,13 +196,13 @@ struct LoaderCollector<'a> {
 }
 
 impl Visitor for LoaderCollector<'_> {
-    fn visit_stmt(&mut self, stmt: &Stmt) {
-        walk_stmt(self, stmt);
+    fn visit_stmt(&mut self, arena: &AstArena, stmt: StmtId) {
+        walk_stmt(self, arena, stmt);
     }
 
-    fn visit_expr(&mut self, expr: &nsl_ast::expr::Expr) {
-        if let ExprKind::Call { callee, args } = &expr.kind
-            && let ExprKind::Ident(sym) = &callee.kind
+    fn visit_expr(&mut self, arena: &AstArena, expr: ExprId) {
+        if let ExprKind::Call { callee, args } = *arena.expr_kind(expr)
+            && let ExprKind::Ident(sym) = *arena.expr_kind(callee)
             && self.interner.resolve(sym.0) == Some("DataLoader")
         {
             let mut site = LoaderSite {
@@ -209,13 +210,13 @@ impl Visitor for LoaderCollector<'_> {
                 seq_len: None,
                 drop_last: true,
             };
-            for arg in args {
+            for arg in arena.args(args) {
                 let Some(name) = arg.name else { continue };
                 // A negative or oversized literal is not a usable
                 // dimension; leaving the slot `None` declines rather
                 // than wrapping into a plausible-looking u32.
-                let as_u32 = || match &arg.value.kind {
-                    ExprKind::IntLiteral(v) if *v > 0 => u32::try_from(*v).ok(),
+                let as_u32 = || match *arena.expr_kind(arg.value) {
+                    ExprKind::IntLiteral(v) if v > 0 => u32::try_from(v).ok(),
                     _ => None,
                 };
                 match self.interner.resolve(name.0) {
@@ -227,14 +228,14 @@ impl Visitor for LoaderCollector<'_> {
                         // `expr/calls.rs` will reject anyway — leaves
                         // the short-batch risk unrefuted.
                         site.drop_last =
-                            matches!(&arg.value.kind, ExprKind::BoolLiteral(true));
+                            matches!(arena.expr_kind(arg.value), ExprKind::BoolLiteral(true));
                     }
                     _ => {}
                 }
             }
             self.sites.push(site);
         }
-        nsl_ast::visitor::walk_expr(self, expr);
+        nsl_ast::visitor::walk_expr(self, arena, expr);
     }
 }
 
@@ -246,7 +247,7 @@ pub fn scan_dataloaders(module: &Module, interner: &Interner) -> LoaderScan {
         interner,
         sites: Vec::new(),
     };
-    c.visit_module(module);
+    nsl_ast::visitor::walk_module(&mut c, module);
 
     if c.sites.is_empty() {
         return LoaderScan::Unproven(

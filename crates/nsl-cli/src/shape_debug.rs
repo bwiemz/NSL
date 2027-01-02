@@ -8,10 +8,9 @@
 use std::fmt::Write;
 
 use nsl_ast::{
-    decl::FnDef,
-    expr::{Expr, ExprKind},
-    stmt::{Block, Stmt, StmtKind},
-    Module, Symbol,
+    expr::ExprKind,
+    stmt::{Block, StmtKind},
+    AstArena, ExprId, Module, StmtId, Symbol, TypeExprId,
 };
 use nsl_errors::{Diagnostic, Level, Span};
 use nsl_lexer::Interner;
@@ -68,7 +67,7 @@ pub fn format_trace(input: &ShapeDebugInput) -> String {
     let mut total_flops: u64 = 0;
     let mut error_count: usize = 0;
 
-    for stmt in &input.module.stmts {
+    for &stmt in input.module.arena.stmts(input.module.stmts) {
         walk_stmt(stmt, input, &mut out, &mut total_flops, &mut error_count);
     }
 
@@ -110,17 +109,17 @@ pub fn format_trace(input: &ShapeDebugInput) -> String {
 // ---------------------------------------------------------------------------
 
 fn render_signature(out: &mut String, m: &Module, interner: &Interner, source: &str) {
-    for stmt in &m.stmts {
-        if let StmtKind::FnDef(f) = &stmt.kind {
+    let arena = &m.arena;
+    for &stmt_id in arena.stmts(m.stmts) {
+        if let StmtKind::FnDef(f) = arena.stmt_kind(stmt_id) {
             let name = resolve(interner, f.name);
-            let params: Vec<String> = f
-                .params
+            let params: Vec<String> = arena
+                .params(f.params)
                 .iter()
                 .map(|p| {
                     let ty_src = p
                         .type_ann
-                        .as_ref()
-                        .and_then(|t| snippet(source, t_span(t)))
+                        .and_then(|t| snippet(source, t_span(arena, t)))
                         .unwrap_or_else(|| "?".to_string());
                     format!("{}: {}", resolve(interner, p.name), ty_src)
                 })
@@ -133,22 +132,24 @@ fn render_signature(out: &mut String, m: &Module, interner: &Interner, source: &
 }
 
 fn walk_stmt(
-    stmt: &Stmt,
+    stmt_id: StmtId,
     input: &ShapeDebugInput,
     out: &mut String,
     total_flops: &mut u64,
     error_count: &mut usize,
 ) {
-    match &stmt.kind {
+    let arena = &input.module.arena;
+    let span = arena.stmt_span(stmt_id);
+    match *arena.stmt_kind(stmt_id) {
         StmtKind::FnDef(f) => walk_block(&f.body, input, out, total_flops, error_count),
         StmtKind::Decorated { stmt: inner, .. } => {
             walk_stmt(inner, input, out, total_flops, error_count)
         }
         StmtKind::VarDecl { value: Some(expr), .. } => {
-            render_expr_line(expr, stmt.span, input, out, total_flops, error_count);
+            render_expr_line(expr, span, input, out, total_flops, error_count);
         }
         StmtKind::Return(Some(expr)) | StmtKind::Expr(expr) => {
-            render_expr_line(expr, stmt.span, input, out, total_flops, error_count);
+            render_expr_line(expr, span, input, out, total_flops, error_count);
         }
         _ => {}
     }
@@ -161,26 +162,27 @@ fn walk_block(
     total_flops: &mut u64,
     error_count: &mut usize,
 ) {
-    for s in &block.stmts {
+    for &s in input.module.arena.stmts(block.stmts) {
         walk_stmt(s, input, out, total_flops, error_count);
     }
 }
 
 fn render_expr_line(
-    expr: &Expr,
+    expr: ExprId,
     stmt_span: Span,
     input: &ShapeDebugInput,
     out: &mut String,
     total_flops: &mut u64,
     error_count: &mut usize,
 ) {
-    let ty = input.analysis.type_map.get(&expr.id);
+    let arena = &input.module.arena;
+    let ty = input.analysis.type_map.get(&arena.expr_id(expr));
     // Skip non-tensor expressions — we only want shape-carrying lines.
     let is_tensor = ty.map(|t| t.is_tensor() || matches!(t, Type::Unknown)).unwrap_or(false);
     if !is_tensor {
         return;
     }
-    let snippet_str = snippet(&input.source, expr.span)
+    let snippet_str = snippet(&input.source, arena.expr_span(expr))
         .unwrap_or_else(|| "<expr>".to_string())
         .trim()
         .replace('\n', " ");
@@ -207,7 +209,7 @@ fn render_expr_line(
     .unwrap();
 
     if let Some(t) = ty {
-        *total_flops += estimate_flops_for_call(expr, t, &input.analysis.type_map, &input.interner);
+        *total_flops += estimate_flops_for_call(arena, expr, t, &input.analysis.type_map, &input.interner);
     }
 }
 
@@ -302,8 +304,8 @@ fn snippet(src: &str, span: Span) -> Option<String> {
     Some(src[s..e].to_string())
 }
 
-fn t_span(t: &nsl_ast::types::TypeExpr) -> Span {
-    t.span
+fn t_span(arena: &AstArena, t: TypeExprId) -> Span {
+    arena.type_span(t)
 }
 
 fn resolve(interner: &Interner, s: Symbol) -> String {
@@ -318,18 +320,19 @@ fn resolve(interner: &Interner, s: Symbol) -> String {
 // ---------------------------------------------------------------------------
 
 fn estimate_flops_for_call(
-    expr: &Expr,
+    arena: &AstArena,
+    expr: ExprId,
     out_ty: &Type,
     type_map: &TypeMap,
     interner: &Interner,
 ) -> u64 {
-    let ExprKind::Call { callee, args } = &expr.kind else {
+    let ExprKind::Call { callee, args } = *arena.expr_kind(expr) else {
         return 0;
     };
-    let ExprKind::Ident(sym) = &callee.kind else {
+    let ExprKind::Ident(sym) = *arena.expr_kind(callee) else {
         return 0;
     };
-    let name = resolve(interner, *sym);
+    let name = resolve(interner, sym);
     let Some((out_shape, _dt, _dev)) = out_ty.as_tensor_parts() else {
         return 0;
     };
@@ -342,9 +345,10 @@ fn estimate_flops_for_call(
         "matmul" => {
             // matmul(A, B): A: [..., M, K], B: [..., K, N], out: [..., M, N]
             // Get K from first arg's last dim.
-            let k = args
+            let k = arena
+                .args(args)
                 .first()
-                .and_then(|a| type_map.get(&a.value.id))
+                .and_then(|a| type_map.get(&arena.expr_id(a.value)))
                 .and_then(|t| t.as_tensor_parts())
                 .and_then(|(s, _, _)| s.dims.last().cloned())
                 .map(|d| dim_to_u64(&d))
@@ -409,5 +413,4 @@ fn dim_to_u64(d: &Dim) -> u64 {
     }
 }
 
-// Unused FnDef import placeholder — the type is surfaced for downstream use.
-fn _touch(_: &FnDef) {}
+// Shape debugger helper module.

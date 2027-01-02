@@ -17,14 +17,17 @@
 
 use std::collections::HashMap;
 
-use nsl_ast::block::{TrainBlock, TrainSection};
-use nsl_ast::expr::ExprKind;
+use nsl_ast::arena::AstArena;
+use nsl_ast::block::TrainSection;
+use nsl_ast::TrainSectionSlice;
+use nsl_ast::expr::{Arg, ExprKind};
 use nsl_ast::stmt::StmtKind;
+use nsl_errors::Span;
 use nsl_lexer::Interner;
 use serde::Serialize;
 
 use crate::fase::{self, FaseConfig, FaseOptimizer, FasePlan};
-use crate::pca_activation::{collect_dataset_configs, extract_dataset_ref};
+use crate::pca_activation::{collect_dataset_configs, extract_dataset_ref_in};
 use crate::pca_detect::{DatasetPackingConfig, PcaDetection, PcaDetectConfig};
 
 #[derive(Debug, Clone, Serialize)]
@@ -100,25 +103,31 @@ pub fn build_report(ast: &nsl_ast::Module, interner: &Interner, source_path: &st
     // Naming it is what stops `nsl check --training-report` reporting an
     // unattributed pass.
     let _phase = crate::pass_trace::enter_phase(crate::pass_registry::CompilePhase::Analysis);
-    let dataset_configs = collect_dataset_configs(&ast.stmts, interner);
+    let arena = &ast.arena;
+    let top_stmts = arena.stmts(ast.stmts);
+    let dataset_configs = collect_dataset_configs(arena, top_stmts, interner);
     let mut blocks = Vec::new();
-    for stmt in &ast.stmts {
+    for &stmt_id in top_stmts {
         // Both spellings, and both bare and decorated — a train block often
         // sits inside a test/bench decorator.
-        let inner = match &stmt.kind {
-            StmtKind::Decorated { stmt: inner, .. } => &inner.kind,
+        let inner = match arena.stmt_kind(stmt_id) {
+            StmtKind::Decorated { stmt: inner, .. } => arena.stmt_kind(*inner),
             other => other,
         };
         match inner {
             StmtKind::TrainBlock(train) => {
                 blocks.push(build_block_report(
+                    arena,
                     BlockKind::Train,
-                    train,
+                    arena.args(train.config),
+                    train.sections,
+                    train.span,
                     None,
                     interner,
                     &dataset_configs,
                 ));
             }
+            #[cfg(feature = "experimental-cpkd")]
             StmtKind::DistillBlock(distill) => {
                 // A header the presentation refuses cannot compile either (the
                 // semantic checker refuses the same spellings with a span), so
@@ -127,14 +136,17 @@ pub fn build_report(ast: &nsl_ast::Module, interner: &Interner, source_path: &st
                 // hands it an unchecked AST would otherwise get "Training
                 // blocks found: 0" — character for character the defect this
                 // arm exists to fix. Say why instead of dropping it silently.
-                match crate::cpkd::distill_as_train_block(distill, interner) {
+                match crate::cpkd::distill_as_train_block(arena, distill, interner) {
                     Ok(presented) => {
                         let student = presented
                             .student_sym
                             .map(|s| resolve(interner, s).to_string());
                         blocks.push(build_block_report(
+                            arena,
                             BlockKind::Distill,
-                            &presented.train,
+                            &presented.config,
+                            presented.sections,
+                            presented.span,
                             student,
                             interner,
                             &dataset_configs,
@@ -161,17 +173,20 @@ pub fn build_report(ast: &nsl_ast::Module, interner: &Interner, source_path: &st
 /// than smuggling it in under `model =` (see
 /// [`crate::cpkd::distill_as_train_block`]).
 fn build_block_report(
+    arena: &AstArena,
     kind: BlockKind,
-    train: &TrainBlock,
+    config: &[Arg],
+    sections: TrainSectionSlice,
+    block_span: Span,
     model_name_override: Option<String>,
     interner: &Interner,
     datasets: &HashMap<String, DatasetPackingConfig>,
 ) -> TrainBlockReport {
-    let model_name = model_name_override.or_else(|| extract_model_name(train, interner));
-    let fase_config = extract_fase_config(train, interner);
+    let model_name = model_name_override.or_else(|| extract_model_name(arena, config, interner));
+    let fase_config = extract_fase_config(arena, config, sections, block_span, interner);
     let plan = fase::plan(&fase_config);
 
-    let pca = extract_dataset_ref(train, interner)
+    let pca = extract_dataset_ref_in(arena, sections, interner)
         .and_then(|ds| datasets.get(&ds))
         .filter(|cfg| cfg.enabled)
         .map(|cfg| PcaSection {
@@ -192,11 +207,11 @@ fn resolve(interner: &Interner, sym: nsl_ast::Symbol) -> &str {
     interner.resolve(sym.0).unwrap_or("<unknown>")
 }
 
-fn extract_model_name(train: &TrainBlock, interner: &Interner) -> Option<String> {
-    for arg in &train.config {
+fn extract_model_name(arena: &AstArena, config: &[Arg], interner: &Interner) -> Option<String> {
+    for arg in config {
         if let Some(name_sym) = arg.name
             && resolve(interner, name_sym) == "model"
-            && let ExprKind::Ident(sym) = &arg.value.kind
+            && let ExprKind::Ident(sym) = arena.expr_kind(arg.value)
         {
             return Some(resolve(interner, *sym).to_string());
         }
@@ -204,22 +219,28 @@ fn extract_model_name(train: &TrainBlock, interner: &Interner) -> Option<String>
     None
 }
 
-fn extract_fase_config(train: &TrainBlock, interner: &Interner) -> FaseConfig {
+fn extract_fase_config(
+    arena: &AstArena,
+    config: &[Arg],
+    sections: TrainSectionSlice,
+    block_span: Span,
+    interner: &Interner,
+) -> FaseConfig {
     let mut accumulation: u32 = 1;
     let mut grad_clip: Option<f64> = None;
 
-    for arg in &train.config {
+    for arg in config {
         if let Some(name_sym) = arg.name {
             match resolve(interner, name_sym) {
                 "grad_accumulation" => {
-                    if let ExprKind::IntLiteral(n) = &arg.value.kind {
+                    if let ExprKind::IntLiteral(n) = arena.expr_kind(arg.value) {
                         accumulation = (*n).max(1) as u32;
                     }
                 }
                 "grad_clip" => {
-                    if let ExprKind::FloatLiteral(f) = &arg.value.kind {
+                    if let ExprKind::FloatLiteral(f) = arena.expr_kind(arg.value) {
                         grad_clip = Some(*f);
-                    } else if let ExprKind::IntLiteral(n) = &arg.value.kind {
+                    } else if let ExprKind::IntLiteral(n) = arena.expr_kind(arg.value) {
                         grad_clip = Some(*n as f64);
                     }
                 }
@@ -228,7 +249,7 @@ fn extract_fase_config(train: &TrainBlock, interner: &Interner) -> FaseConfig {
         }
     }
 
-    let optimizer = extract_optimizer(train, interner);
+    let optimizer = extract_optimizer(arena, config, sections, interner);
 
     let mut config = FaseConfig {
         optimizer,
@@ -242,8 +263,9 @@ fn extract_fase_config(train: &TrainBlock, interner: &Interner) -> FaseConfig {
     // optimizer's own defaults for the rest. A block the resolver refuses
     // does not compile, and keeps the planner's placeholders.
     if let Ok(resolved) = nsl_semantic::optim_config::resolve_optim_config(
-        &train.sections,
-        train.span,
+        arena,
+        sections,
+        block_span,
         &|sym| resolve(interner, sym).to_string(),
         nsl_semantic::train_config::TrainConfigPurpose::UserTrainBlock,
     ) {
@@ -258,20 +280,35 @@ fn extract_fase_config(train: &TrainBlock, interner: &Interner) -> FaseConfig {
     config
 }
 
-fn extract_optimizer(train: &TrainBlock, interner: &Interner) -> FaseOptimizer {
-    for section in &train.sections {
-        if let TrainSection::Optimizer(expr) = section {
-            if let ExprKind::Call { callee, .. } = &expr.kind
-                && let ExprKind::Ident(sym) = &callee.kind
-            {
-                let name = resolve(interner, *sym);
-                return FaseOptimizer::parse(name);
-            }
-            // Bare identifier (no args): `optimizer: AdamW`
-            if let ExprKind::Ident(sym) = &expr.kind {
-                let name = resolve(interner, *sym);
-                return FaseOptimizer::parse(name);
-            }
+fn extract_optimizer(
+    arena: &AstArena,
+    config: &[Arg],
+    sections: TrainSectionSlice,
+    interner: &Interner,
+) -> FaseOptimizer {
+    let from_expr = |expr: nsl_ast::ExprId| -> Option<FaseOptimizer> {
+        if let ExprKind::Call { callee, .. } = arena.expr_kind(expr)
+            && let ExprKind::Ident(sym) = arena.expr_kind(*callee)
+        {
+            return Some(FaseOptimizer::parse(resolve(interner, *sym)));
+        }
+        if let ExprKind::Ident(sym) = arena.expr_kind(expr) {
+            return Some(FaseOptimizer::parse(resolve(interner, *sym)));
+        }
+        None
+    };
+    for arg in config {
+        if arg.name.is_some_and(|s| resolve(interner, s) == "optimizer")
+            && let Some(opt) = from_expr(arg.value)
+        {
+            return opt;
+        }
+    }
+    for section in arena.train_sections(sections) {
+        if let TrainSection::Optimizer(expr) = section
+            && let Some(opt) = from_expr(*expr)
+        {
+            return opt;
         }
     }
     FaseOptimizer::Unknown
@@ -378,8 +415,10 @@ fn format_phases(phases: &[fase::BackwardPhase]) -> String {
 #[cfg(test)]
 mod tests {
     use super::*;
+    #[cfg(feature = "experimental-fase")]
     use crate::fase::{FaseConfig, FaseOptimizer};
 
+    #[cfg(feature = "experimental-fase")]
     fn sample_report_deferred_adamw() -> TrainingReport {
         let cfg = FaseConfig {
             optimizer: FaseOptimizer::AdamW,
@@ -400,6 +439,7 @@ mod tests {
         }
     }
 
+    #[cfg(feature = "experimental-fase")]
     #[test]
     fn text_formatter_mentions_fase_mode_and_accumulation() {
         let r = sample_report_deferred_adamw();
@@ -421,6 +461,7 @@ mod tests {
         );
     }
 
+    #[cfg(feature = "experimental-fase")]
     #[test]
     fn json_serialization_round_trips_plan_mode() {
         let r = sample_report_deferred_adamw();
@@ -511,6 +552,7 @@ mod tests {
             block.fase.plan.accumulation
         );
 
+        #[cfg(feature = "experimental-fase")]
         assert_eq!(
             block.fase.plan.mode,
             crate::fase::FaseMode::Deferred,

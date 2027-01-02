@@ -4,6 +4,7 @@
 use nsl_ast::block::*;
 use nsl_ast::expr::Arg;
 use nsl_ast::stmt::StmtKind;
+use nsl_ast::{ArgSlice, DecoratorSlice, ExprId, StrId};
 use nsl_lexer::TokenKind;
 
 use crate::decl::parse_param_list;
@@ -18,6 +19,7 @@ pub fn parse_train_block(p: &mut Parser) -> StmtKind {
     let config = parse_config(p);
     let mut sections = Vec::new();
     p.body(|p| sections.push(parse_train_section(p)));
+    let sections = p.arena.alloc_train_sections(sections);
     StmtKind::TrainBlock(TrainBlock { config, sections, span: p.since(start) })
 }
 
@@ -45,16 +47,18 @@ pub fn parse_distill_block(p: &mut Parser) -> StmtKind {
             sections.push(parse_train_section(p));
         }
     });
+    let sections = p.arena.alloc_train_sections(sections);
+    let loss = p.arena.alloc_args(loss);
     StmtKind::DistillBlock(DistillBlock { config, sections, loss, span: p.since(start) })
 }
 
-fn parse_config(p: &mut Parser) -> Vec<Arg> {
+fn parse_config(p: &mut Parser) -> ArgSlice {
     if let TokenKind::Ident(_) = p.peek() {
         p.error("this block takes no name", p.current_span(), "remove the name");
         p.advance();
     }
     if !p.eat(&TokenKind::LeftParen) {
-        return Vec::new();
+        return ArgSlice::empty();
     }
     let args = parse_args(p);
     p.expect(&TokenKind::RightParen);
@@ -63,7 +67,7 @@ fn parse_config(p: &mut Parser) -> Vec<Arg> {
 
 /// A section of a `train` or `distill` body, or a statement.
 fn parse_train_section(p: &mut Parser) -> TrainSection {
-    fn expr_section(p: &mut Parser) -> nsl_ast::expr::Expr {
+    fn expr_section(p: &mut Parser) -> ExprId {
         let expr = parse_expr(p);
         p.expect_end_of_stmt();
         expr
@@ -83,7 +87,7 @@ fn parse_train_section(p: &mut Parser) -> TrainSection {
                 let body = p.colon_block();
                 callbacks.push(CallbackDef { name, params, body, span: p.since(start) });
             });
-            TrainSection::Callbacks(callbacks)
+            TrainSection::Callbacks(p.arena.alloc_callbacks(callbacks))
         }
         (name @ ("optimizer" | "scheduler" | "distribute"), TokenKind::Colon) => {
             let section = match name {
@@ -108,7 +112,7 @@ fn parse_train_section(p: &mut Parser) -> TrainSection {
                 TrainSection::Eval { param, body }
             }
         }
-        _ => TrainSection::Stmt(Box::new(crate::stmt::parse_stmt(p))),
+        _ => TrainSection::Stmt(crate::stmt::parse_stmt(p)),
     }
 }
 
@@ -137,22 +141,17 @@ pub fn parse_quant_block(p: &mut Parser) -> StmtKind {
     p.expect(&TokenKind::From);
     let (source, _) = p.expect_ident();
 
-    let mut block = QuantBlock {
-        name,
-        source,
-        default_dtype: None,
-        default_granularity: None,
-        exclude: Vec::new(),
-        calibration: None,
-        span: start,
-    };
+    let mut default_dtype = None;
+    let mut default_granularity = None;
+    let mut exclude = Vec::new();
+    let mut calibration = None;
     p.body(|p| match p.word() {
         "default" => {
             p.advance();
             p.expect(&TokenKind::Colon);
-            block.default_dtype = parse_quant_dtype(p).or(block.default_dtype.take());
+            default_dtype = parse_quant_dtype(p).or(default_dtype.take());
             if p.eat(&TokenKind::Comma) {
-                block.default_granularity = Some(parse_quant_granularity(p));
+                default_granularity = Some(parse_quant_granularity(p));
             }
             p.expect_end_of_stmt();
         }
@@ -160,7 +159,7 @@ pub fn parse_quant_block(p: &mut Parser) -> StmtKind {
             p.advance();
             p.expect(&TokenKind::Colon);
             p.expect(&TokenKind::LeftBracket);
-            block.exclude.extend(
+            exclude.extend(
                 p.comma_list(&TokenKind::RightBracket, |p| parse_string(p, "string literal in exclude list"))
                     .into_iter()
                     .flatten(),
@@ -188,12 +187,21 @@ pub fn parse_quant_block(p: &mut Parser) -> StmtKind {
                 _ => refuse_key(p, "calibration key"),
             });
             if let Some(data) = data {
-                block.calibration = Some(CalibrationConfig { data, samples });
+                calibration = Some(CalibrationConfig { data, samples });
             }
         }
         _ => refuse_key(p, "quant config key"),
     });
-    block.span = p.since(start);
+    let exclude = p.arena.alloc_strs(exclude);
+    let block = QuantBlock {
+        name,
+        source,
+        default_dtype,
+        default_granularity,
+        exclude,
+        calibration,
+        span: p.since(start),
+    };
     StmtKind::QuantBlock(block)
 }
 
@@ -216,14 +224,15 @@ fn parse_int(p: &mut Parser, what: &str, label: &str) -> Option<i64> {
     Some(*n)
 }
 
-fn parse_string(p: &mut Parser, what: &str) -> Option<String> {
+fn parse_string(p: &mut Parser, what: &str) -> Option<StrId> {
     let TokenKind::StringLiteral(s) = p.peek() else {
         p.error_expected(what, "expected string");
         p.advance();
         return None;
     };
+    let s = s.clone();
     p.advance();
-    Some(s.clone())
+    Some(p.intern_str(&s))
 }
 
 fn parse_quant_dtype(p: &mut Parser) -> Option<QuantDtype> {
@@ -297,7 +306,7 @@ pub fn parse_kernel_def(p: &mut Parser) -> StmtKind {
         params,
         return_type,
         body,
-        decorators: Vec::new(),
+        decorators: DecoratorSlice::empty(),
         span: p.since(start),
     })
 }
@@ -323,6 +332,7 @@ pub fn parse_dataset_def(p: &mut Parser) -> StmtKind {
             p.skip_to_next_line();
         }
     });
+    let body = p.arena.alloc_kvs(body);
     StmtKind::DatasetDef(DatasetDef { name, source, body, span: p.since(start) })
 }
 
@@ -330,10 +340,12 @@ pub fn parse_dataset_def(p: &mut Parser) -> StmtKind {
 pub fn parse_datatype_def(p: &mut Parser) -> StmtKind {
     let start = p.advance().span; // datatype
     let (name, _) = p.expect_ident();
-    let mut def = DatatypeDef { name, bits: None, block_size: None, methods: Vec::new(), span: start };
+    let mut bits = None;
+    let mut block_size = None;
+    let mut methods = Vec::new();
     p.body(|p| {
         if p.at(&TokenKind::At) {
-            def.methods.extend(parse_datatype_method(p));
+            methods.extend(parse_datatype_method(p));
             return;
         }
         let is_bits = match p.word() {
@@ -345,15 +357,15 @@ pub fn parse_datatype_def(p: &mut Parser) -> StmtKind {
         p.expect(&TokenKind::Colon);
         if let Some(n) = parse_int(p, "integer literal", "expected integer") {
             if is_bits {
-                def.bits = Some(n as u8);
+                bits = Some(n as u8);
             } else {
-                def.block_size = Some(n as u32);
+                block_size = Some(n as u32);
             }
         }
         p.expect_end_of_stmt();
     });
-    def.span = p.since(start);
-    StmtKind::DatatypeDef(def)
+    let methods = p.arena.alloc_datatype_methods(methods);
+    StmtKind::DatatypeDef(DatatypeDef { name, bits, block_size, methods, span: p.since(start) })
 }
 
 /// `@pack(params) -> Type:` or `@unpack(params) -> Type:` and a body.
@@ -386,24 +398,28 @@ fn parse_datatype_method(p: &mut Parser) -> Option<DatatypeMethod> {
 pub fn parse_serve_block(p: &mut Parser) -> StmtKind {
     let start = p.advance().span; // serve
     let (name, _) = p.expect_ident();
-    let mut block = ServeBlock {
-        name,
-        config: Vec::new(),
-        sub_blocks: Vec::new(),
-        endpoints: Vec::new(),
-        span: start,
-    };
+    let mut config = Vec::new();
+    let mut sub_blocks = Vec::new();
+    let mut endpoints = Vec::new();
     p.body(|p| match (p.peek(), p.peek_at(1), p.peek_at(2)) {
-        (TokenKind::At | TokenKind::Fn, ..) => block.endpoints.push(parse_endpoint(p)),
+        (TokenKind::At | TokenKind::Fn, ..) => endpoints.push(parse_endpoint(p)),
         // A nested section: nothing after the colon but indented entries
         // (`sampling:`, `speculative:`, `grammar:`).
         (TokenKind::Ident(_), TokenKind::Colon, TokenKind::Newline) => {
-            block.sub_blocks.push(parse_serve_sub_block(p))
+            sub_blocks.push(parse_serve_sub_block(p))
         }
-        _ => block.config.push(parse_serve_config_entry(p)),
+        _ => config.push(parse_serve_config_entry(p)),
     });
-    block.span = p.since(start);
-    StmtKind::ServeBlock(block)
+    let config = p.arena.alloc_serve_configs(config);
+    let sub_blocks = p.arena.alloc_serve_sub_blocks(sub_blocks);
+    let endpoints = p.arena.alloc_endpoints(endpoints);
+    StmtKind::ServeBlock(ServeBlock {
+        name,
+        config,
+        sub_blocks,
+        endpoints,
+        span: p.since(start),
+    })
 }
 
 fn parse_serve_sub_block(p: &mut Parser) -> ServeSubBlock {
@@ -420,6 +436,7 @@ fn parse_serve_sub_block(p: &mut Parser) -> ServeSubBlock {
             "empty serve section",
         );
     }
+    let entries = p.arena.alloc_serve_configs(entries);
     ServeSubBlock { key, entries, span: p.since(start) }
 }
 
@@ -447,7 +464,7 @@ fn parse_endpoint(p: &mut Parser) -> EndpointDef {
         p.advance();
         p.skip_newlines();
     }
-    let nsl_ast::decl::FnDef { name, params, return_type, body, span } = crate::decl::parse_fn_def(p);
+    let nsl_ast::decl::FnDef { name, params, return_type, body, span, .. } = crate::decl::parse_fn_def(p);
     EndpointDef { name, params, return_type, body, span }
 }
 
@@ -460,8 +477,9 @@ mod serve_tests {
         let file_id = nsl_errors::FileId(0);
         let (tokens, _lex_errs) = nsl_lexer::tokenize(source, file_id, &mut interner);
         let result = crate::parse(&tokens, &mut interner);
-        assert_eq!(result.module.stmts.len(), 1);
-        if let nsl_ast::stmt::StmtKind::ServeBlock(sb) = &result.module.stmts[0].kind {
+        assert_eq!(result.module.stmts().len(), 1);
+        let arena = &result.module.arena;
+        if let nsl_ast::stmt::StmtKind::ServeBlock(sb) = arena.stmt_kind(result.module.stmts()[0]) {
             assert_eq!(sb.config.len(), 2);
             assert_eq!(sb.endpoints.len(), 1);
             assert!(sb.sub_blocks.is_empty());
@@ -482,15 +500,17 @@ mod serve_tests {
             "unexpected parser diagnostics: {:?}",
             result.diagnostics
         );
-        assert_eq!(result.module.stmts.len(), 1);
-        if let nsl_ast::stmt::StmtKind::ServeBlock(sb) = &result.module.stmts[0].kind {
+        assert_eq!(result.module.stmts().len(), 1);
+        let arena = &result.module.arena;
+        if let nsl_ast::stmt::StmtKind::ServeBlock(sb) = arena.stmt_kind(result.module.stmts()[0]) {
             assert_eq!(sb.config.len(), 2, "flat config: max_batch + kv_layout");
             assert_eq!(sb.sub_blocks.len(), 2, "sampling + speculative sections");
             assert_eq!(sb.endpoints.len(), 1);
-            let sampling = &sb.sub_blocks[0];
+            let subs = arena.serve_sub_blocks(sb.sub_blocks);
+            let sampling = &subs[0];
             assert_eq!(interner.resolve(sampling.key.0), Some("sampling"));
             assert_eq!(sampling.entries.len(), 4);
-            let speculative = &sb.sub_blocks[1];
+            let speculative = &subs[1];
             assert_eq!(interner.resolve(speculative.key.0), Some("speculative"));
             assert_eq!(speculative.entries.len(), 3);
         } else {
@@ -511,9 +531,11 @@ mod serve_tests {
             "unexpected parser diagnostics: {:?}",
             result.diagnostics
         );
-        if let nsl_ast::stmt::StmtKind::ServeBlock(sb) = &result.module.stmts[0].kind {
-            assert_eq!(sb.sub_blocks.len(), 1);
-            assert_eq!(sb.sub_blocks[0].entries.len(), 1);
+        let arena = &result.module.arena;
+        if let nsl_ast::stmt::StmtKind::ServeBlock(sb) = arena.stmt_kind(result.module.stmts()[0]) {
+            let subs = arena.serve_sub_blocks(sb.sub_blocks);
+            assert_eq!(subs.len(), 1);
+            assert_eq!(subs[0].entries.len(), 1);
             assert_eq!(sb.config.len(), 1, "max_seq after the section");
         } else {
             panic!("Expected ServeBlock");
@@ -549,9 +571,9 @@ mod dataset_tests {
         let result = crate::parse(&tokens, &mut interner);
 
         assert!(result.diagnostics.is_empty(), "unexpected parser diagnostics: {:?}", result.diagnostics);
-        assert_eq!(result.module.stmts.len(), 1);
+        assert_eq!(result.module.stmts().len(), 1);
 
-        if let nsl_ast::stmt::StmtKind::DatasetDef(ds) = &result.module.stmts[0].kind {
+        if let nsl_ast::stmt::StmtKind::DatasetDef(ds) = result.module.arena.stmt_kind(result.module.stmts()[0]) {
             assert_eq!(ds.body.len(), 4);
         } else {
             panic!("Expected DatasetDef");

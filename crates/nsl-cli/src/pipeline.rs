@@ -10,6 +10,7 @@ use nsl_codegen::CodegenError;
 use nsl_errors::{Level, SourceMap};
 use nsl_lexer::Interner;
 
+#[cfg(feature = "experimental-wrga")]
 pub(crate) fn frontend_with_flags(
     file: &PathBuf,
     linear_types: bool,
@@ -26,10 +27,27 @@ pub(crate) fn frontend_with_source_map(
     file: &PathBuf,
     linear_types: bool,
 ) -> (SourceMap, Interner, nsl_parser::ParseResult, nsl_semantic::AnalysisResult) {
+    frontend_with_source_map_formatted(file, linear_types, nsl_errors::OutputFormat::Tty)
+}
+
+pub(crate) fn frontend_with_source_map_formatted(
+    file: &PathBuf,
+    linear_types: bool,
+    format: nsl_errors::OutputFormat,
+) -> (SourceMap, Interner, nsl_parser::ParseResult, nsl_semantic::AnalysisResult) {
     let source = match std::fs::read_to_string(file) {
         Ok(s) => s,
         Err(e) => {
-            nsl_log::nsl_log!(ERROR, "cli", "error: could not read file '{}': {e}", file.display());
+            let msg = format!("could not read file '{}': {e}", file.display());
+            if format == nsl_errors::OutputFormat::Json {
+                println!(
+                    "{{\"ok\":false,\"status\":\"error\",\"file\":{},\"diagnostics\":[{{\"level\":\"error\",\"code\":null,\"rule\":\"cli.io\",\"message\":{},\"spans\":[]}}]}}",
+                    serde_json::to_string(&file.display().to_string()).unwrap_or_default(),
+                    serde_json::to_string(&msg).unwrap_or_default(),
+                );
+            } else {
+                nsl_log::nsl_log!(ERROR, "cli", "error: {msg}");
+            }
             process::exit(1);
         }
     };
@@ -42,34 +60,42 @@ pub(crate) fn frontend_with_source_map(
     // Lex
     let (tokens, lex_errors) = nsl_lexer::tokenize(&source, file_id, &mut interner);
 
-    for diag in &lex_errors {
-        source_map.emit_diagnostic(diag);
-    }
-
     // Parse
     let mut parse_result = nsl_parser::parse(&tokens, &mut interner);
-
-    for diag in &parse_result.diagnostics {
-        source_map.emit_diagnostic(diag);
-    }
 
     // Semantic analysis — thread linear_types so the M38a ownership walker runs.
     let analysis = crate::specialize::analyze_module(&mut parse_result.module, &mut interner, linear_types);
 
-    for diag in &analysis.diagnostics {
-        source_map.emit_diagnostic(diag);
-    }
-
-    let total_errors = lex_errors
+    let all_diags: Vec<&nsl_errors::Diagnostic> = lex_errors
         .iter()
         .chain(parse_result.diagnostics.iter())
         .chain(analysis.diagnostics.iter())
-        .filter(|d| d.level == Level::Error)
-        .count();
+        .collect();
+    let total_errors = all_diags.iter().filter(|d| d.level == Level::Error).count();
 
-    if total_errors > 0 {
-        nsl_log::nsl_log!(ERROR, "cli", "{total_errors} error(s) found");
-        process::exit(1);
+    if format == nsl_errors::OutputFormat::Json {
+        if total_errors > 0 {
+            let diags_json: Vec<String> = all_diags
+                .iter()
+                .map(|d| source_map.format_diagnostic_json(d))
+                .collect();
+            println!(
+                "{{\"ok\":false,\"status\":\"error\",\"file\":{},\"diagnostics\":[{}]}}",
+                serde_json::to_string(&file.display().to_string()).unwrap_or_default(),
+                diags_json.join(","),
+            );
+            process::exit(1);
+        }
+    } else {
+        for diag in &all_diags {
+            source_map.emit_diagnostic_with_format(diag, format);
+        }
+        if total_errors > 0 {
+            if format != nsl_errors::OutputFormat::Compact {
+                nsl_log::nsl_log!(ERROR, "cli", "{total_errors} error(s) found");
+            }
+            process::exit(1);
+        }
     }
 
     (source_map, interner, parse_result, analysis)
@@ -89,14 +115,47 @@ pub(crate) fn exit_on_codegen_error(
     e: &CodegenError,
     context: Option<&str>,
 ) -> ! {
+    exit_on_codegen_error_with_format(source_map, e, context, nsl_errors::OutputFormat::Tty)
+}
+
+pub(crate) fn exit_on_codegen_error_with_format(
+    source_map: &SourceMap,
+    e: &CodegenError,
+    context: Option<&str>,
+    format: nsl_errors::OutputFormat,
+) -> ! {
     let restore = crate::unique_names::restore_text;
+    if format == nsl_errors::OutputFormat::Json {
+        let diag_json = match e.span {
+            Some(span) if source_map.contains_span(span) => {
+                let mut diag = e.to_diagnostic();
+                diag.message = restore(&diag.message);
+                diag.notes.iter_mut().for_each(|n| *n = restore(n));
+                diag.labels.iter_mut().for_each(|l| l.message = restore(&l.message));
+                source_map.format_diagnostic_json(&diag)
+            }
+            _ => {
+                let message = restore(&e.to_string());
+                let full = match context {
+                    Some(ctx) => format!("codegen error {ctx}: {message}"),
+                    None => format!("codegen error: {message}"),
+                };
+                format!(
+                    "{{\"level\":\"error\",\"code\":null,\"rule\":\"codegen\",\"message\":{},\"spans\":[]}}",
+                    serde_json::to_string(&full).unwrap_or_default()
+                )
+            }
+        };
+        println!("{{\"ok\":false,\"status\":\"error\",\"diagnostics\":[{diag_json}]}}");
+        process::exit(1);
+    }
     match e.span {
         Some(span) if source_map.contains_span(span) => {
             let mut diag = e.to_diagnostic();
             diag.message = restore(&diag.message);
             diag.notes.iter_mut().for_each(|n| *n = restore(n));
             diag.labels.iter_mut().for_each(|l| l.message = restore(&l.message));
-            source_map.emit_diagnostic(&diag);
+            source_map.emit_diagnostic_with_format(&diag, format);
         }
         _ => {
             let message = restore(&e.to_string());
@@ -125,6 +184,15 @@ pub(crate) fn module_data_to_wrga_inputs(
     m: &crate::loader::ModuleData,
     ctx: &nsl_codegen::WrgaCheckContext,
 ) -> nsl_codegen::WrgaInputs {
+    #[cfg(not(feature = "experimental-wrga"))]
+    {
+        let _ = m;
+        let mut inputs = nsl_codegen::WrgaInputs::default();
+        nsl_cli::analysis_bridges::apply_wrga_check_overrides(&mut inputs, ctx);
+        return inputs;
+    }
+    #[cfg(feature = "experimental-wrga")]
+    {
     use nsl_codegen::{
         AdapterDecoratorConfig, AdapterKind, FreezeDecoratorConfig, WrgaDecoratorConfig,
         WrgaInputs,
@@ -176,6 +244,7 @@ pub(crate) fn module_data_to_wrga_inputs(
     };
     nsl_cli::analysis_bridges::apply_wrga_check_overrides(&mut inputs, ctx);
     inputs
+    }
 }
 
 /// Bind the program to its `-w` weights file: record the file's absolute
@@ -230,7 +299,9 @@ pub(crate) fn options_for_imported_module(
     base: &nsl_codegen::CompileOptions,
     entry: &crate::loader::ModuleData,
 ) -> nsl_codegen::CompileOptions {
+    #[allow(unused_mut)]
     let mut options = base.clone();
+    #[cfg(feature = "experimental-wrga")]
     if !entry.adapter_configs.is_empty() {
         let adapter =
             module_data_to_wrga_inputs(entry, &nsl_codegen::WrgaCheckContext::default()).adapter;
@@ -240,6 +311,8 @@ pub(crate) fn options_for_imported_module(
             ..Default::default()
         });
     }
+    #[cfg(not(feature = "experimental-wrga"))]
+    let _ = entry;
     options
 }
 
@@ -259,21 +332,28 @@ pub(crate) use nsl_cli::analysis_bridges::{
 
 /// Mirror of `analysis_to_fused_kl_ce_configs` for the multi-file path.
 pub(crate) fn module_data_to_fused_kl_ce_configs(
-    m: &crate::loader::ModuleData,
+    _m: &crate::loader::ModuleData,
 ) -> Vec<nsl_codegen::FusedKlCeDecoratorConfig> {
-    m.fused_kl_ce_configs
-        .iter()
-        .map(|c| nsl_codegen::FusedKlCeDecoratorConfig {
-            enabled: c.enabled,
-            vocab_size: c.vocab_size,
-            student_hidden: c.hidden_size,
-            teacher_hidden: c.teacher_hidden,
-            batch_size: c.batch_size,
-            seq_len: c.seq_len,
-            vocab_tile: c.vocab_tile,
-            distill_block_stmt_id: c.distill_block_stmt_id,
-        })
-        .collect()
+    #[cfg(not(feature = "experimental-cpkd"))]
+    {
+        Vec::new()
+    }
+    #[cfg(feature = "experimental-cpkd")]
+    {
+        _m.fused_kl_ce_configs
+            .iter()
+            .map(|c| nsl_codegen::FusedKlCeDecoratorConfig {
+                enabled: c.enabled,
+                vocab_size: c.vocab_size,
+                student_hidden: c.hidden_size,
+                teacher_hidden: c.teacher_hidden,
+                batch_size: c.batch_size,
+                seq_len: c.seq_len,
+                vocab_tile: c.vocab_tile,
+                distill_block_stmt_id: c.distill_block_stmt_id,
+            })
+            .collect()
+    }
 }
 
 /// Mirror of `analysis_to_pca_user_strategies` for the multi-file path
@@ -317,9 +397,16 @@ pub(crate) fn module_data_to_fused_ce_configs(
 /// Mirror of `analysis_to_csha_configs` for multi-file paths that consume the
 /// entry module's `ModuleData` rather than a single `AnalysisResult`.
 pub(crate) fn module_data_to_csha_configs(
-    m: &crate::loader::ModuleData,
+    _m: &crate::loader::ModuleData,
 ) -> std::collections::HashMap<String, nsl_semantic::csha::CshaConfig> {
-    m.csha_configs.iter().cloned().collect()
+    #[cfg(not(feature = "experimental-csha"))]
+    {
+        std::collections::HashMap::new()
+    }
+    #[cfg(feature = "experimental-csha")]
+    {
+        _m.csha_configs.iter().cloned().collect()
+    }
 }
 
 /// Mirror of `analysis_to_checkpoint_policies` for multi-file paths that
@@ -390,6 +477,7 @@ fn forward_step(x: Tensor<[4, 16], f32>) -> Tensor<[4, 16], f32>:
     /// §6.2). Same regression class as the checkpoint case above:
     /// `ModuleData.csha_configs` was dropped along with checkpoint_policies
     /// in the merge, so per-model @csha overrides silently no-op.
+    #[cfg(feature = "experimental-csha")]
     #[test]
     fn csha_decorator_survives_pipeline_handoff() {
         let src = r#"

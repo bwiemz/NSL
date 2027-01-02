@@ -96,6 +96,11 @@ pub enum TokenKind {
     DotDotEq,   // ..=
 
     Arrow,      // ->
+    FatArrow,   // =>
+
+    // === Operators: Error / Optional ===
+    Question,         // ?
+    QuestionQuestion, // ??
 
     // === Delimiters ===
     LeftParen,
@@ -154,6 +159,9 @@ impl TokenKind {
             DotDot => "..",
             DotDotEq => "..=",
             Arrow => "->",
+            FatArrow => "=>",
+            Question => "?",
+            QuestionQuestion => "??",
             LeftParen => "(",
             RightParen => ")",
             LeftBracket => "[",

@@ -7,6 +7,25 @@ use std::path::PathBuf;
 
 use clap::Parser as ClapParser;
 
+/// Diagnostic/tool output format (`--format=tty|compact|json`).
+#[derive(clap::ValueEnum, Clone, Copy, Debug, PartialEq, Eq, Default)]
+pub(crate) enum CliOutputFormat {
+    #[default]
+    Tty,
+    Compact,
+    Json,
+}
+
+impl From<CliOutputFormat> for nsl_errors::OutputFormat {
+    fn from(f: CliOutputFormat) -> Self {
+        match f {
+            CliOutputFormat::Tty => nsl_errors::OutputFormat::Tty,
+            CliOutputFormat::Compact => nsl_errors::OutputFormat::Compact,
+            CliOutputFormat::Json => nsl_errors::OutputFormat::Json,
+        }
+    }
+}
+
 /// Output format for `--training-report`.
 #[derive(clap::ValueEnum, Clone, Copy, Debug, PartialEq, Eq)]
 pub enum TrainingReportFormat {
@@ -53,6 +72,14 @@ pub(crate) enum Cli {
         /// Filter tests by name substring
         #[arg(long)]
         filter: Option<String>,
+
+        /// Re-run all matching @test functions, bypassing incremental test skipping
+        #[arg(long)]
+        all: bool,
+
+        /// Diagnostic and test summary output format
+        #[arg(long, value_enum, default_value_t = CliOutputFormat::Tty)]
+        format: CliOutputFormat,
     },
 
     /// Export model to ONNX or checkpoint to safetensors
@@ -78,10 +105,85 @@ pub(crate) enum Cli {
         output: PathBuf,
     },
 
-    /// Initialize a new NeuralScript project
+    /// Create a new NeuralScript project
+    New {
+        /// Project name (creates directory)
+        name: String,
+
+        /// Project template (bin, lib, model)
+        #[arg(long, default_value = "bin", value_parser = ["bin", "lib", "model"])]
+        template: String,
+    },
+
+    /// Initialize a new NeuralScript project (alias of `nsl new`)
     Init {
         /// Project name (creates directory)
         name: String,
+    },
+
+    /// Run an NSL benchmark multiple times and report latency statistics
+    Bench {
+        /// Path to the .nsl file
+        file: PathBuf,
+
+        /// Number of timed iterations
+        #[arg(long, default_value_t = 5)]
+        iters: usize,
+
+        /// Number of warmup runs before timing
+        #[arg(long, default_value_t = 1)]
+        warmup: usize,
+
+        /// Compilation target (`cpu` or `cuda`/`sm_*`)
+        #[arg(long, default_value = "cpu", value_parser = parse_target_arg)]
+        target: String,
+
+        /// Output format (tty, compact, json)
+        #[arg(long, value_enum, default_value_t = CliOutputFormat::Tty)]
+        format: CliOutputFormat,
+    },
+
+    /// Read built-in NeuralScript language & idioms guides offline
+    Guide {
+        /// Guide topic (omit or pass `list` to list all topics)
+        topic: Option<String>,
+
+        /// Output format (tty, compact, json)
+        #[arg(long, value_enum, default_value_t = CliOutputFormat::Tty)]
+        format: CliOutputFormat,
+    },
+
+    /// Search typed builtin and standard-library signatures
+    Map {
+        /// Filter by signature/name/glob pattern (e.g. `Tensor -> Tensor`, `*norm*`)
+        #[arg(long)]
+        sig: Option<String>,
+
+        /// Filter by module prefix (e.g. `nsl.nn`)
+        #[arg(long)]
+        module: Option<String>,
+
+        /// Filter by capability effect (e.g. `Fs`, `Io`, `Gpu`)
+        #[arg(long)]
+        effect: Option<String>,
+
+        /// Output format (tty, compact, json)
+        #[arg(long, value_enum, default_value_t = CliOutputFormat::Tty)]
+        format: CliOutputFormat,
+    },
+
+    /// Inspect full documentation and effects for a symbol
+    Show {
+        /// Symbol name (e.g. `cross_entropy`, `RMSNorm`)
+        symbol: Option<String>,
+
+        /// Show docs for the named symbol
+        #[arg(long)]
+        docs: Option<String>,
+
+        /// Output format (tty, compact, json)
+        #[arg(long, value_enum, default_value_t = CliOutputFormat::Tty)]
+        format: CliOutputFormat,
     },
 
     /// Format NeuralScript source files
@@ -182,6 +284,7 @@ pub(crate) enum Cli {
     },
 
     /// Train a BPE tokenizer from source files
+    #[cfg(feature = "tokenizer-onig")]
     Tokenize {
         /// Directories to scan for source files (default: stdlib/ examples/ tests/)
         #[arg(long, num_args = 1..)]
@@ -270,6 +373,10 @@ pub(crate) enum DocCmd {
     /// `stdlib/` with its functions and models, signatures from the parser
     /// and descriptions from `##` doc comments.
     Stdlib,
+    /// Emit `SKILL.md` synthesized from `clap` CLI, builtins, and `stdlib/`.
+    Skill,
+    /// Emit `llms.txt` compact index synthesized from CLI, builtins, and `stdlib/`.
+    Llms,
 }
 
 /// `nsl env` subcommands (roadmap A5: the env-var registry in `nsl-env`).
@@ -491,6 +598,10 @@ pub(crate) struct CheckArgs {
         /// flag's namespace close exists to end.
         #[arg(long)]
         pub(crate) allow_unknown_decorators: bool,
+
+        /// Diagnostic output format (tty, compact, json)
+        #[arg(long, value_enum, default_value_t = CliOutputFormat::Tty)]
+        pub(crate) format: CliOutputFormat,
 }
 
 /// Source-AD is in effect if EITHER `--source-ad` is given explicitly or

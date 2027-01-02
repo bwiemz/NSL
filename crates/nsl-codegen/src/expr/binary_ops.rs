@@ -4,7 +4,8 @@ use cranelift_codegen::ir::{BlockArg, InstBuilder, Value};
 use cranelift_frontend::FunctionBuilder;
 use cranelift_module::Module;
 
-use nsl_ast::expr::{Expr, ExprKind};
+use nsl_ast::arena::ExprId;
+use nsl_ast::expr::ExprKind;
 use nsl_ast::operator::BinOp;
 use nsl_semantic::types::Type;
 
@@ -53,10 +54,10 @@ impl Compiler<'_> {
         &mut self,
         builder: &mut FunctionBuilder,
         state: &mut FuncState,
-        left: &Expr,
+        left: ExprId,
         op: BinOp,
-        right: &Expr,
-        full_expr: &Expr,
+        right: ExprId,
+        full_expr: ExprId,
     ) -> Result<Value, CodegenError> {
         if matches!(op, BinOp::And | BinOp::Or) {
             return self.compile_short_circuit(builder, state, left, op, right);
@@ -65,7 +66,7 @@ impl Compiler<'_> {
         if matches!(op, BinOp::In) {
             let lhs = self.compile_expr(builder, state, left)?;
             let rhs = self.compile_expr(builder, state, right)?;
-            let rhs_type = self.node_type(right.id).clone();
+            let rhs_type = self.node_type(self.arena.expr_id(right)).clone();
             let found = self.compile_membership(builder, lhs, rhs, &rhs_type)?;
             // The test reads both sides and keeps neither.
             self.free_consumed_str(builder, state, left, lhs)?;
@@ -74,8 +75,8 @@ impl Compiler<'_> {
             return Ok(found);
         }
 
-        let left_type = self.node_type(left.id).clone();
-        let right_type = self.node_type(right.id).clone();
+        let left_type = self.node_type(self.arena.expr_id(left)).clone();
+        let right_type = self.node_type(self.arena.expr_id(right)).clone();
         // A tensor read from a dict is lent to `+ - * / @` rather than copied,
         // where the other side cannot be a str (see `compile_operand`).
         let beside = |other: &Type| {
@@ -137,33 +138,20 @@ impl Compiler<'_> {
         // for a field declared `= none`. A condition on the tensor itself
         // reads its one element, so it cannot ask that of a larger one.
         if matches!(op, BinOp::Eq | BinOp::NotEq)
-            && ((matches!(right.kind, ExprKind::NoneLiteral) && left_type.is_tensor())
-                || (matches!(left.kind, ExprKind::NoneLiteral) && right_type.is_tensor()))
+            && ((matches!(self.arena.expr_kind(right), ExprKind::NoneLiteral) && left_type.is_tensor())
+                || (matches!(self.arena.expr_kind(left), ExprKind::NoneLiteral) && right_type.is_tensor()))
         {
             let cc = if matches!(op, BinOp::Eq) { IntCC::Equal } else { IntCC::NotEqual };
             return Ok(builder.ins().icmp(cc, lhs, rhs));
         }
 
-        // Tensor operations
-        // Unknown (indeterminate) types are treated as tensors when:
-        //  - The op is MatMul (@ is tensor-only)
-        //  - The other operand is a tensor
-        //  - Both operands are indeterminate (likely from .to(device) or other runtime returns)
-        // Exception: inside datatype method bodies, indeterminate types are always scalars
-        //   (the semantic checker does not descend into method bodies).
-        // B.2.1 Task 5.5: the LoRA AST rewrite emits synthesized nodes
-        // (e.g. `tensor * f64_literal`) whose NodeIds aren't in the
-        // type-map, so both sides read as Unknown. Without this carve-out,
-        // `both_indeterminate` promotes the f64 literal to "tensor",
-        // which routes the op through `nsl_tensor_mul` (expects two
-        // tensor pointers) and fails verification with an f64 arg mismatch.
         let left_is_float_literal = matches!(
-            &left.kind,
-            nsl_ast::expr::ExprKind::FloatLiteral(_) | nsl_ast::expr::ExprKind::IntLiteral(_)
+            self.arena.expr_kind(left),
+            ExprKind::FloatLiteral(_) | ExprKind::IntLiteral(_)
         );
         let right_is_float_literal = matches!(
-            &right.kind,
-            nsl_ast::expr::ExprKind::FloatLiteral(_) | nsl_ast::expr::ExprKind::IntLiteral(_)
+            self.arena.expr_kind(right),
+            ExprKind::FloatLiteral(_) | ExprKind::IntLiteral(_)
         );
         // A float in hand is a number, whatever the checker could say of it: a
         // tensor is an address. `.item()` of a parameter with no type is one.
@@ -218,7 +206,7 @@ impl Compiler<'_> {
         // `/` on two integers is true division, which the checker types as a
         // float. Only an expression it could not type (a datatype method's
         // body) keeps integer division.
-        let exact_int_div = !is_float_type(self.node_type(full_expr.id));
+        let exact_int_div = !is_float_type(self.node_type(self.arena.expr_id(full_expr)));
         let result = self.compile_scalar_binop(builder, state, op, lhs, rhs, &left_type, exact_int_div)?;
         if op.is_comparison() {
             // A comparison of two strs reads them and keeps neither.
@@ -232,9 +220,9 @@ impl Compiler<'_> {
         &mut self,
         builder: &mut FunctionBuilder,
         state: &mut FuncState,
-        left: &Expr,
+        left: ExprId,
         op: BinOp,
-        right: &Expr,
+        right: ExprId,
     ) -> Result<Value, CodegenError> {
         let lhs = self.compile_condition(builder, state, left)?;
 

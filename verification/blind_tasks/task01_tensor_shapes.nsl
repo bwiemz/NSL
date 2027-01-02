@@ -1,0 +1,15 @@
+fn project(x: Tensor<[2, 4], f32>, w: Tensor<[4, 3], f32>) -> Tensor<[2, 3], f32>:
+    return x @ w
+
+let a = ones([2, 4])
+let w = full([4, 3], 2.0)
+let p = project(a, w)
+assert_close(p, full([2, 3], 8.0), 0.001, 0.001)
+
+let t = p.transpose(0, 1)
+assert_close(t.reshape([6]), full([6], 8.0), 0.001, 0.001)
+
+let r = arange(0.0, 6.0).reshape([2, 3])
+let s = r.slice(1, 0, 2)
+assert_close(s, tensor([[0.0, 1.0], [3.0, 4.0]]), 0.001, 0.001)
+print("TASK01_PASS")

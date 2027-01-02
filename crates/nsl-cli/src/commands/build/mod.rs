@@ -14,7 +14,7 @@
 //! thread-locals. The `pub(crate)` re-exports below keep every existing
 //! `crate::commands::build::<fn>` call site working unchanged.
 
-mod normal;
+pub(crate) mod normal;
 mod options;
 mod reports;
 mod run;

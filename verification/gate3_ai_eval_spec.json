@@ -1,0 +1,88 @@
+{
+  "gate": "gate3_blind_eval",
+  "description": "10 diverse blind NSL language, compiler, runtime, and CLI verification tasks.",
+  "pass_criteria": {
+    "min_pass_count": 10,
+    "total_tasks": 10
+  },
+  "tasks": [
+    {
+      "id": "task01_tensor_shapes",
+      "category": "tensor_shapes",
+      "file": "verification/blind_tasks/task01_tensor_shapes.nsl",
+      "mode": "check_and_run",
+      "expect_exit": 0,
+      "expect_stdout": "TASK01_PASS"
+    },
+    {
+      "id": "task02_shape_errors",
+      "category": "tensor_shapes_negative",
+      "file": "verification/blind_tasks/task02_shape_errors.nsl",
+      "mode": "check_negative",
+      "expect_exit_nonzero": true
+    },
+    {
+      "id": "task03_model_composition",
+      "category": "models",
+      "file": "verification/blind_tasks/task03_model_composition.nsl",
+      "mode": "check_and_run",
+      "expect_exit": 0,
+      "expect_stdout": "TASK03_PASS"
+    },
+    {
+      "id": "task04_autodiff_grad",
+      "category": "autodiff",
+      "file": "verification/blind_tasks/task04_autodiff_grad.nsl",
+      "mode": "check_and_run",
+      "expect_exit": 0,
+      "expect_stdout": "TASK04_PASS"
+    },
+    {
+      "id": "task05_effects_errors",
+      "category": "effects_negative",
+      "file": "verification/blind_tasks/task05_effects_errors.nsl",
+      "mode": "check_negative",
+      "expect_exit_nonzero": true
+    },
+    {
+      "id": "task06_data_loading",
+      "category": "data_loading",
+      "file": "verification/blind_tasks/task06_data_loading.nsl",
+      "mode": "check_and_run",
+      "expect_exit": 0,
+      "expect_stdout": "TASK06_PASS"
+    },
+    {
+      "id": "task07_training_loop",
+      "category": "training_loop",
+      "file": "verification/blind_tasks/task07_training_loop.nsl",
+      "mode": "check_and_run",
+      "expect_exit": 0,
+      "expect_stdout": "TASK07_PASS"
+    },
+    {
+      "id": "task08_modules_imports",
+      "category": "modules",
+      "file": "verification/blind_tasks/task08_modules_imports.nsl",
+      "mode": "check_and_run",
+      "expect_exit": 0,
+      "expect_stdout": "TASK08_PASS"
+    },
+    {
+      "id": "task09_cli_workflow",
+      "category": "cli",
+      "file": "verification/blind_tasks/task09_cli_workflow.nsl",
+      "mode": "cli_suite",
+      "expect_exit": 0,
+      "expect_stdout": "TASK09_PASS"
+    },
+    {
+      "id": "task10_safetensors_linear",
+      "category": "interop_linear_types",
+      "file": "verification/blind_tasks/task10_safetensors_linear.nsl",
+      "mode": "check_linear_and_run",
+      "expect_exit": 0,
+      "expect_stdout": "TASK10_PASS"
+    }
+  ]
+}

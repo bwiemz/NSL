@@ -29,7 +29,7 @@ pub fn nsl_type_to_cl(ty: &Type) -> types::Type {
         Type::Dict(_, _) => types::I64,
         Type::Tuple(_) => types::I64,
         Type::Optional(_) => types::I64,
-        Type::Tensor { .. } | Type::Param { .. } | Type::Buffer { .. } => types::I64,
+        Type::Tensor { .. } => types::I64,
         Type::Void => types::I8, // should not appear as value type
         Type::Unknown | Type::Error => {
             // Warn in ALL builds (not just debug) — Unknown reaching codegen

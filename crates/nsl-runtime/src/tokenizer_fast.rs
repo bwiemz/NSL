@@ -103,6 +103,12 @@ pub struct FastBpeEncoder {
     specials: Vec<Special>,
     /// First-byte dispatch for the added-token scan.
     special_lead: [bool; 256],
+    /// Reverse lookup `token_id -> raw bytes` for pure-Rust `decode`.
+    id_to_bytes: Vec<Vec<u8>>,
+    /// Set of special token ids (skipped when `skip_special_tokens = true`).
+    special_ids: rustc_hash::FxHashSet<u16>,
+    /// Total vocabulary size (learned + added).
+    vocab_size: usize,
 }
 
 /// Read a required boolean-ish JSON field, treating `null` as absent.
@@ -357,7 +363,50 @@ impl FastBpeEncoder {
         // aho-corasick match kind the crate uses.
         specials.sort_by_key(|sp| std::cmp::Reverse(sp.surface.len()));
 
-        Ok(Self { byte_id, pair_merged, specials, special_lead })
+        let mut total_vocab_size = vocab.len();
+        let mut max_all_id = max_id as usize;
+        let mut special_ids = rustc_hash::FxHashSet::default();
+        for sp in &specials {
+            max_all_id = max_all_id.max(sp.id as usize);
+            total_vocab_size = total_vocab_size.max(sp.id as usize + 1);
+            special_ids.insert(sp.id);
+        }
+        let mut id_to_bytes = vec![Vec::new(); max_all_id + 1];
+        for (bytes, id) in by_bytes {
+            id_to_bytes[id as usize] = bytes;
+        }
+        for sp in &specials {
+            id_to_bytes[sp.id as usize] = sp.surface.clone();
+        }
+
+        Ok(Self {
+            byte_id,
+            pair_merged,
+            specials,
+            special_lead,
+            id_to_bytes,
+            special_ids,
+            vocab_size: total_vocab_size,
+        })
+    }
+
+    pub fn vocab_size(&self) -> usize {
+        self.vocab_size
+    }
+
+    pub fn decode(&self, ids: &[u32], skip_special_tokens: bool) -> String {
+        let mut bytes = Vec::with_capacity(ids.len() * 4);
+        for &id in ids {
+            if skip_special_tokens
+                && u16::try_from(id).is_ok_and(|sid| self.special_ids.contains(&sid))
+            {
+                continue;
+            }
+            if let Some(tok_bytes) = self.id_to_bytes.get(id as usize) {
+                bytes.extend_from_slice(tok_bytes);
+            }
+        }
+        String::from_utf8_lossy(&bytes).into_owned()
     }
 
     #[inline]
@@ -635,7 +684,7 @@ impl EncodeCache {
 // Tests
 // ---------------------------------------------------------------------------
 
-#[cfg(test)]
+#[cfg(all(test, feature = "tokenizer-onig"))]
 mod tests {
     use super::*;
 

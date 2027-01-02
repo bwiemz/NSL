@@ -2,11 +2,14 @@
 
 use std::collections::HashMap;
 
+use nsl_ast::arena::AstArena;
 use nsl_ast::decl::{Decorator, ModelDef, ModelMember};
-use nsl_ast::expr::{Arg, Expr, ExprKind};
+use nsl_ast::expr::{Arg, ExprKind};
+use nsl_ast::ExprId;
 use nsl_ast::pattern::PatternKind;
 use nsl_ast::stmt::StmtKind;
 use nsl_ast::types::TypeExprKind;
+use nsl_ast::TypeExprId;
 use nsl_ast::{Module, Symbol};
 
 use crate::cep_oracle::{Activation, ModelSpec, NormType};
@@ -74,12 +77,13 @@ pub struct BindingCtx {
 type Resolve<'a> = &'a dyn Fn(Symbol) -> String;
 
 pub fn resolve_binding(
-    arg: &Expr,
+    arena: &AstArena,
+    arg: ExprId,
     ctx: &BindingCtx,
     resolve: Resolve,
     dim: &str,
 ) -> Result<i64, CepExtractError> {
-    match &arg.kind {
+    match arena.expr_kind(arg) {
         ExprKind::IntLiteral(n) => Ok(*n),
         ExprKind::Ident(sym) => {
             let name = resolve(*sym);
@@ -107,12 +111,13 @@ fn collect_models<'a>(
     module: &'a Module,
     resolve: Resolve,
 ) -> HashMap<String, (&'a ModelDef, &'a [Decorator])> {
+    let arena = &module.arena;
     let mut out = HashMap::new();
-    for stmt in &module.stmts {
-        let (md, decos): (&ModelDef, &[Decorator]) = match &stmt.kind {
+    for &stmt_id in arena.stmts(module.stmts) {
+        let (md, decos): (&ModelDef, &[Decorator]) = match arena.stmt_kind(stmt_id) {
             StmtKind::ModelDef(md) => (md, &[]),
-            StmtKind::Decorated { decorators, stmt } => match &stmt.kind {
-                StmtKind::ModelDef(md) => (md, decorators.as_slice()),
+            StmtKind::Decorated { decorators, stmt } => match arena.stmt_kind(*stmt) {
+                StmtKind::ModelDef(md) => (md, arena.decorators(*decorators)),
                 _ => continue,
             },
             _ => continue,
@@ -125,15 +130,19 @@ fn collect_models<'a>(
 /// Extract `(name, &init.kind)` from a top-level const/let `VarDecl` whose
 /// binding is a single identifier. Returns `None` for destructuring binds or
 /// declarations with no value.
-fn var_decl_name_and_init<'a>(kind: &'a StmtKind, resolve: Resolve) -> Option<(String, &'a ExprKind)> {
+fn var_decl_name_and_init<'a>(
+    arena: &'a AstArena,
+    kind: &'a StmtKind,
+    resolve: Resolve,
+) -> Option<(String, &'a ExprKind)> {
     if let StmtKind::VarDecl { is_const, pattern, value, .. } = kind {
         if !is_const {
             return None;
         }
-        if let PatternKind::Ident(sym) = &pattern.kind
+        if let PatternKind::Ident(sym) = arena.pattern_kind(*pattern)
             && let Some(init_expr) = value
         {
-            return Some((resolve(*sym), &init_expr.kind));
+            return Some((resolve(*sym), arena.expr_kind(*init_expr)));
         }
     }
     None
@@ -141,9 +150,12 @@ fn var_decl_name_and_init<'a>(kind: &'a StmtKind, resolve: Resolve) -> Option<(S
 
 /// Collect top-level `const NAME = <int>` declarations.
 fn collect_int_consts(module: &Module, resolve: Resolve) -> HashMap<String, i64> {
+    let arena = &module.arena;
     let mut consts = HashMap::new();
-    for stmt in &module.stmts {
-        if let Some((name, ExprKind::IntLiteral(n))) = var_decl_name_and_init(&stmt.kind, resolve) {
+    for &stmt_id in arena.stmts(module.stmts) {
+        if let Some((name, ExprKind::IntLiteral(n))) =
+            var_decl_name_and_init(arena, arena.stmt_kind(stmt_id), resolve)
+        {
             consts.insert(name, *n);
         }
     }
@@ -152,30 +164,30 @@ fn collect_int_consts(module: &Module, resolve: Resolve) -> HashMap<String, i64>
 
 /// Read the simple named-type name from a TypeExpr.
 /// `TypeExprKind::Named(Symbol)` is confirmed in crates/nsl-ast/src/types.rs:15.
-fn named_type(ty: &nsl_ast::types::TypeExpr, resolve: Resolve) -> Option<String> {
-    if let TypeExprKind::Named(sym) = &ty.kind {
+fn named_type(arena: &AstArena, ty: TypeExprId, resolve: Resolve) -> Option<String> {
+    if let TypeExprKind::Named(sym) = arena.type_kind(ty) {
         Some(resolve(*sym))
     } else {
         None
     }
 }
 
-fn as_call<'a>(expr: &'a Expr, resolve: Resolve) -> Option<(String, &'a [Arg])> {
-    if let ExprKind::Call { callee, args } = &expr.kind
-        && let ExprKind::Ident(sym) = &callee.kind
+fn as_call<'a>(arena: &'a AstArena, expr: ExprId, resolve: Resolve) -> Option<(String, &'a [Arg])> {
+    if let ExprKind::Call { callee, args } = arena.expr_kind(expr)
+        && let ExprKind::Ident(sym) = arena.expr_kind(*callee)
     {
-        return Some((resolve(*sym), args.as_slice()));
+        return Some((resolve(*sym), arena.args(*args)));
     }
     None
 }
 
 /// Recursively find the first ListLiteral of exactly `rank` integer literals.
-fn first_int_list(expr: &Expr, rank: usize) -> Option<Vec<i64>> {
-    match &expr.kind {
-        ExprKind::ListLiteral(items) if items.len() == rank => {
+fn first_int_list(arena: &AstArena, expr: ExprId, rank: usize) -> Option<Vec<i64>> {
+    match arena.expr_kind(expr) {
+        ExprKind::ListLiteral(items) if items.len as usize == rank => {
             let mut out = Vec::with_capacity(rank);
-            for it in items {
-                if let ExprKind::IntLiteral(n) = &it.kind {
+            for &it in arena.exprs(*items) {
+                if let ExprKind::IntLiteral(n) = arena.expr_kind(it) {
                     out.push(*n);
                 } else {
                     return None;
@@ -184,9 +196,12 @@ fn first_int_list(expr: &Expr, rank: usize) -> Option<Vec<i64>> {
             Some(out)
         }
         ExprKind::BinaryOp { left, right, .. } => {
-            first_int_list(left, rank).or_else(|| first_int_list(right, rank))
+            first_int_list(arena, *left, rank).or_else(|| first_int_list(arena, *right, rank))
         }
-        ExprKind::Call { args, .. } => args.iter().find_map(|a| first_int_list(&a.value, rank)),
+        ExprKind::Call { args, .. } => arena
+            .args(*args)
+            .iter()
+            .find_map(|a| first_int_list(arena, a.value, rank)),
         _ => None,
     }
 }
@@ -220,11 +235,12 @@ fn arg_missing(what: &'static str) -> impl Fn() -> CepExtractError {
 pub(crate) fn find_top_model<'a>(
     module: &'a Module,
     resolve: Resolve,
-) -> Option<(&'a ModelDef, String, i64, &'a Expr)> {
-    for stmt in &module.stmts {
-        let md: &ModelDef = match &stmt.kind {
+) -> Option<(&'a ModelDef, String, i64, ExprId)> {
+    let arena = &module.arena;
+    for &stmt_id in arena.stmts(module.stmts) {
+        let md: &ModelDef = match arena.stmt_kind(stmt_id) {
             StmtKind::ModelDef(md) => md,
-            StmtKind::Decorated { stmt, .. } => match &stmt.kind {
+            StmtKind::Decorated { stmt, .. } => match arena.stmt_kind(*stmt) {
                 StmtKind::ModelDef(md) => md,
                 _ => continue,
             },
@@ -232,18 +248,18 @@ pub(crate) fn find_top_model<'a>(
         };
 
         // Scan fields: collect FixedArray candidates, preferring "blocks".
-        let mut preferred: Option<(String, i64, &Expr)> = None; // field named "blocks"
-        let mut fallback: Option<(String, i64, &Expr)> = None; // first FixedArray field
+        let mut preferred: Option<(String, i64, ExprId)> = None; // field named "blocks"
+        let mut fallback: Option<(String, i64, ExprId)> = None; // first FixedArray field
 
-        for member in &md.members {
+        for member in arena.model_members(md.members) {
             let ModelMember::LayerDecl { name, type_ann, init, .. } = member else {
                 continue;
             };
-            let TypeExprKind::FixedArray { element_type, size } = &type_ann.kind else {
+            let TypeExprKind::FixedArray { element_type, size } = arena.type_kind(*type_ann) else {
                 continue;
             };
             let (Some(elem_name), Some(init_expr)) =
-                (named_type(element_type, resolve), init.as_ref())
+                (named_type(arena, *element_type, resolve), *init)
             else {
                 continue;
             };
@@ -264,6 +280,7 @@ pub(crate) fn find_top_model<'a>(
 }
 
 pub fn extract_model_spec(module: &Module, resolve: Resolve) -> Result<ModelSpec, CepExtractError> {
+    let arena = &module.arena;
     let models = collect_models(module, resolve);
     let consts = collect_int_consts(module, resolve);
 
@@ -285,7 +302,7 @@ pub fn extract_model_spec(module: &Module, resolve: Resolve) -> Result<ModelSpec
     let n_layers = n_layers_i as u32;
 
     // 2. Resolve the block constructor's positional args into a BindingCtx.
-    let (_call_name, block_args) = as_call(block_init, resolve).ok_or_else(|| {
+    let (_call_name, block_args) = as_call(arena, block_init, resolve).ok_or_else(|| {
         CepExtractError::MissingStructure(format!(
             "`blocks` initializer is not a {block_type}(...) call"
         ))
@@ -298,19 +315,22 @@ pub fn extract_model_spec(module: &Module, resolve: Resolve) -> Result<ModelSpec
             //   DecoderBlock(d_model, n_heads, n_kv_heads, head_dim, d_ff, dropout_p, n_layers)
             // Always uses GQAttention (QK-Norm GQA) + SwiGLUFFN + RMSNorm.
             let d_model = resolve_binding(
-                &block_args.first().ok_or_else(arg_missing("DecoderBlock d_model"))?.value,
+                arena,
+                block_args.first().ok_or_else(arg_missing("DecoderBlock d_model"))?.value,
                 &block_arg_ctx,
                 resolve,
                 "d_model",
             )? as u32;
             let n_heads = resolve_binding(
-                &block_args.get(1).ok_or_else(arg_missing("DecoderBlock n_heads"))?.value,
+                arena,
+                block_args.get(1).ok_or_else(arg_missing("DecoderBlock n_heads"))?.value,
                 &block_arg_ctx,
                 resolve,
                 "n_heads",
             )? as u32;
             let n_kv_heads = resolve_binding(
-                &block_args.get(2).ok_or_else(arg_missing("DecoderBlock n_kv_heads"))?.value,
+                arena,
+                block_args.get(2).ok_or_else(arg_missing("DecoderBlock n_kv_heads"))?.value,
                 &block_arg_ctx,
                 resolve,
                 "n_kv_heads",
@@ -319,7 +339,8 @@ pub fn extract_model_spec(module: &Module, resolve: Resolve) -> Result<ModelSpec
                 return Err(CepExtractError::InvalidSpec("n_heads is 0".to_string()));
             }
             let head_dim = resolve_binding(
-                &block_args.get(3).ok_or_else(arg_missing("DecoderBlock head_dim"))?.value,
+                arena,
+                block_args.get(3).ok_or_else(arg_missing("DecoderBlock head_dim"))?.value,
                 &block_arg_ctx,
                 resolve,
                 "head_dim",
@@ -328,7 +349,8 @@ pub fn extract_model_spec(module: &Module, resolve: Resolve) -> Result<ModelSpec
                 return Err(CepExtractError::InvalidSpec("head_dim is 0".to_string()));
             }
             let d_ff = resolve_binding(
-                &block_args.get(4).ok_or_else(arg_missing("DecoderBlock d_ff"))?.value,
+                arena,
+                block_args.get(4).ok_or_else(arg_missing("DecoderBlock d_ff"))?.value,
                 &block_arg_ctx,
                 resolve,
                 "d_ff",
@@ -350,10 +372,11 @@ pub fn extract_model_spec(module: &Module, resolve: Resolve) -> Result<ModelSpec
                 ))
             })?;
             let mut params = HashMap::new();
-            for (i, param) in block_md.params.iter().enumerate() {
+            for (i, param) in arena.params(block_md.params).iter().enumerate() {
                 if let Some(arg) = block_args.get(i)
                     && let Ok(v) = resolve_binding(
-                        &arg.value,
+                        arena,
+                        arg.value,
                         &block_arg_ctx,
                         resolve,
                         "block-param",
@@ -368,13 +391,13 @@ pub fn extract_model_spec(module: &Module, resolve: Resolve) -> Result<ModelSpec
             let mut attn: Option<Vec<Arg>> = None;
             let mut ffn: Option<(String, Vec<Arg>)> = None;
             let mut norm: Option<NormType> = None;
-            for member in &block_md.members {
+            for member in arena.model_members(block_md.members) {
                 let ModelMember::LayerDecl { type_ann, init, .. } = member else {
                     continue;
                 };
-                let tname = named_type(type_ann, resolve);
+                let tname = named_type(arena, *type_ann, resolve);
                 if let Some(init_expr) = init
-                    && let Some((call_name, args)) = as_call(init_expr, resolve)
+                    && let Some((call_name, args)) = as_call(arena, *init_expr, resolve)
                 {
                     if call_name == "GroupedQueryAttention" || call_name == "GQAttention" {
                         attn = Some(args.to_vec());
@@ -388,8 +411,8 @@ pub fn extract_model_spec(module: &Module, resolve: Resolve) -> Result<ModelSpec
             }
 
             let attn_args = attn.ok_or_else(|| {
-                let found = block_md
-                    .members
+                let found = arena
+                    .model_members(block_md.members)
                     .iter()
                     .find_map(|m| {
                         let ModelMember::LayerDecl {
@@ -398,7 +421,7 @@ pub fn extract_model_spec(module: &Module, resolve: Resolve) -> Result<ModelSpec
                         else {
                             return None;
                         };
-                        as_call(init, resolve).map(|(n, _)| n)
+                        as_call(arena, *init, resolve).map(|(n, _)| n)
                     })
                     .unwrap_or_else(|| "no constructor call".to_string());
                 CepExtractError::UnrecognizedAttention {
@@ -408,7 +431,8 @@ pub fn extract_model_spec(module: &Module, resolve: Resolve) -> Result<ModelSpec
             })?;
 
             let d_model = resolve_binding(
-                &attn_args
+                arena,
+                attn_args
                     .first()
                     .ok_or_else(arg_missing("GQA d_model"))?
                     .value,
@@ -417,7 +441,8 @@ pub fn extract_model_spec(module: &Module, resolve: Resolve) -> Result<ModelSpec
                 "d_model",
             )? as u32;
             let n_heads = resolve_binding(
-                &attn_args
+                arena,
+                attn_args
                     .get(1)
                     .ok_or_else(arg_missing("GQA n_heads"))?
                     .value,
@@ -426,7 +451,8 @@ pub fn extract_model_spec(module: &Module, resolve: Resolve) -> Result<ModelSpec
                 "n_heads",
             )? as u32;
             let n_kv_heads = resolve_binding(
-                &attn_args
+                arena,
+                attn_args
                     .get(2)
                     .ok_or_else(arg_missing("GQA n_kv_heads"))?
                     .value,
@@ -438,7 +464,8 @@ pub fn extract_model_spec(module: &Module, resolve: Resolve) -> Result<ModelSpec
                 return Err(CepExtractError::InvalidSpec("n_heads is 0".to_string()));
             }
             let head_dim = resolve_binding(
-                &attn_args
+                arena,
+                attn_args
                     .get(3)
                     .ok_or_else(arg_missing("GQA head_dim"))?
                     .value,
@@ -457,7 +484,8 @@ pub fn extract_model_spec(module: &Module, resolve: Resolve) -> Result<ModelSpec
             })?;
             let activation = ffn_activation(&ffn_type)?;
             let d_ff = resolve_binding(
-                &ffn_args
+                arena,
+                ffn_args
                     .get(1)
                     .ok_or_else(arg_missing("FFN d_ff"))?
                     .value,
@@ -473,7 +501,7 @@ pub fn extract_model_spec(module: &Module, resolve: Resolve) -> Result<ModelSpec
     // 4. Embedding: first 2-int ListLiteral on an Embedding-role field.
     let mut vocab = None;
     let mut embed_field = None;
-    for member in &top_md.members {
+    for member in arena.model_members(top_md.members) {
         let ModelMember::LayerDecl {
             name,
             init: Some(init),
@@ -484,7 +512,7 @@ pub fn extract_model_spec(module: &Module, resolve: Resolve) -> Result<ModelSpec
         };
         if crate::wggo_graph::infer_role(&resolve(*name))
             == crate::wggo_graph::LayerRole::Embedding
-            && let Some(shape) = first_int_list(init, 2)
+            && let Some(shape) = first_int_list(arena, *init, 2)
         {
             vocab = Some(shape[0] as u32);
             embed_field = Some(*name);
@@ -501,14 +529,14 @@ pub fn extract_model_spec(module: &Module, resolve: Resolve) -> Result<ModelSpec
     //    (`x @ self.embed.transpose(0, 1)`) and declare no second matrix. A
     //    separate head shows up as another top-level field shaped
     //    `[d_model, vocab]` or `[vocab, d_model]`; only then is it counted.
-    let tied_lm_head = !top_md.members.iter().any(|member| {
+    let tied_lm_head = !arena.model_members(top_md.members).iter().any(|member| {
         let ModelMember::LayerDecl { name, init: Some(init), .. } = member else {
             return false;
         };
         if Some(*name) == embed_field {
             return false;
         }
-        first_int_list(init, 2).is_some_and(|shape| {
+        first_int_list(arena, *init, 2).is_some_and(|shape| {
             let (a, b) = (shape[0], shape[1]);
             (a == vocab as i64 && b == d_model as i64) || (a == d_model as i64 && b == vocab as i64)
         })
@@ -546,20 +574,23 @@ pub fn extract_model_spec(module: &Module, resolve: Resolve) -> Result<ModelSpec
 /// Collect every `@search(axis, [values])` decorator whose values are integer
 /// literals.
 fn collect_search_axes(module: &Module, resolve: Resolve) -> Vec<(String, Vec<u32>)> {
+    let arena = &module.arena;
     let mut out = Vec::new();
-    for stmt in &module.stmts {
-        let StmtKind::Decorated { decorators, .. } = &stmt.kind else { continue };
-        for deco in decorators {
-            if deco.name.len() != 1 || resolve(deco.name[0]) != "search" {
+    for &stmt_id in arena.stmts(module.stmts) {
+        let StmtKind::Decorated { decorators, .. } = arena.stmt_kind(stmt_id) else { continue };
+        for deco in arena.decorators(*decorators) {
+            let names = arena.symbols(deco.name);
+            if names.len() != 1 || resolve(names[0]) != "search" {
                 continue;
             }
-            let Some(args) = &deco.args else { continue };
+            let Some(args) = deco.args else { continue };
+            let args = arena.args(args);
             let (Some(a0), Some(a1)) = (args.first(), args.get(1)) else { continue };
-            let ExprKind::Ident(axis_sym) = &a0.value.kind else { continue };
-            let ExprKind::ListLiteral(items) = &a1.value.kind else { continue };
+            let ExprKind::Ident(axis_sym) = arena.expr_kind(a0.value) else { continue };
+            let ExprKind::ListLiteral(items) = arena.expr_kind(a1.value) else { continue };
             let mut values = Vec::new();
-            for it in items {
-                if let ExprKind::IntLiteral(n) = &it.kind {
+            for &it in arena.exprs(*items) {
+                if let ExprKind::IntLiteral(n) = arena.expr_kind(it) {
                     values.push(*n as u32);
                 }
             }
@@ -574,21 +605,24 @@ fn collect_search_axes(module: &Module, resolve: Resolve) -> Vec<(String, Vec<u3
 /// Collect every `@search(axis, [values])` decorator whose values are string
 /// literals or identifiers (used for categorical axes like `activation` / `norm`).
 fn collect_search_string_axes(module: &Module, resolve: Resolve) -> Vec<(String, Vec<String>)> {
+    let arena = &module.arena;
     let mut out = Vec::new();
-    for stmt in &module.stmts {
-        let StmtKind::Decorated { decorators, .. } = &stmt.kind else { continue };
-        for deco in decorators {
-            if deco.name.len() != 1 || resolve(deco.name[0]) != "search" {
+    for &stmt_id in arena.stmts(module.stmts) {
+        let StmtKind::Decorated { decorators, .. } = arena.stmt_kind(stmt_id) else { continue };
+        for deco in arena.decorators(*decorators) {
+            let names = arena.symbols(deco.name);
+            if names.len() != 1 || resolve(names[0]) != "search" {
                 continue;
             }
-            let Some(args) = &deco.args else { continue };
+            let Some(args) = deco.args else { continue };
+            let args = arena.args(args);
             let (Some(a0), Some(a1)) = (args.first(), args.get(1)) else { continue };
-            let ExprKind::Ident(axis_sym) = &a0.value.kind else { continue };
-            let ExprKind::ListLiteral(items) = &a1.value.kind else { continue };
+            let ExprKind::Ident(axis_sym) = arena.expr_kind(a0.value) else { continue };
+            let ExprKind::ListLiteral(items) = arena.expr_kind(a1.value) else { continue };
             let mut values = Vec::new();
-            for it in items {
-                match &it.kind {
-                    ExprKind::StringLiteral(s) => values.push(s.clone()),
+            for &it in arena.exprs(*items) {
+                match arena.expr_kind(it) {
+                    ExprKind::StringLiteral(s) => values.push(arena.str(*s).to_owned()),
                     ExprKind::Ident(sym) => values.push(resolve(*sym)),
                     _ => {}
                 }

@@ -5,9 +5,9 @@
 from nsl.nn.losses import mse_loss
 
 model BiasSub:
-    w: Tensor = (arange(16).reshape([4, 4])) * 0.05 - full([4, 4], 0.3)
-    b: Tensor = (arange(4)) * 0.1
-    c: Tensor = ones([4]) * 0.2
+    param w: Tensor = (arange(16).reshape([4, 4])) * 0.05 - full([4, 4], 0.3)
+    param b: Tensor = (arange(4)) * 0.1
+    param c: Tensor = ones([4]) * 0.2
 
     fn forward(self, x: Tensor) -> Tensor:
         return x @ self.w + self.b - self.c

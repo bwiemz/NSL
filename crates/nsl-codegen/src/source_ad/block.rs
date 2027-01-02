@@ -10,13 +10,13 @@
 
 use std::collections::{HashMap, HashSet};
 
-use nsl_ast::expr::{Expr, ExprKind};
+use nsl_ast::expr::ExprKind;
 use nsl_ast::operator::{BinOp, UnaryOp as AstUnaryOp};
-use nsl_ast::stmt::{Stmt, StmtKind};
-use nsl_ast::Symbol;
+use nsl_ast::stmt::StmtKind;
+use nsl_ast::{AstArena, ExprId, StmtId, Symbol};
 use nsl_semantic::types::Type;
 
-use super::{InlineFrame, WengertExtractor};
+use super::{ArenaCtx, InlineFrame, WengertExtractor};
 use crate::compiler::ModuleConst;
 use crate::wengert::{PrimalOp, VarId, WengertOp, WengertType};
 
@@ -73,6 +73,7 @@ impl LeafKind {
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum FieldLeaf {
     Tensor,
+    Buffer,
     Float,
     /// A pointer-sized value that is not a tensor: an `int`, a list, a `str`.
     Int,
@@ -124,7 +125,7 @@ impl WengertExtractor<'_> {
             LeafKind::Tensor | LeafKind::Dict | LeafKind::Narrow(_) | LeafKind::Opaque(_) => None,
         };
         if let Some(ty) = ty {
-            self.list.var_types.insert(leaf, ty);
+            self.list.set_var_type(leaf, ty);
         }
         if let Some(block) = &mut self.block {
             block.outer.insert(sym, Outer { leaf, kind, read: false });
@@ -154,8 +155,14 @@ impl WengertExtractor<'_> {
     /// outside the block gets its type here: a `for`, a `match` or a parameter
     /// rebinds a name without codegen recording a type, so what it recorded
     /// may be an earlier binding's. The checker types this use of the name.
-    pub(super) fn read_binding(&mut self, sym: Symbol, var: VarId, expr: &Expr) -> Option<VarId> {
-        let checked = self.type_map.and_then(|types| types.get(&expr.id)).and_then(LeafKind::of_type);
+    pub(super) fn read_binding(
+        &mut self,
+        arena: super::ArenaCtx<'_>,
+        sym: Symbol,
+        var: VarId,
+        expr: ExprId,
+    ) -> Option<VarId> {
+        let checked = self.root_expr_type(arena, expr).and_then(LeafKind::of_type);
         let Some(outer) = self.block.as_mut().and_then(|b| b.outer.get_mut(&sym)) else {
             return Some(var);
         };
@@ -181,7 +188,7 @@ impl WengertExtractor<'_> {
                 return None;
             }
         };
-        self.list.var_types.insert(var, ty);
+        self.list.set_var_type(var, ty);
         Some(var)
     }
 
@@ -252,7 +259,7 @@ impl WengertExtractor<'_> {
         };
         let result = self.alloc_var();
         self.push_op(WengertOp {
-            id: self.list.ops.len() as u32,
+            id: self.list.len() as u32,
             result,
             op: PrimalOp::Constant(value),
             inputs: vec![],
@@ -260,7 +267,7 @@ impl WengertExtractor<'_> {
             checkpointed: false,
         });
         if let Some(ty) = ty {
-            self.list.var_types.insert(result, ty);
+            self.list.set_var_type(result, ty);
         }
         Some(result)
     }
@@ -269,9 +276,10 @@ impl WengertExtractor<'_> {
     /// is not a tensor's. `Err` refuses the block.
     pub(super) fn field_leaf_type(
         &mut self,
+        arena: super::ArenaCtx<'_>,
         model: Option<&str>,
         field: &str,
-        expr: &Expr,
+        expr: ExprId,
     ) -> Result<Option<WengertType>, ()> {
         if !self.is_block() {
             return Ok(None);
@@ -280,7 +288,7 @@ impl WengertExtractor<'_> {
         match leaf {
             Some(FieldLeaf::Float) => Ok(Some(WengertType::Scalar)),
             Some(FieldLeaf::Int) => Ok(Some(
-                match self.type_map.and_then(|types| types.get(&expr.id)) {
+                match self.root_expr_type(arena, expr) {
                     Some(Type::List(_)) => WengertType::List,
                     _ => WengertType::Integer,
                 },
@@ -289,19 +297,26 @@ impl WengertExtractor<'_> {
                 self.refuse(format!("it reads the field `.{field}`, {what}"));
                 Err(())
             }
-            Some(FieldLeaf::Tensor) | None => Ok(None),
+            Some(FieldLeaf::Tensor | FieldLeaf::Buffer) | None => Ok(None),
         }
     }
 
     /// Whether `object.field` may be read out of a dict at run time: `object`
     /// is one, and what it holds under `field` is not known to be a number.
-    pub(super) fn may_read_key(&mut self, object: &Expr, expr: &Expr, field: &str) -> bool {
-        let Some(block) = &self.block else {
+    pub(super) fn may_read_key(
+        &mut self,
+        arena: super::ArenaCtx<'_>,
+        object: ExprId,
+        expr: ExprId,
+        field: &str,
+    ) -> bool {
+        let Some(step_param_sym) = self.block.as_ref().map(|b| b.step_param) else {
             return true;
         };
-        let step_param = matches!(&object.kind, ExprKind::Ident(sym) if block.step_param == Some(*sym));
+        let step_param =
+            matches!(arena.cur.expr_kind(object), ExprKind::Ident(sym) if step_param_sym == Some(*sym));
         let dict = matches!(
-            self.type_map.and_then(|types| types.get(&object.id)).map(unborrowed),
+            self.root_expr_type(arena, object).map(unborrowed),
             Some(Type::Dict(..))
         );
         if !step_param && !dict {
@@ -309,7 +324,7 @@ impl WengertExtractor<'_> {
         }
         // A number of any width: `dict_get` of an `f32` handed the graph the
         // slot's bits for a tensor.
-        let number = self.type_map.and_then(|types| types.get(&expr.id)).map(unborrowed).is_some_and(|ty| {
+        let number = self.root_expr_type(arena, expr).map(unborrowed).is_some_and(|ty| {
             crate::types::is_int_type(ty)
                 || crate::types::is_float_type(ty)
                 || matches!(ty, Type::Str | Type::List(_) | Type::Tuple(_))
@@ -324,8 +339,8 @@ impl WengertExtractor<'_> {
     /// a number out of. An element of anything else is not one: a tensor
     /// list's is a tensor, a tuple and a dict are not lists at all.
     pub(super) fn holds_int_list(&self, var: VarId) -> bool {
-        match self.list.ops.iter().rev().find(|op| op.result == var) {
-            Some(op) => match &op.op {
+        match self.list.find_producer(var) {
+            Some(op) => match op.op {
                 PrimalOp::Passthrough(name)
                     if name == "shape"
                         || name.starts_with(crate::lm_head_inference::CONST_SHAPE_PREFIX) =>
@@ -335,8 +350,8 @@ impl WengertExtractor<'_> {
                 PrimalOp::Passthrough(name) if name == "list" => op
                     .inputs
                     .iter()
-                    .all(|v| self.list.var_types.get(v) == Some(&WengertType::Integer)),
-                _ => self.list.var_types.get(&var) == Some(&WengertType::List),
+                    .all(|&v| self.list.var_type(v) == Some(WengertType::Integer)),
+                _ => self.list.var_type(var) == Some(WengertType::List),
             },
             None => false,
         }
@@ -344,8 +359,8 @@ impl WengertExtractor<'_> {
 
     /// Whether `x |> right` multiplies by a weight of the model whose method
     /// is being extracted, the one meaning of `|>` the graph has.
-    pub(super) fn pipes_into_weight(&self, right: &Expr) -> bool {
-        let ExprKind::Ident(sym) = &right.kind else {
+    pub(super) fn pipes_into_weight(&self, arena: &AstArena, right: ExprId) -> bool {
+        let ExprKind::Ident(sym) = arena.expr_kind(right) else {
             return false;
         };
         !self.symbol_to_var.contains_key(sym)
@@ -355,30 +370,32 @@ impl WengertExtractor<'_> {
                 .and_then(|context| self.context_to_model_type.get(context))
                 .and_then(|model| self.field_leaves.get(model))
                 .and_then(|fields| fields.get(&self.name_of(*sym)))
-                == Some(&FieldLeaf::Tensor)
+                .is_some_and(|leaf| matches!(leaf, FieldLeaf::Tensor | FieldLeaf::Buffer))
     }
 
     /// Whether `var` is a literal, or a name bound to one.
     pub(super) fn is_constant(&self, var: VarId) -> bool {
-        self.list.ops.iter().any(|op| op.result == var && matches!(op.op, PrimalOp::Constant(_)))
+        self.list
+            .find_producer(var)
+            .is_some_and(|op| matches!(op.op, PrimalOp::Constant(_)))
     }
 
     /// The value of a condition that is fixed at compile time: literals, the
     /// constants a parameter or local was bound to, and `not`, `and`, `or` and
     /// comparisons of them. Adds nothing to the graph.
-    pub(super) fn static_value(&self, expr: &Expr) -> Option<f64> {
+    pub(super) fn static_value(&self, arena: &AstArena, expr: ExprId) -> Option<f64> {
         let truth = |holds: bool| Some(if holds { 1.0 } else { 0.0 });
-        match &expr.kind {
+        match arena.expr_kind(expr) {
             ExprKind::IntLiteral(v) => Some(*v as f64),
             ExprKind::FloatLiteral(v) => Some(*v),
             ExprKind::BoolLiteral(v) => truth(*v),
-            ExprKind::Paren(inner) => self.static_value(inner),
-            ExprKind::UnaryOp { op: AstUnaryOp::Neg, operand } => Some(-self.static_value(operand)?),
+            ExprKind::Paren(inner) => self.static_value(arena, *inner),
+            ExprKind::UnaryOp { op: AstUnaryOp::Neg, operand } => Some(-self.static_value(arena, *operand)?),
             ExprKind::UnaryOp { op: AstUnaryOp::Not, operand } => {
-                truth(self.static_value(operand)? == 0.0)
+                truth(self.static_value(arena, *operand)? == 0.0)
             }
             ExprKind::BinaryOp { left, op, right } => {
-                let (l, r) = (self.static_value(left)?, self.static_value(right)?);
+                let (l, r) = (self.static_value(arena, *left)?, self.static_value(arena, *right)?);
                 match op {
                     BinOp::Eq => truth(l == r),
                     BinOp::NotEq => truth(l != r),
@@ -392,7 +409,7 @@ impl WengertExtractor<'_> {
                 }
             }
             ExprKind::Ident(sym) => match self.symbol_to_var.get(sym) {
-                Some(&var) => match self.list.ops.iter().rev().find(|op| op.result == var)?.op {
+                Some(&var) => match *self.list.find_producer(var)?.op {
                     PrimalOp::Constant(v) => Some(v),
                     _ => None,
                 },
@@ -412,20 +429,21 @@ impl WengertExtractor<'_> {
 
     /// A grad block's loss, the value of its last expression; `None` leaves
     /// the block to the tape.
-    pub fn extract_block_value(&mut self, stmts: &[Stmt]) -> Option<VarId> {
-        let (last, before) = stmts.split_last()?;
-        let StmtKind::Expr(expr) = &last.kind else {
+    pub fn extract_block_value(&mut self, arena: &AstArena, stmts: &[StmtId]) -> Option<VarId> {
+        let (&last, before) = stmts.split_last()?;
+        let StmtKind::Expr(expr) = *arena.stmt_kind(last) else {
             return None;
         };
-        if !self.extract_stmts(before) {
+        let ctx = ArenaCtx::root_only(arena);
+        if !self.extract_stmts_ctx(ctx, before) {
             return None;
         }
-        let value = self.extract_expr(expr).filter(|_| !self.refused_f64);
+        let value = self.extract_expr_ctx(ctx, expr).filter(|_| !self.refused_f64);
         let Some(value) = value else {
             self.is_static = false;
             return None;
         };
-        if self.list.var_types.get(&value) != Some(&WengertType::Tensor) {
+        if self.list.var_type(value) != Some(WengertType::Tensor) {
             self.refuse("its loss is not a tensor".to_string());
             return None;
         }
@@ -442,12 +460,12 @@ impl WengertExtractor<'_> {
     /// operations, not the source, so a number that reaches one through
     /// parentheses, a `let` or an inlined function's parameter counts.
     pub fn validate_block(&mut self) -> bool {
-        let misplaced = self.list.ops.iter().any(|op| {
-            op.inputs.iter().enumerate().any(|(i, var)| match self.list.var_types.get(var) {
+        let misplaced = self.list.iter().any(|op| {
+            op.inputs.iter().enumerate().any(|(i, &var)| match self.list.var_type(var) {
                 Some(WengertType::Scalar | WengertType::Integer) => {
-                    !reads_number(op, i) && (takes_tensor(op, i) || !self.is_constant(*var))
+                    !reads_number(op.op, i) && (takes_tensor(op.op, i) || !self.is_constant(var))
                 }
-                Some(WengertType::List) => !may_be_list(op, i),
+                Some(WengertType::List) => !may_be_list(op.op, i),
                 Some(WengertType::Tensor) | None => false,
             })
         });
@@ -468,9 +486,9 @@ impl WengertExtractor<'_> {
     fn tensor_made_number_is_read_raw(&self) -> bool {
         use PrimalOp as P;
         let mut made: HashSet<VarId> = HashSet::new();
-        for op in &self.list.ops {
-            let raw: &[VarId] = match &op.op {
-                P::Passthrough(name) if name == "list" => &op.inputs,
+        for op in self.list.iter() {
+            let raw: &[VarId] = match op.op {
+                P::Passthrough(name) if name == "list" => op.inputs,
                 P::Passthrough(name)
                     if matches!(
                         name.as_str(),
@@ -490,18 +508,18 @@ impl WengertExtractor<'_> {
             // A `Select`'s condition may be a tensor; what it picks decides.
             let operands = match op.op {
                 P::Select => op.inputs.get(1..).unwrap_or_default(),
-                _ => &op.inputs,
+                _ => op.inputs,
             };
-            let number = |var: &VarId| {
-                made.contains(var)
+            let number = |&var: &VarId| {
+                made.contains(&var)
                     || matches!(
-                        self.list.var_types.get(var),
+                        self.list.var_type(var),
                         Some(WengertType::Scalar | WengertType::Integer)
                     )
             };
             if !operands.is_empty()
                 && operands.iter().all(number)
-                && self.list.var_types.get(&op.result) == Some(&WengertType::Tensor)
+                && self.list.var_type(op.result) == Some(WengertType::Tensor)
             {
                 made.insert(op.result);
             }
@@ -513,14 +531,13 @@ impl WengertExtractor<'_> {
     /// the tensor a grad block differentiates, under another name.
     pub fn tensor_leaves(&self) -> Vec<VarId> {
         self.list
-            .ops
             .iter()
-            .filter(|op| match &op.op {
+            .filter(|op| match op.op {
                 PrimalOp::Input(_) | PrimalOp::Param(_) => true,
                 PrimalOp::Passthrough(name) => name.starts_with("dict_get:"),
                 _ => false,
             })
-            .filter(|op| self.list.var_types.get(&op.result) == Some(&WengertType::Tensor))
+            .filter(|op| self.list.var_type(op.result) == Some(WengertType::Tensor))
             .map(|op| op.result)
             .collect()
     }
@@ -528,9 +545,9 @@ impl WengertExtractor<'_> {
 
 /// Whether the lowering of `op` makes a tensor of a number at input `i`, or
 /// reads it as a number.
-fn reads_number(op: &WengertOp, i: usize) -> bool {
+fn reads_number(op: &PrimalOp, i: usize) -> bool {
     use PrimalOp as P;
-    match &op.op {
+    match op {
         P::Relu | P::Sigmoid | P::Tanh | P::Gelu | P::Silu | P::Exp | P::Log | P::Sqrt | P::Abs
         | P::Neg | P::Add | P::Sub | P::Mul | P::Div | P::Select | P::Condition(_) => true,
         // The eps.
@@ -550,9 +567,9 @@ fn reads_number(op: &WengertOp, i: usize) -> bool {
 }
 
 /// Whether input `i` of `op` is a tensor the lowering passes on as a handle.
-fn takes_tensor(op: &WengertOp, i: usize) -> bool {
+fn takes_tensor(op: &PrimalOp, i: usize) -> bool {
     use PrimalOp as P;
-    match &op.op {
+    match op {
         P::Matmul | P::Concat { .. } | P::MSELoss | P::L1Loss => true,
         // A clamp's bounds are on the op; only its first input is a tensor.
         P::Clamp { .. } | P::Sum { .. } | P::Mean { .. } | P::Softmax { .. } | P::LogSoftmax { .. }
@@ -571,8 +588,8 @@ fn takes_tensor(op: &WengertOp, i: usize) -> bool {
 }
 
 /// Whether input `i` of `op` is read as a list of numbers.
-fn may_be_list(op: &WengertOp, i: usize) -> bool {
-    match &op.op {
+fn may_be_list(op: &PrimalOp, i: usize) -> bool {
+    match op {
         PrimalOp::Passthrough(name) => match name.as_str() {
             "list" => true,
             "zeros" | "ones" | "full" | "randn" | "subscript" => i == 0,

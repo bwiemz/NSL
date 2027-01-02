@@ -21,7 +21,7 @@ use serde::Serialize;
 
 use crate::error::CodegenError;
 use crate::pass_trace::{DeclineReason, PassDisposition};
-use crate::wengert::WengertList;
+use crate::wengert::WengertTape;
 use crate::wggo_apply::{apply, AppliedPlan};
 use crate::wggo_conflicts::{greedy_resolve, LayerDecisions, Resolution};
 use crate::pca_detect::DatasetPackingConfig;
@@ -84,7 +84,7 @@ impl WggoMode {
 pub struct WggoInput<'a> {
     pub mode: WggoMode,
     pub target: &'a str,
-    pub wengert: &'a WengertList,
+    pub wengert: &'a WengertTape,
     /// The shape of every layer of the model being compiled, parallel to
     /// the layer graph of `wengert` ([`crate::wggo_model_shape::derive`]).
     /// When `Some`, each layer's cost table, head count, key/value grouping
@@ -1331,7 +1331,7 @@ pub const NOMINAL_LAYER_SHAPE: LayerShape = LayerShape {
 ///              Returns `None` if the string is invalid.
 /// * `world_size` — number of devices (drives the `ClusterSpec`).
 pub fn run_on_wengert(
-    wengert: &WengertList,
+    wengert: &WengertTape,
     target: &str,
     mode_str: &str,
     world_size: usize,
@@ -1412,7 +1412,7 @@ fn plan_dependent_flags(opts: &crate::WggoOptions) -> Vec<&'static str> {
 /// compile failure.
 #[allow(clippy::too_many_arguments)]
 pub fn run_on_wengert_with_weights(
-    wengert: &WengertList,
+    wengert: &WengertTape,
     target: &str,
     mode_str: &str,
     world_size: usize,
@@ -1692,7 +1692,7 @@ pub fn run_on_wengert_with_weights(
 /// acceptable for a selection that is made FROM the weights, so a load
 /// failure here is a hard error).
 fn resolve_forced_prune(
-    wengert: &WengertList,
+    wengert: &WengertTape,
     opts: &crate::WggoOptions,
     loaded: Option<&crate::wggo_weight_analysis_nslweights::NslWeightsCheckpoint>,
     weights_path: Option<&std::path::Path>,
@@ -1809,7 +1809,6 @@ mod tests {
     use crate::gpu_specs::{default_gpu, find_gpu};
     use crate::wengert::{PrimalOp, WengertOp};
     use crate::wggo_model_shape::fixtures::{geometry, transformer, Dims};
-    use std::collections::HashMap;
 
     fn op(id: u32, result: u32, o: PrimalOp, inputs: Vec<u32>) -> WengertOp {
         WengertOp {
@@ -1822,7 +1821,7 @@ mod tests {
         }
     }
 
-    fn two_block_wengert() -> WengertList {
+    fn two_block_wengert() -> WengertTape {
         let ops = vec![
             op(0, 0, PrimalOp::Input("x".into()), vec![]),
             op(1, 1, PrimalOp::Param("blocks.0.attn.wq".into()), vec![]),
@@ -1830,15 +1829,10 @@ mod tests {
             op(3, 3, PrimalOp::Param("blocks.1.attn.wq".into()), vec![]),
             op(4, 4, PrimalOp::Matmul, vec![3, 2]),
         ];
-        WengertList {
-            ops,
-            output: 4,
-            var_names: HashMap::new(),
-            var_types: HashMap::new(),
-        }
+        WengertTape::from_ops(ops, 4)
     }
 
-    fn toy_input<'a>(w: &'a WengertList) -> WggoInput<'a> {
+    fn toy_input<'a>(w: &'a WengertTape) -> WggoInput<'a> {
         WggoInput {
             mode: WggoMode::Full,
             target: "H100",
@@ -1861,7 +1855,7 @@ mod tests {
 
     /// A [`WggoInput`] for a fixture transformer, planned from its own
     /// shapes, with no budget.
-    fn model_input<'a>(w: &'a WengertList, model: ModelGeometry) -> WggoInput<'a> {
+    fn model_input<'a>(w: &'a WengertTape, model: ModelGeometry) -> WggoInput<'a> {
         WggoInput {
             model: Some(model),
             cluster: ClusterSpec {

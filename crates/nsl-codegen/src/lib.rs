@@ -74,6 +74,7 @@ pub mod ew_chain_ptx;
 pub mod expr;
 pub mod ffi_ownership;
 pub mod func;
+pub mod incremental;
 pub mod linker;
 mod owned_locals;
 pub mod ownership;
@@ -81,17 +82,33 @@ pub mod ownership_expr;
 pub mod standalone;
 pub mod stdlib_loader;
 pub mod iteration;
+mod kir_helpers;
+#[cfg(not(all(
+    feature = "experimental-wggo",
+    feature = "experimental-wrga",
+    feature = "experimental-cep",
+    feature = "experimental-cfie",
+    feature = "experimental-csha",
+    feature = "experimental-cpdt",
+    feature = "experimental-cpkd",
+    feature = "experimental-fase",
+)))]
+mod experimental_stubs;
 pub mod stmt;
 pub mod stmt_admission;
 pub mod stmt_assign;
 pub mod stmt_control;
+#[cfg(feature = "experimental-cpkd")]
 pub mod stmt_distill;
 pub mod stmt_grad;
 pub mod stmt_inspect;
 pub mod stmt_pass_bridges;
 pub mod stmt_quant;
 pub mod stmt_csla;
+#[cfg(feature = "experimental-fase")]
 pub mod stmt_fase;
+#[cfg(not(feature = "experimental-fase"))]
+pub use experimental_stubs::stmt_fase;
 pub mod stmt_train;
 pub mod types;
 pub mod use_count;
@@ -125,35 +142,85 @@ pub mod tied_embed_fusion;
 pub mod lce_grad_in_forward;
 
 // --- Quantization & precision --------------------------------------------
+#[cfg(feature = "experimental-csha")]
 pub mod pca_activation;
+#[cfg(not(feature = "experimental-csha"))]
+pub use experimental_stubs::pca_activation;
+#[cfg(feature = "experimental-csha")]
 pub mod pca_detect;
+#[cfg(not(feature = "experimental-csha"))]
+pub use experimental_stubs::pca_detect;
+#[cfg(feature = "experimental-csha")]
 pub mod pca_per_doc;
+#[cfg(not(feature = "experimental-csha"))]
+pub use experimental_stubs::pca_per_doc;
+#[cfg(feature = "experimental-csha")]
 pub mod pca_rope;
+#[cfg(not(feature = "experimental-csha"))]
+pub use experimental_stubs::pca_rope;
+#[cfg(feature = "experimental-csha")]
 pub mod pca_segment;
+#[cfg(not(feature = "experimental-csha"))]
+pub use experimental_stubs::pca_segment;
+#[cfg(feature = "experimental-csha")]
 pub mod pca_tier_b;
+#[cfg(not(feature = "experimental-csha"))]
+pub use experimental_stubs::pca_tier_b;
+#[cfg(feature = "experimental-csha")]
 pub mod pca_tile_config;
+#[cfg(feature = "experimental-csha")]
 pub mod pca_tilerange;
+#[cfg(not(feature = "experimental-csha"))]
+pub use experimental_stubs::pca_tilerange;
 pub mod weight_aware;
 mod weight_bind;
 
 // --- Distributed & parallelism -------------------------------------------
+#[cfg(feature = "experimental-cpdt")]
 pub mod context_parallel;
+#[cfg(not(feature = "experimental-cpdt"))]
+pub use experimental_stubs::context_parallel;
+#[cfg(feature = "experimental-cpdt")]
 pub mod cpdt;
+#[cfg(not(feature = "experimental-cpdt"))]
+pub use experimental_stubs::cpdt;
+#[cfg(feature = "experimental-cpdt")]
 pub mod cpdt_comm;
+#[cfg(feature = "experimental-cpdt")]
 pub mod cpdt_decorator;
+#[cfg(feature = "experimental-cpdt")]
 pub mod cpdt_expert;
+#[cfg(feature = "experimental-cpdt")]
 pub mod cpdt_expert_prune;
+#[cfg(feature = "experimental-cpdt")]
 pub mod cpdt_joint;
+#[cfg(feature = "experimental-cpdt")]
 pub mod cpdt_moe_capacity;
+#[cfg(feature = "experimental-cpdt")]
 pub mod cpdt_optim;
+#[cfg(not(feature = "experimental-cpdt"))]
+pub use experimental_stubs::cpdt_optim;
+#[cfg(feature = "experimental-cpdt")]
 pub mod cpdt_precision_exec;
+#[cfg(feature = "experimental-cpdt")]
 pub mod cpdt_sensitivity;
+#[cfg(feature = "experimental-cpdt")]
 pub mod cpdt_tier_apply;
+#[cfg(feature = "experimental-cpdt")]
 pub mod cpdt_zero;
+#[cfg(not(feature = "experimental-cpdt"))]
+pub use experimental_stubs::cpdt_zero;
+#[cfg(feature = "experimental-cpdt")]
 pub mod moe;
+#[cfg(not(feature = "experimental-cpdt"))]
+pub use experimental_stubs::moe;
+#[cfg(feature = "experimental-cpdt")]
 pub mod moe_hf_pack;
 pub mod param_roles;
+#[cfg(feature = "experimental-cpdt")]
 pub mod pipeline;
+#[cfg(not(feature = "experimental-cpdt"))]
+pub use experimental_stubs::pipeline;
 
 // --- Cost model, fusion & analysis ---------------------------------------
 pub mod autotune;
@@ -181,79 +248,186 @@ pub mod pass_registry;
 /// Item 2 step 1: records which registered passes actually ran, in order.
 pub mod pass_trace;
 pub mod profiling;
+#[cfg(feature = "experimental-cfie")]
 pub mod serve;
+#[cfg(not(feature = "experimental-cfie"))]
+pub use experimental_stubs::serve;
 
 // --- Experimental research subsystems ------------------------------------
 // These are NOT part of the stable API. See the `experimental` facade.
+#[cfg(feature = "experimental-cep")]
 pub mod cep;
+#[cfg(feature = "experimental-cep")]
 pub mod cep_extract;
+#[cfg(feature = "experimental-cep")]
 pub mod cep_importance;
+#[cfg(feature = "experimental-cep")]
 pub mod cep_oracle;
+#[cfg(feature = "experimental-cep")]
 pub mod cep_rewrite;
+#[cfg(feature = "experimental-cep")]
 pub mod cep_search;
+#[cfg(feature = "experimental-cep")]
 pub mod cep_emit_source;
+#[cfg(feature = "experimental-cep")]
 pub mod cep_slice;
+#[cfg(feature = "experimental-cep")]
 pub mod cep_weights;
+#[cfg(feature = "experimental-cfie")]
 pub mod cfie;
+#[cfg(not(feature = "experimental-cfie"))]
+pub use experimental_stubs::cfie;
+#[cfg(feature = "experimental-cfie")]
 pub mod cfie_decode_attention;
+#[cfg(feature = "experimental-cfie")]
 pub mod cfie_fused_sample;
+#[cfg(feature = "experimental-cfie")]
 pub mod cfie_kv_plan;
+#[cfg(feature = "experimental-cfie")]
 pub mod cfie_kv_quant;
+#[cfg(feature = "experimental-cfie")]
 pub mod cfie_persistent;
+#[cfg(not(feature = "experimental-cfie"))]
+pub use experimental_stubs::cfie_persistent;
+#[cfg(feature = "experimental-cfie")]
 pub mod cfie_persistent_ptx;
+#[cfg(feature = "experimental-cfie")]
 pub mod cfie_sample_ptx;
+#[cfg(feature = "experimental-cfie")]
 pub mod cfie_serve;
+#[cfg(feature = "experimental-cfie")]
 pub mod cfie_spec_sampler_ptx;
+#[cfg(feature = "experimental-cfie")]
 pub mod cfie_speculative;
+#[cfg(feature = "experimental-cpkd")]
 pub mod cpkd;
+#[cfg(not(feature = "experimental-cpkd"))]
+pub use experimental_stubs::cpkd;
+#[cfg(feature = "experimental-cpkd")]
 pub mod cpkd_fused_loss;
+#[cfg(not(feature = "experimental-cpkd"))]
+pub use experimental_stubs::cpkd_fused_loss;
+#[cfg(feature = "experimental-cpkd")]
 pub mod cpkd_student;
+#[cfg(feature = "experimental-csha")]
 pub mod csha;
+#[cfg(feature = "experimental-csha")]
 pub mod csha_apply;
+#[cfg(not(feature = "experimental-csha"))]
+pub use experimental_stubs::csha_apply;
+#[cfg(feature = "experimental-csha")]
 pub mod csha_boundary;
+#[cfg(not(feature = "experimental-csha"))]
+pub use experimental_stubs::csha_boundary;
+#[cfg(feature = "experimental-csha")]
 pub mod csha_patterns;
+#[cfg(feature = "experimental-csha")]
 pub mod csha_pipeline;
+#[cfg(feature = "experimental-csha")]
 pub mod csha_specialize;
+#[cfg(feature = "experimental-fase")]
 pub mod fase;
+#[cfg(not(feature = "experimental-fase"))]
+pub use experimental_stubs::fase;
+#[cfg(feature = "experimental-fase")]
 pub mod fase_codegen_table;
+#[cfg(feature = "experimental-fase")]
 pub mod fase_optimizer;
+#[cfg(feature = "experimental-cfie")]
 pub mod speculative;
+#[cfg(not(feature = "experimental-cfie"))]
+pub use experimental_stubs::speculative;
+#[cfg(feature = "experimental-wggo")]
 pub mod wggo;
+#[cfg(not(feature = "experimental-wggo"))]
+pub use experimental_stubs::wggo;
+#[cfg(feature = "experimental-wggo")]
 pub mod wggo_apply;
+#[cfg(not(feature = "experimental-wggo"))]
+pub use experimental_stubs::wggo_apply;
+#[cfg(feature = "experimental-wggo")]
 pub mod wggo_cfie;
+#[cfg(feature = "experimental-wggo")]
 pub mod wggo_cpkd;
+#[cfg(feature = "experimental-wggo")]
 pub mod wggo_conflicts;
+#[cfg(feature = "experimental-wggo")]
 pub mod wggo_cost;
+#[cfg(feature = "experimental-wggo")]
 pub mod wggo_dp;
+#[cfg(feature = "experimental-wggo")]
 pub mod wggo_forced_prune;
+#[cfg(feature = "experimental-wggo")]
 pub mod wggo_graph;
+#[cfg(not(feature = "experimental-wggo"))]
+pub use experimental_stubs::wggo_graph;
 pub mod layerwise;
 pub mod parameter_plan;
 pub mod transient_arena;
+#[cfg(feature = "experimental-wggo")]
 pub mod wggo_ilp;
+#[cfg(feature = "experimental-wggo")]
 pub mod wggo_model_shape;
+#[cfg(not(feature = "experimental-wggo"))]
+pub use experimental_stubs::wggo_model_shape;
+#[cfg(feature = "experimental-wggo")]
 pub mod wggo_overrides;
+#[cfg(not(feature = "experimental-wggo"))]
+pub use experimental_stubs::wggo_overrides;
+#[cfg(feature = "experimental-wggo")]
 pub mod wggo_prepass;
+#[cfg(not(feature = "experimental-wggo"))]
+pub use experimental_stubs::wggo_prepass;
+#[cfg(feature = "experimental-wggo")]
 pub mod wggo_prune;
+#[cfg(feature = "experimental-wggo")]
 pub mod wggo_schedule;
+#[cfg(feature = "experimental-wggo")]
 pub mod wggo_shape;
+#[cfg(feature = "experimental-wggo")]
 pub mod wggo_weight_analysis;
+#[cfg(feature = "experimental-wggo")]
 pub mod wggo_weight_analysis_cache;
+#[cfg(feature = "experimental-wggo")]
 pub mod wggo_weight_analysis_nslweights;
 pub use wggo_overrides::{
     OverrideDiagnostic, OverrideRejectReason, PerLayerOverride, WggoOverrides,
 };
+#[cfg(feature = "experimental-wrga")]
 pub mod wrga;
+#[cfg(not(feature = "experimental-wrga"))]
+pub use experimental_stubs::wrga;
+#[cfg(feature = "experimental-wrga")]
 pub mod wrga_adapter_init;
+#[cfg(not(feature = "experimental-wrga"))]
+pub use experimental_stubs::wrga_adapter_init;
+#[cfg(feature = "experimental-wrga")]
 pub mod wrga_adapter_inject;
+#[cfg(not(feature = "experimental-wrga"))]
+pub use experimental_stubs::wrga_adapter_inject;
+#[cfg(feature = "experimental-wrga")]
 pub mod wrga_adapter_rewrite;
+#[cfg(feature = "experimental-wrga")]
 pub mod wrga_fused_ptx;
+#[cfg(not(feature = "experimental-wrga"))]
+pub use experimental_stubs::wrga_fused_ptx;
+#[cfg(feature = "experimental-wrga")]
 pub mod wrga_fusion;
+#[cfg(not(feature = "experimental-wrga"))]
+pub use experimental_stubs::wrga_fusion;
+#[cfg(feature = "experimental-wrga")]
 pub mod wrga_kernel_helpers;
+#[cfg(feature = "experimental-wrga")]
 pub mod wrga_memory;
+#[cfg(not(feature = "experimental-wrga"))]
+pub use experimental_stubs::wrga_memory;
+#[cfg(feature = "experimental-wrga")]
 pub mod wrga_prescan;
+#[cfg(feature = "experimental-wrga")]
 pub mod wrga_prune;
+#[cfg(feature = "experimental-wrga")]
 pub mod wrga_roofline;
+#[cfg(feature = "experimental-wrga")]
 pub mod wrga_spectral;
 
 /// Binary-internal modules re-exposed at the library level so integration
@@ -295,7 +469,7 @@ pub use compiler::{
     compile_module_with_imports_returning_plan,
     compile_returning_plan,
     compile_standalone, compile_standalone_returning_plan,
-    compile_test, compile_with_profile_captures,
+    compile_test, compile_test_with_imports, compile_with_profile_captures,
     StandaloneConfig,
 };
 
@@ -1429,6 +1603,39 @@ pub struct ImportedFunctions {
     pub stored_fields: std::collections::HashSet<String>,
     /// What the compiles of the modules before this one proved of theirs.
     pub facts: OwnershipFacts,
+    /// AstArena per imported module path (for inlining imported bodies).
+    pub module_arenas: std::collections::HashMap<String, std::sync::Arc<nsl_ast::AstArena>>,
+    /// AstArena per imported model name (for inlining imported model methods).
+    pub model_arenas: std::collections::HashMap<String, std::sync::Arc<nsl_ast::AstArena>>,
+}
+
+impl ImportedFunctions {
+    pub fn arena_for_module<'a>(
+        &'a self,
+        module: &str,
+        fallback: &'a nsl_ast::AstArena,
+    ) -> &'a nsl_ast::AstArena {
+        self.module_arenas
+            .get(module)
+            .map(|a| a.as_ref())
+            .unwrap_or(fallback)
+    }
+
+    pub fn arena_for_model<'a>(
+        &'a self,
+        model: &str,
+        fallback: &'a nsl_ast::AstArena,
+    ) -> &'a nsl_ast::AstArena {
+        if let Some(a) = self.model_arenas.get(model) {
+            return a.as_ref();
+        }
+        if let Some(module) = self.model_modules.get(model)
+            && let Some(a) = self.module_arenas.get(module)
+        {
+            return a.as_ref();
+        }
+        fallback
+    }
 }
 
 /// What a library module's compile proved of the functions and methods it
@@ -1494,23 +1701,24 @@ pub type ContainerFields = Vec<(String, Vec<String>)>;
 /// training and saving do not look. A field that starts out empty (`= []`) or
 /// is named `_like_this` is taken for state and left out.
 pub fn container_fields(
+    arena: &nsl_ast::AstArena,
     model: &nsl_ast::decl::ModelDef,
     resolve: &dyn Fn(nsl_ast::Symbol) -> String,
 ) -> ContainerFields {
     use nsl_ast::expr::ExprKind;
     let mut out = Vec::new();
-    for member in &model.members {
-        let nsl_ast::decl::ModelMember::LayerDecl { name, type_ann, init, .. } = member else {
+    for member in arena.model_members(model.members) {
+        let nsl_ast::decl::ModelMember::LayerDecl { name, type_ann, init, .. } = *member else {
             continue;
         };
-        let empty = init.as_ref().is_some_and(|e| match &e.kind {
-            ExprKind::ListLiteral(items) => items.is_empty(),
-            ExprKind::DictLiteral(entries) => entries.is_empty(),
+        let empty = init.is_some_and(|e| match *arena.expr_kind(e) {
+            ExprKind::ListLiteral(items) => arena.exprs(items).is_empty(),
+            ExprKind::DictLiteral(entries) => arena.pair_exprs(entries).is_empty(),
             _ => false,
         });
-        let field = resolve(*name);
+        let field = resolve(name);
         let mut elements = Vec::new();
-        element_type_names(type_ann, false, resolve, &mut elements);
+        element_type_names(arena, type_ann, false, resolve, &mut elements);
         if !empty && !field.starts_with('_') && !elements.is_empty() {
             out.push((field, elements));
         }
@@ -1519,25 +1727,26 @@ pub fn container_fields(
 }
 
 fn element_type_names(
-    ty: &nsl_ast::types::TypeExpr,
+    arena: &nsl_ast::AstArena,
+    ty: nsl_ast::TypeExprId,
     inside: bool,
     resolve: &dyn Fn(nsl_ast::Symbol) -> String,
     out: &mut Vec<String>,
 ) {
     use nsl_ast::types::TypeExprKind as T;
-    match &ty.kind {
-        T::Tensor { .. } | T::Param { .. } if inside => out.push("Tensor".to_string()),
-        T::Named(name) if inside => out.push(resolve(*name)),
+    match *arena.type_kind(ty) {
+        T::Tensor { .. } if inside => out.push("Tensor".to_string()),
+        T::Named(name) if inside => out.push(resolve(name)),
         T::FixedArray { element_type, .. } if inside => {
-            element_type_names(element_type, true, resolve, out);
+            element_type_names(arena, element_type, true, resolve, out);
         }
         T::Tuple(items) => {
-            for item in items {
-                element_type_names(item, true, resolve, out);
+            for &item in arena.types(items) {
+                element_type_names(arena, item, true, resolve, out);
             }
         }
         T::Generic { name, args } => {
-            let name = resolve(*name);
+            let name = resolve(name);
             let inside = match name.as_str() {
                 "list" | "List" | "dict" | "Dict" => true,
                 "Optional" => inside,
@@ -1549,11 +1758,11 @@ fn element_type_names(
                     inside
                 }
             };
-            for arg in args {
-                element_type_names(arg, inside, resolve, out);
+            for &arg in arena.types(args) {
+                element_type_names(arena, arg, inside, resolve, out);
             }
         }
-        T::Borrow(inner) => element_type_names(inner, inside, resolve, out),
+        T::Borrow(inner) => element_type_names(arena, inner, inside, resolve, out),
         _ => {}
     }
 }

@@ -72,7 +72,8 @@ pub fn create_weight_object(nslweights_data: &[u8]) -> Result<Vec<u8>, String> {
 use crate::compiler::Compiler;
 use crate::context::FuncState;
 use crate::error::CodegenError;
-use nsl_ast::stmt::{Stmt, StmtKind};
+use nsl_ast::arena::StmtId;
+use nsl_ast::stmt::StmtKind;
 
 impl Compiler<'_> {
     /// Generate a standalone main() for exported binaries.
@@ -81,28 +82,22 @@ impl Compiler<'_> {
     /// - Initialises the standalone arg parser (`nsl_standalone_args_init`)
     /// - Initialises the weight provider (embedded data or sidecar file)
     /// - Calls `nsl_standalone_args_finish()` before returning
-    pub fn compile_standalone_main(&mut self, stmts: &[Stmt]) -> Result<(), CodegenError> {
-        // Item 2 step 2: the phase scope lives at the CALLEE, not at each call
-        // site. A SECOND train-block driver: `--standalone` does not filter TrainBlock
-        // statements, so passes reach it through here too.
-        // Scoping here means every caller — including ones added later — is
-        // covered by construction; the call-site approach left 16 of 26 sites
-        // unscoped, which is how `nsl check --training-report` silently
-        // reported an unattributed pass.
+    pub fn compile_standalone_main(&mut self, stmts: &[StmtId]) -> Result<(), CodegenError> {
         let _phase = crate::pass_trace::enter_phase(
             crate::pass_registry::CompilePhase::TrainBlock,
         );
         // ── Filter top-level statements (same rules as compile_main) ───
-        let top_level: Vec<_> = stmts
+        let top_level: Vec<StmtId> = stmts
             .iter()
-            .filter(|s| {
-                if let StmtKind::Decorated { stmt, .. } = &s.kind
-                    && matches!(stmt.kind, StmtKind::FnDef(_))
+            .copied()
+            .filter(|&s| {
+                if let StmtKind::Decorated { stmt, .. } = *self.arena.stmt_kind(s)
+                    && matches!(self.arena.stmt_kind(stmt), StmtKind::FnDef(_))
                 {
                     return false;
                 }
                 !matches!(
-                    s.kind,
+                    self.arena.stmt_kind(s),
                     StmtKind::FnDef(_)
                         | StmtKind::StructDef(_)
                         | StmtKind::ModelDef(_)
@@ -114,7 +109,6 @@ impl Compiler<'_> {
                         | StmtKind::DatatypeDef(_)
                 )
             })
-            .cloned()
             .collect();
 
         let runs_main_fn = self.runs_fn_main(stmts, &top_level)?
@@ -224,7 +218,7 @@ impl Compiler<'_> {
             // 5. Execute user's top-level code
             self.open_owned_slots(&mut builder, &mut state, &top_level);
             state.number_names = self.number_names(&[], &top_level);
-            for stmt in &top_level {
+            for &stmt in &top_level {
                 self.compile_stmt(&mut builder, &mut state, stmt)?;
             }
             if runs_main_fn {

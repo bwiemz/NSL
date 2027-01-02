@@ -459,6 +459,66 @@ pub(crate) fn fase_multi_keep_mp_ptx(
     })
 }
 
+/// Device-control-block multi-tensor AdamW PTX + entry name (`*_ctrl[_keepmp]`).
+pub(crate) fn fase_multi_ctrl_ptx(
+    theta: nsl_kir::kernels::optim::Theta,
+    m_bf16: bool,
+    keep_mp: bool,
+) -> &'static (String, String) {
+    use nsl_kir::kernels::optim::{
+        MpTail, Theta, multi_ctrl_kernel_name, multi_ctrl_kernel_ptx,
+    };
+    const THETAS: usize = 1 + Theta::BF16.len();
+    static MODULES: [std::sync::OnceLock<(String, String)>; 4 * THETAS] =
+        [const { std::sync::OnceLock::new() }; 4 * THETAS];
+    let at = std::iter::once(Theta::F32)
+        .chain(Theta::BF16)
+        .position(|t| t == theta)
+        .expect("a parameter storage of the multi-tensor family");
+    let tail = if keep_mp { MpTail::Keep } else { MpTail::Zero };
+    let idx = (at * 2 + usize::from(m_bf16)) * 2 + usize::from(keep_mp);
+    MODULES[idx].get_or_init(|| {
+        let ptx = String::from_utf8(multi_ctrl_kernel_ptx(theta, m_bf16, tail))
+            .expect("PTX must be ASCII");
+        (
+            ptx,
+            format!("{}\0", multi_ctrl_kernel_name(theta, m_bf16, tail)),
+        )
+    })
+}
+
+/// 2- or 4-element-per-thread vectorized [`fase_multi_ctrl_ptx`] (`Theta::F32` &
+/// `Theta::Bf16Split`, all `lens % width == 0`, 16B aligned pointers).
+pub(crate) fn fase_multi_ctrl_vec_ptx(
+    theta: nsl_kir::kernels::optim::Theta,
+    m_bf16: bool,
+    keep_mp: bool,
+    width: usize,
+) -> &'static (String, String) {
+    use nsl_kir::kernels::optim::{
+        MpTail, Theta, multi_ctrl_vec_kernel_name, multi_ctrl_vec_kernel_ptx,
+    };
+    const THETAS: usize = 2;
+    static MODULES: [std::sync::OnceLock<(String, String)>; 8 * THETAS] =
+        [const { std::sync::OnceLock::new() }; 8 * THETAS];
+    let at = match theta {
+        Theta::F32 => 0,
+        Theta::Bf16Split => 1,
+        _ => unreachable!("vec multi ctrl only supports F32 and Bf16Split"),
+    };
+    let w_slot = usize::from(width == 4);
+    let tail = if keep_mp { MpTail::Keep } else { MpTail::Zero };
+    let idx = ((at * 2 + w_slot) * 2 + usize::from(m_bf16)) * 2 + usize::from(keep_mp);
+    MODULES[idx].get_or_init(|| {
+        let ptx = String::from_utf8(multi_ctrl_vec_kernel_ptx(theta, m_bf16, tail, width))
+            .expect("PTX must be ASCII");
+        (
+            ptx,
+            format!("{}\0", multi_ctrl_vec_kernel_name(theta, m_bf16, tail, width)),
+        )
+    })
+}
+
 /// The split master's conversion (`nsl_kir::kernels::optim::build_param_split`).
 /// NUL-terminated.
 pub(crate) fn param_split_ptx() -> &'static str {

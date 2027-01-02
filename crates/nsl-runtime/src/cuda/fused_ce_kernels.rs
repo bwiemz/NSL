@@ -837,7 +837,7 @@ pub(crate) fn gemm_backward(
 /// Bytes of the row-chunked route's bf16 logits scratch: 1,024 rows at a
 /// 49,152-token vocabulary.
 #[cfg(feature = "cuda")]
-const LCE_ROW_CHUNK_BYTES: u64 = 96 << 20;
+const LCE_ROW_CHUNK_BYTES: u64 = 172 << 20;
 
 /// Which route [`gemm_forward_grad`] took.
 #[cfg(feature = "cuda")]
@@ -849,8 +849,28 @@ pub(crate) enum GradRoute {
     VocabChunked,
 }
 
-/// The row-chunked route's bf16 operands: `x` rounded once (owned), and the
-/// head weight's image in the cast cache (borrowed).
+#[cfg(feature = "cuda")]
+#[derive(Default)]
+struct RowHeadScratch {
+    x16: u64,
+    cap: usize,
+}
+
+#[cfg(feature = "cuda")]
+impl Drop for RowHeadScratch {
+    fn drop(&mut self) {
+        if self.x16 != 0 {
+            unsafe {
+                cudarc::driver::sys::cuMemFree_v2(self.x16 as cudarc::driver::sys::CUdeviceptr);
+            }
+            self.x16 = 0;
+            self.cap = 0;
+        }
+    }
+}
+
+/// The row-chunked route's bf16 operands: `x` rounded once (persistent scratch),
+/// and the head weight's image in the cast cache (borrowed).
 #[cfg(feature = "cuda")]
 struct RowHead {
     x16: u64,
@@ -860,9 +880,8 @@ struct RowHead {
 #[cfg(feature = "cuda")]
 impl RowHead {
     /// `None` (take the vocabulary-chunked route) outside the BF16 math mode,
-    /// under graph capture (`gemm16` refuses it), or while the weight has no
-    /// bf16 image (a full-`W` cast scratch would be `V · H` bf16, 192 MiB at
-    /// Coder-1B, at the forward's activation peak).
+    /// or while the weight has no bf16 image (a full-`W` cast scratch would be
+    /// `V · H` bf16, 192 MiB at Coder-1B, at the forward's activation peak).
     ///
     /// Unlike [`Bf16Head`] it does not ask `bf16_gate` per GEMM: that gate
     /// weighs a GEMM's bf16 saving against casting both operands for it, and
@@ -873,25 +892,55 @@ impl RowHead {
     /// vocabulary-chunked route keeps them f32.
     fn new(x_dev: u64, w_dev: u64, rows: u64, v: u64, h: u64) -> Option<RowHead> {
         use crate::cuda::cublas_inner::{CublasMathMode, resolved_math_mode};
-        if resolved_math_mode() != CublasMathMode::Bf16 || crate::cuda::graph_capture::enabled() {
+        if resolved_math_mode() != CublasMathMode::Bf16 {
             return None;
         }
         // The cast follows the probe at once (the cache's protocol: a
         // `needs_cast` hand-off has already marked the image valid).
-        let (w16, needs_cast) = crate::cuda::bf16_cast_cache::acquire(w_dev, (v * h) as usize)?;
+        // Register `lm_head` on first sight (Step 0) so Step 0 never falls
+        // back to VocabChunked before the end-of-step optimizer registers it.
+        let got = crate::cuda::bf16_cast_cache::acquire(w_dev, (v * h) as usize).or_else(|| {
+            if crate::cuda::bf16_cast_cache::enabled() {
+                crate::cuda::bf16_cast_cache::note_param_stepped(w_dev, (v * h) as usize);
+                crate::cuda::bf16_cast_cache::acquire(w_dev, (v * h) as usize)
+            } else {
+                None
+            }
+        });
+        let (w16, needs_cast) = got?;
         if needs_cast {
             crate::cuda::gpu_cast_raw_f32_to_bf16(w_dev, w16, (v * h) as usize);
         }
-        let x16 = crate::cuda::inner::alloc_managed((rows * h * 2) as usize) as u64;
+        let need = (rows * h * 2) as usize;
+        let x16 = crate::cuda::context::current().with_cache(|sc: &mut RowHeadScratch| {
+            if sc.cap < need || sc.x16 == 0 {
+                if crate::cuda::graph_capture::is_capturing() {
+                    return 0;
+                }
+                if sc.x16 != 0 {
+                    unsafe {
+                        cudarc::driver::sys::cuMemFree_v2(
+                            sc.x16 as cudarc::driver::sys::CUdeviceptr,
+                        );
+                    }
+                    sc.x16 = 0;
+                    sc.cap = 0;
+                }
+                let mut ptr: cudarc::driver::sys::CUdeviceptr = 0;
+                let rc = unsafe { cudarc::driver::sys::cuMemAlloc_v2(&mut ptr, need) };
+                if rc != cudarc::driver::sys::CUresult::CUDA_SUCCESS || ptr == 0 {
+                    return 0;
+                }
+                sc.x16 = ptr as u64;
+                sc.cap = need;
+            }
+            sc.x16
+        });
+        if x16 == 0 {
+            return None;
+        }
         crate::cuda::gpu_cast_raw_f32_to_bf16(x_dev, x16, (rows * h) as usize);
         Some(RowHead { x16, w16 })
-    }
-}
-
-#[cfg(feature = "cuda")]
-impl Drop for RowHead {
-    fn drop(&mut self) {
-        crate::cuda::inner::free_managed(self.x16 as *mut c_void);
     }
 }
 
@@ -1077,8 +1126,15 @@ pub(crate) fn gemm_forward_grad(
 
 #[cfg(feature = "cuda")]
 fn lce_mxfp8_enabled() -> bool {
-    static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
-    *ON.get_or_init(|| std::env::var("NSL_LCE_MXFP8").ok().as_deref() == Some("1"))
+    match std::env::var("NSL_LCE_MXFP8").ok().as_deref() {
+        Some("1") => true,
+        Some("0") => false,
+        _ => {
+            !crate::deterministic_ops::is_deterministic()
+                && crate::storage_dt::declared_gemm_dtype() == nsl_abi::wire::gemm_dtype::FP8
+                && super::mx_quant::supported()
+        }
+    }
 }
 
 #[cfg(feature = "cuda")]
@@ -1115,32 +1171,70 @@ fn row_chunked(
         && i32::try_from(h).is_ok();
 
     let r_chunk_raw = row_chunk(rows, v);
-    let r_chunk = if use_mx && r_chunk_raw >= 32 {
-        (r_chunk_raw / 32) * 32
+    let r_chunk = if use_mx {
+        let capped = if row_chunk_override() == 0 {
+            r_chunk_raw.min(1792)
+        } else {
+            r_chunk_raw
+        };
+        if capped >= 32 { (capped / 32) * 32 } else { capped }
     } else {
         r_chunk_raw
     };
     let logits = inner::alloc_managed((r_chunk * v * 2) as usize) as u64;
 
-    // Under NSL_LCE_MXFP8=1 on Blackwell (sm >= 100), dual-quantize W [v, h]
-    // once for the whole step: W_rows [v, h] for logits = x @ W^T, and
-    // W_cols_t [h, v] for dx = dlogits @ W.
+    // Under MXFP8 on Blackwell (sm >= 100), dual-quantize W [v, h] once and
+    // pre-allocate chunk scratch once (avoids alloc/free churn across chunks).
     struct MxW {
         cols_d: u64,
         cols_s: u64,
         rows_d: u64,
         rows_s: u64,
+        xc_d: u64,
+        xc_s: u64,
+        xr_d: u64,
+        xr_s: u64,
+        dlc_d: u64,
+        dlc_s: u64,
+        dlr_d: u64,
+        dlr_s: u64,
+        scale_slab: u64,
     }
-    let mx_w = if use_mx {
-        let (vu, hu) = (v as usize, h as usize);
+    let align256 = |n: usize| (n + 255) & !255;
+    let mx_w = if use_mx && r_chunk >= 32 {
+        let (rcu, vu, hu) = (r_chunk as usize, v as usize, h as usize);
+        let s_cols = align256(lce_mx_scale_bytes(hu, vu));
+        let s_rows = align256(lce_mx_scale_bytes(vu, hu));
+        let s_xc = align256(lce_mx_scale_bytes(hu, rcu));
+        let s_xr = align256(lce_mx_scale_bytes(rcu, hu));
+        let s_dlc = align256(lce_mx_scale_bytes(vu, rcu));
+        let s_dlr = align256(lce_mx_scale_bytes(rcu, vu));
+        // Pack all MX scale tables into one >2 MiB large-pool slab so zero
+        // small-pool (<=1 MiB) allocations occur during CUDA Graph capture.
+        let scale_slab_bytes = (s_cols + s_rows + s_xc + s_xr + s_dlc + s_dlr).max(2 << 20);
+        let scale_slab = inner::alloc_managed(scale_slab_bytes) as u64;
+        let cols_s = scale_slab;
+        let rows_s = cols_s + s_cols as u64;
+        let xc_s = rows_s + s_rows as u64;
+        let xr_s = xc_s + s_xc as u64;
+        let dlc_s = xr_s + s_xr as u64;
+        let dlr_s = dlc_s + s_dlc as u64;
+
         let cols_d = inner::alloc_managed(vu * hu) as u64;
-        let cols_s = inner::alloc_managed(lce_mx_scale_bytes(hu, vu)) as u64;
         let rows_d = inner::alloc_managed(vu * hu) as u64;
-        let rows_s = inner::alloc_managed(lce_mx_scale_bytes(vu, hu)) as u64;
         super::mx_quant::quant_both(
             head.w16, true, vu, hu, cols_d, cols_s, rows_d, rows_s,
         );
-        Some(MxW { cols_d, cols_s, rows_d, rows_s })
+        let xc_d = inner::alloc_managed((rcu * hu).max(2 << 20)) as u64;
+        let xr_d = inner::alloc_managed((rcu * hu).max(2 << 20)) as u64;
+        let dlc_d = inner::alloc_managed(rcu * vu) as u64;
+        let dlr_d = inner::alloc_managed(rcu * vu) as u64;
+        Some(MxW {
+            cols_d, cols_s, rows_d, rows_s,
+            xc_d, xc_s, xr_d, xr_s,
+            dlc_d, dlc_s, dlr_d, dlr_s,
+            scale_slab,
+        })
     } else {
         None
     };
@@ -1152,18 +1246,14 @@ fn row_chunked(
         let x16r = head.x16 + r0 * h * 2;
         let chunk_mx = mx_w.as_ref().filter(|_| r >= 32 && r.is_multiple_of(32));
 
-        // Optional per-chunk MXFP8 dual-quantization of x_chunk [r, h].
-        let mut mx_x: Option<(u64, u64, u64, u64)> = None;
         let mut fwd_done = false;
         if let Some(w_mx) = chunk_mx {
             let (ru, hu) = (r as usize, h as usize);
-            let xc_d = inner::alloc_managed(ru * hu) as u64;
-            let xc_s = inner::alloc_managed(lce_mx_scale_bytes(hu, ru)) as u64;
-            let xr_d = inner::alloc_managed(ru * hu) as u64;
-            let xr_s = inner::alloc_managed(lce_mx_scale_bytes(ru, hu)) as u64;
-            super::mx_quant::quant_both(x16r, true, ru, hu, xc_d, xc_s, xr_d, xr_s);
+            super::mx_quant::quant_both(
+                x16r, true, ru, hu, w_mx.xc_d, w_mx.xc_s, w_mx.xr_d, w_mx.xr_s,
+            );
             // logits[r, v] = x[r, h] @ W[v, h]^T (c_bf16 = true)
-            let ok = unsafe {
+            fwd_done = unsafe {
                 super::lt_matmul::matmul_mxfp8(
                     v as i32,
                     r as i32,
@@ -1171,8 +1261,8 @@ fn row_chunked(
                     1.0,
                     w_mx.rows_d as *const c_void,
                     w_mx.rows_s as *const c_void,
-                    xr_d as *const c_void,
-                    xr_s as *const c_void,
+                    w_mx.xr_d as *const c_void,
+                    w_mx.xr_s as *const c_void,
                     0.0,
                     logits as *const c_void,
                     logits as *mut c_void,
@@ -1180,14 +1270,6 @@ fn row_chunked(
                     true,
                 )
             };
-            if ok {
-                fwd_done = true;
-                mx_x = Some((xc_d, xc_s, xr_d, xr_s));
-            } else {
-                for p in [xc_d, xc_s, xr_d, xr_s] {
-                    inner::free_managed(p as *mut c_void);
-                }
-            }
         }
         if !fwd_done {
             logits_gemm(head, logits, r0, r, v, h);
@@ -1207,20 +1289,29 @@ fn row_chunked(
             &mut a_cols as *mut _ as *mut c_void,
             &mut a_scale as *mut _ as *mut c_void,
         ];
+        let use_fast = !crate::deterministic_ops::is_deterministic()
+            && v.is_multiple_of(8)
+            && logits.is_multiple_of(16);
+        let (ptx_ptr, kern_name) = if use_fast {
+            (
+                super::fused_kernels::lce_rows_grad_bf16_fast_ptx().as_ptr(),
+                c"nsl_lce_rows_grad_bf16_fast".as_ptr().cast(),
+            )
+        } else {
+            (
+                super::fused_kernels::lce_rows_grad_bf16_ptx().as_ptr(),
+                c"nsl_lce_rows_grad_bf16".as_ptr().cast(),
+            )
+        };
         rc = inner::kernel_launch(
-            super::fused_kernels::lce_rows_grad_bf16_ptx().as_ptr(),
-            c"nsl_lce_rows_grad_bf16".as_ptr().cast(),
+            ptx_ptr,
+            kern_name,
             [r as i64, 1, 1],
             [i64::from(nsl_kir::kernels::lce_rows::LCE_ROWS_BLOCK), 1, 1],
             &args,
             0,
         ) as u32;
         if rc != 0 {
-            if let Some((xc_d, xc_s, xr_d, xr_s)) = mx_x {
-                for p in [xc_d, xc_s, xr_d, xr_s] {
-                    inner::free_managed(p as *mut c_void);
-                }
-            }
             crate::nsl_log!(
                 WARN,
                 "fused-lce-gemm",
@@ -1232,13 +1323,11 @@ fn row_chunked(
         let dw_beta = if dw_fresh && r0 == 0 { 0.0 } else { 1.0 };
         let mut dx_done = dx_dev == 0;
         let mut dw_done = false;
-        if let (Some(w_mx), Some((xc_d, xc_s, xr_d, xr_s))) = (chunk_mx, mx_x) {
+        if let Some(w_mx) = chunk_mx.filter(|_| fwd_done) {
             let (ru, vu) = (r as usize, v as usize);
-            let dlc_d = inner::alloc_managed(ru * vu) as u64;
-            let dlc_s = inner::alloc_managed(lce_mx_scale_bytes(vu, ru)) as u64;
-            let dlr_d = inner::alloc_managed(ru * vu) as u64;
-            let dlr_s = inner::alloc_managed(lce_mx_scale_bytes(ru, vu)) as u64;
-            super::mx_quant::quant_both(logits, true, ru, vu, dlc_d, dlc_s, dlr_d, dlr_s);
+            super::mx_quant::quant_both(
+                logits, true, ru, vu, w_mx.dlc_d, w_mx.dlc_s, w_mx.dlr_d, w_mx.dlr_s,
+            );
             if !dx_done {
                 // dx[r, h] = dlogits[r, v] @ (W^T[h, v])^T (f32 out)
                 let dx_r = dx_dev + r0 * h * 4;
@@ -1250,8 +1339,8 @@ fn row_chunked(
                         1.0,
                         w_mx.cols_d as *const c_void,
                         w_mx.cols_s as *const c_void,
-                        dlr_d as *const c_void,
-                        dlr_s as *const c_void,
+                        w_mx.dlr_d as *const c_void,
+                        w_mx.dlr_s as *const c_void,
                         0.0,
                         dx_r as *const c_void,
                         dx_r as *mut c_void,
@@ -1267,10 +1356,10 @@ fn row_chunked(
                     v as i32,
                     r as i32,
                     dw_alpha,
-                    xc_d as *const c_void,
-                    xc_s as *const c_void,
-                    dlc_d as *const c_void,
-                    dlc_s as *const c_void,
+                    w_mx.xc_d as *const c_void,
+                    w_mx.xc_s as *const c_void,
+                    w_mx.dlc_d as *const c_void,
+                    w_mx.dlc_s as *const c_void,
                     dw_beta,
                     dw_dev as *const c_void,
                     dw_dev as *mut c_void,
@@ -1278,9 +1367,6 @@ fn row_chunked(
                     false,
                 )
             };
-            for p in [dlc_d, dlc_s, dlr_d, dlr_s, xc_d, xc_s, xr_d, xr_s] {
-                inner::free_managed(p as *mut c_void);
-            }
         }
         // Clean BF16 fallback for tail chunks (r % 32 != 0) or if MXFP8 declined.
         if !dx_done {
@@ -1313,7 +1399,10 @@ fn row_chunked(
         r0 += r;
     }
     if let Some(w_mx) = mx_w {
-        for p in [w_mx.cols_d, w_mx.cols_s, w_mx.rows_d, w_mx.rows_s] {
+        for p in [
+            w_mx.cols_d, w_mx.rows_d, w_mx.xc_d, w_mx.xr_d,
+            w_mx.dlc_d, w_mx.dlr_d, w_mx.scale_slab,
+        ] {
             inner::free_managed(p as *mut c_void);
         }
     }

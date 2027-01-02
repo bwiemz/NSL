@@ -1,40 +1,27 @@
 use serde::Serialize;
-use crate::expr::Expr;
-use crate::{NodeId, Span, Symbol};
 
-#[derive(Debug, Clone, Serialize)]
-pub struct Pattern {
-    pub kind: PatternKind,
-    pub span: Span,
-    pub id: NodeId,
-}
+use crate::arena::{ExprId, PatternSlice, SymbolSlice};
+use crate::Symbol;
 
-#[derive(Debug, Clone, Serialize)]
+#[derive(Debug, Clone, Copy, Serialize)]
 pub enum PatternKind {
-    /// Identifier binding: x
+    /// Variable binding: `x`
     Ident(Symbol),
-
-    /// Wildcard: _
+    /// Wildcard: `_`
     Wildcard,
-
-    /// Literal: 42, "hello", true
-    Literal(Box<Expr>),
-
-    /// Tuple: (a, b, c)
-    Tuple(Vec<Pattern>),
-
-    /// List: [a, b, c]
-    List(Vec<Pattern>),
-
-    /// Constructor: Variant(a, b) or Path.Variant(a)
+    /// Literal pattern: `0`, `"hello"`, `true`, `none`
+    Literal(ExprId),
+    /// Tuple destructuring: `(a, b)`
+    Tuple(PatternSlice),
+    /// List destructuring: `[a, b, *rest]`
+    List(PatternSlice),
+    /// Enum/struct constructor: `Some(x)`, `Err(e)`, `Color.Red`
     Constructor {
-        path: Vec<Symbol>,
-        args: Vec<Pattern>,
+        path: SymbolSlice,
+        args: PatternSlice,
     },
-
-    /// Or pattern: a | b
-    Or(Vec<Pattern>),
-
-    /// Rest/spread: *args or ..rest
+    /// Rest/spread: `*rest`
     Rest(Option<Symbol>),
+    /// Or pattern: `1 | 2 | 3`
+    Or(PatternSlice),
 }

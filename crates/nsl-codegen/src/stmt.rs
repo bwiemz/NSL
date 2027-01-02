@@ -4,10 +4,13 @@ use cranelift_codegen::ir::{BlockArg, InstBuilder, StackSlotData, StackSlotKind}
 use cranelift_frontend::FunctionBuilder;
 use cranelift_module::Module;
 
+use nsl_ast::arena::AstArena;
 use nsl_ast::expr::ExprKind;
+use nsl_ast::ExprId;
 use nsl_ast::operator::AssignOp;
 use nsl_ast::pattern::PatternKind;
-use nsl_ast::stmt::{Stmt, StmtKind};
+use nsl_ast::stmt::{Block, StmtKind};
+use nsl_ast::StmtId;
 use nsl_semantic::types::Type;
 
 use crate::compiler::Compiler;
@@ -116,15 +119,6 @@ pub(crate) const WS_PCIE_FIXED_LAT_US: f64 = 10.0;
 /// treat a 0-byte pricing as a real transfer estimate).
 pub(crate) const WS_PREFETCH_MIN_OPS_PER_RANGE: usize = 4;
 
-/// `pub(crate)` for the drift gate in `source_ad.rs`: constant-folding a
-/// config field's `.item()` is sound only for leaves this function keeps OUT
-/// of the parameter list, and that implication is asserted against the real
-/// function rather than a restatement of it.
-pub(crate) fn is_trainable_param_leaf_name(param_name: &str) -> bool {
-    let leaf_name = param_name.rsplit('.').next().unwrap_or(param_name);
-    !leaf_name.starts_with('_') && leaf_name != "inv_freq"
-}
-
 /// A number or a flag: a returned value that cannot be a local's tensor.
 pub(crate) fn is_scalar_result(ty: &Type) -> bool {
     matches!(
@@ -184,9 +178,7 @@ pub(crate) fn resolvable_tensor_rank(ty: &Type) -> Option<usize> {
         other => other,
     };
     let rank = match inner {
-        Type::Tensor { shape, .. }
-        | Type::Param { shape, .. }
-        | Type::Buffer { shape, .. } => shape.rank(),
+        Type::Tensor { shape, .. } => shape.rank(),
         _ => return None,
     };
     if rank == 0 {
@@ -223,16 +215,20 @@ pub(crate) const PACKED_BATCH_TO_MASKED_CSHA_MESSAGE: &str =
 /// `<allowlisted-key> = <expr>` (plain `Assign`, plain ident target). These
 /// are PCA-detection metadata consumed via the AST walker in
 /// `pca_activation.rs`; they must not be lowered as variable assignments.
-pub(crate) fn is_data_section_config_pair(stmt: &Stmt, interner: &nsl_lexer::Interner) -> bool {
+pub(crate) fn is_data_section_config_pair(
+    arena: &AstArena,
+    stmt: StmtId,
+    interner: &nsl_lexer::Interner,
+) -> bool {
     let StmtKind::Assign {
         target,
         op: AssignOp::Assign,
         ..
-    } = &stmt.kind
+    } = *arena.stmt_kind(stmt)
     else {
         return false;
     };
-    let ExprKind::Ident(name_sym) = target.kind else {
+    let ExprKind::Ident(name_sym) = *arena.expr_kind(target) else {
         return false;
     };
     let name = match interner.resolve(name_sym.0) {
@@ -292,21 +288,22 @@ impl Compiler<'_> {
         &mut self,
         builder: &mut FunctionBuilder,
         state: &mut FuncState,
-        stmt: &Stmt,
+        stmt: StmtId,
     ) -> Result<(), CodegenError> {
         let holds = self.begin_statement_holds(state, stmt);
+        let span = self.arena.stmt_span(stmt);
         self.compile_stmt_dispatch(builder, state, stmt)
             .and_then(|()| self.store_owned(builder, state, stmt))
             .and_then(|()| self.store_tuple(builder, state, stmt))
             .and_then(|()| self.end_statement_holds(builder, state, holds))
-            .map_err(|e| e.with_span_if_unset(stmt.span))
+            .map_err(|e| e.with_span_if_unset(span))
     }
 
     fn compile_stmt_dispatch(
         &mut self,
         builder: &mut FunctionBuilder,
         state: &mut FuncState,
-        stmt: &Stmt,
+        stmt: StmtId,
     ) -> Result<(), CodegenError> {
         if let Some(block) = state.current_block
             && is_block_filled(builder, block)
@@ -321,15 +318,16 @@ impl Compiler<'_> {
         // free the live binding.
         state.cleanup.dispatch_fresh.clear();
 
-        match &stmt.kind {
+        let stmt_node_id = self.arena.stmt_id(stmt);
+        let stmt_kind = *self.arena.stmt_kind(stmt);
+        match stmt_kind {
             StmtKind::VarDecl { pattern, value, .. } => {
                 let mut declared_names = std::collections::HashSet::new();
                 self.collect_pattern_bound_symbols(pattern, &mut declared_names);
                 state.loop_only_names.retain(|name| !declared_names.contains(name));
-                match &pattern.kind {
+                match *self.arena.pattern_kind(pattern) {
                     PatternKind::Ident(sym) => {
-                        let sym = *sym;
-                        state.binding_stmts.insert(sym, stmt.id);
+                        state.binding_stmts.insert(sym, stmt_node_id);
                         if let Some(expr) = value
                             && self.expr_is_borrowed_batch_handle(state, expr)
                         {
@@ -371,9 +369,9 @@ impl Compiler<'_> {
                         // name non-owning and nothing frees it.
                         if let Some(expr) = value
                             && builder.func.dfg.value_type(init_val) == cl_types::I64
-                            && Self::names_releasing_local(state, expr)
+                            && Self::names_releasing_local(&self.arena, state, expr)
                         {
-                            let ty = self.node_type(expr.id);
+                            let ty = self.node_type(self.arena.expr_id(expr));
                             let retain = match (ty.is_tensor(), ty.is_indeterminate()) {
                                 (true, _) => Some("nsl_tensor_retain"),
                                 // Retains only what turns out to be a tensor.
@@ -411,17 +409,18 @@ impl Compiler<'_> {
 
                         // See `releasing.rs`.
                         took_reference |=
-                            value.as_ref().is_some_and(|v| self.hands_its_own_reference(v));
+                            value.is_some_and(|v| self.hands_its_own_reference(v));
                         // `let t = xs[i]` may read the tensor the name already
                         // has: the reference it had is given up all the same.
                         took_reference |= value
-                            .as_ref()
                             .is_some_and(|v| self.reads_list_tensor_for_a_name(state, v));
 
                         // The checker recorded the declared type; `let x: float = 3`
                         // holds a float, whatever the type of its initializer.
-                        let declared = match (self.node_type(pattern.id), value) {
-                            (Type::Unknown | Type::Error, Some(expr)) => self.node_type(expr.id),
+                        let declared = match (self.node_type(self.arena.pattern_id(pattern)), value) {
+                            (Type::Unknown | Type::Error, Some(expr)) => {
+                                self.node_type(self.arena.expr_id(expr))
+                            }
                             (ty, _) => ty,
                         }
                         .clone();
@@ -446,8 +445,7 @@ impl Compiler<'_> {
                             // reference above: that would free the new one.
                             if took_reference || builder.use_var(var) != init_val {
                                 let incoming = value
-                                    .as_ref()
-                                    .filter(|e| !took_reference && self.may_hand_back_unknown(e))
+                                    .filter(|&e| !took_reference && self.may_hand_back_unknown(e))
                                     .map(|_| init_val);
                                 self.eltls_clear_old_slot_unless(builder, state, sym, incoming);
                             }
@@ -485,7 +483,7 @@ impl Compiler<'_> {
                             // call returning a fn): register scoped
                             // liveness for the shadow-dispatch guard.
                             if matches!(
-                                self.node_type(expr.id),
+                                self.node_type(self.arena.expr_id(expr)),
                                 nsl_semantic::types::Type::Function { .. }
                             ) {
                                 state.register_fn_binding(sym);
@@ -499,24 +497,30 @@ impl Compiler<'_> {
                             state.dataloader_symbols.remove(&sym);
                         }
                         // `let q = (p)` borrows as `let q = p` does.
-                        self.update_non_owning_binding(state, sym, value.as_ref().map(unparen));
-                        self.note_binding(builder, state, sym, value.as_ref(), took_reference);
+                        self.update_non_owning_binding(
+                            state,
+                            sym,
+                            value.map(|v| unparen(&self.arena, v)),
+                        );
+                        self.note_binding(builder, state, sym, value, took_reference);
 
                         // Free intermediate tensor temporaries (keep init_val which is now owned by the variable)
                         self.free_tensor_temporaries(builder, state, Some(init_val));
                         // M38b: Free linear tensors consumed during this let-binding's RHS
                         self.free_linear_consumes(builder, state, Some(init_val));
                     }
-                    PatternKind::Tuple(sub_patterns) | PatternKind::List(sub_patterns) => {
+                    PatternKind::Tuple(sub_patterns_slice)
+                    | PatternKind::List(sub_patterns_slice) => {
                         let Some(expr) = value else {
                             return Err(CodegenError::new(
                                 "tuple/list destructuring requires a value",
                             ));
                         };
+                        let sub_patterns = self.arena.patterns(sub_patterns_slice).to_vec();
                         let tuple_val = if self.expr_is_borrowed_batch_handle(state, expr) {
-                            self.compile_batch_unpack(builder, state, sub_patterns, expr)?
+                            self.compile_batch_unpack(builder, state, &sub_patterns, expr)?
                         } else {
-                            self.compile_destructuring_let(builder, state, sub_patterns, expr)?
+                            self.compile_destructuring_let(builder, state, &sub_patterns, expr)?
                         };
                         // Review F2 on 67b9ba13: destructuring arms had no
                         // statement-end drain — a sub-expression temp (the
@@ -544,7 +548,7 @@ impl Compiler<'_> {
             }
 
             StmtKind::Assign { target, op, value } => {
-                self.compile_assign(builder, state, target, *op, value)?;
+                self.compile_assign(builder, state, target, op, value)?;
             }
 
             StmtKind::Return(expr) => {
@@ -559,7 +563,7 @@ impl Compiler<'_> {
                 let expr = match expr {
                     Some(e) if builder.func.signature.returns.is_empty() => {
                         self.compile_discarded_expr(builder, state, e)?;
-                        &None
+                        None
                     }
                     _ => expr,
                 };
@@ -581,7 +585,8 @@ impl Compiler<'_> {
                     // a real tensor (NOT indeterminate — BYOD dtype method
                     // returns have Unknown semantic type but are scalars).
                     // Also skip inside dtype methods entirely.
-                    let ret_ty = self.node_type(e.id).clone();
+                    let e_node_id = self.arena.expr_id(e);
+                    let ret_ty = self.node_type(e_node_id).clone();
                     let val_is_ptr = builder.func.dfg.value_type(val) == cl_types::I64;
                     if val_is_ptr && ret_ty.is_tensor() && !state.flags.in_dtype_method {
                         use crate::ownership_expr::Ownership;
@@ -676,7 +681,7 @@ impl Compiler<'_> {
                     // captured: those go, and no others, which may still be
                     // reachable through something else it captured.
                     let kept = if self.returns_own_tuple(e) {
-                        self.stored_refs.borrowed_at_return(e.id).cloned()
+                        self.stored_refs.borrowed_at_return(e_node_id).cloned()
                     } else {
                         None
                     };
@@ -764,14 +769,14 @@ impl Compiler<'_> {
                     builder,
                     state,
                     condition,
-                    then_block,
+                    &then_block,
                     elif_clauses,
-                    else_block,
+                    else_block.as_ref(),
                 )?;
             }
 
             StmtKind::While { condition, body } => {
-                self.compile_while(builder, state, condition, body)?;
+                self.compile_while(builder, state, condition, &body)?;
             }
 
             StmtKind::For {
@@ -779,7 +784,7 @@ impl Compiler<'_> {
                 iterable,
                 body,
             } => {
-                self.compile_for(builder, state, pattern, iterable, body)?;
+                self.compile_for(builder, state, pattern, iterable, &body)?;
             }
 
             StmtKind::Match { subject, arms } => {
@@ -816,7 +821,7 @@ impl Compiler<'_> {
                 // Nested function definition: declare, compile, and bind name
                 let base_name = self.resolve_sym(fn_def.name).to_string();
                 let unique_name = format!("__nsl_nested_{}_{}", base_name, self.next_func_index());
-                let sig = self.build_fn_signature(fn_def);
+                let sig = self.build_fn_signature(&fn_def);
                 let func_id = self
                     .module
                     .declare_function(&unique_name, cranelift_module::Linkage::Local, &sig)
@@ -829,14 +834,14 @@ impl Compiler<'_> {
                     .functions
                     .insert(base_name.clone(), (func_id, sig.clone()));
 
-                let kept = self.stored_refs.value_mask(stmt.id);
+                let kept = self.stored_refs.value_mask(stmt_node_id);
                 self.registry.nested_masks.insert(func_id, kept);
 
                 // Compile the nested function body. While it compiles, the
                 // name is this function, not a top-level one that returns
                 // only new closures.
                 let was_new_closure_fn = self.registry.new_closure_fns.remove(&base_name);
-                self.compile_fn_def(fn_def)?;
+                self.compile_fn_def(&fn_def)?;
                 if was_new_closure_fn {
                     self.registry.new_closure_fns.insert(base_name.clone());
                 }
@@ -860,7 +865,7 @@ impl Compiler<'_> {
 
             StmtKind::GradBlock(grad) => {
                 let outer = std::mem::replace(&mut state.flags.in_ad_block, true);
-                self.compile_grad_block(builder, state, grad)?;
+                self.compile_grad_block(builder, state, &grad)?;
                 state.flags.in_ad_block = outer;
             }
 
@@ -870,17 +875,24 @@ impl Compiler<'_> {
                 // config by AST NodeId instead of hitting
                 // `fused_ce_configs.first()`.
                 let outer = std::mem::replace(&mut state.flags.in_ad_block, true);
-                self.compile_train_block(builder, state, train, stmt.id)?;
+                self.compile_train_block(builder, state, &train, stmt_node_id)?;
                 state.flags.in_ad_block = outer;
             }
 
             StmtKind::DistillBlock(distill) => {
-                // CPKD: distillation training loop with a structurally
-                // frozen teacher (I-11); delegates into the train-block
-                // lowering with an `active_distill_context` installed.
-                let outer = std::mem::replace(&mut state.flags.in_ad_block, true);
-                self.compile_distill_block(builder, state, distill, stmt.id)?;
-                state.flags.in_ad_block = outer;
+                #[cfg(feature = "experimental-cpkd")]
+                {
+                    let outer = std::mem::replace(&mut state.flags.in_ad_block, true);
+                    self.compile_distill_block(builder, state, &distill, stmt_node_id)?;
+                    state.flags.in_ad_block = outer;
+                }
+                #[cfg(not(feature = "experimental-cpkd"))]
+                {
+                    let _ = distill;
+                    return Err(CodegenError::new(
+                        "distill block requires building with `--features experimental-cpkd`",
+                    ));
+                }
             }
 
             StmtKind::StructDef(_)
@@ -895,7 +907,15 @@ impl Compiler<'_> {
             }
 
             StmtKind::ServeBlock(serve) => {
-                self.compile_serve_block(builder, state, serve)?;
+                #[cfg(feature = "experimental-cfie")]
+                self.compile_serve_block(builder, state, &serve)?;
+                #[cfg(not(feature = "experimental-cfie"))]
+                {
+                    let _ = serve;
+                    return Err(CodegenError::new(
+                        "serve block requires building with `--features experimental-cfie`",
+                    ));
+                }
             }
 
             StmtKind::KernelDef(_) => {
@@ -903,7 +923,7 @@ impl Compiler<'_> {
             }
 
             StmtKind::QuantBlock(quant) => {
-                self.compile_quant_block(builder, state, quant)?;
+                self.compile_quant_block(builder, state, &quant)?;
             }
 
             StmtKind::WhileLet {
@@ -911,7 +931,7 @@ impl Compiler<'_> {
                 expr,
                 body,
             } => {
-                self.compile_while_let(builder, state, pattern, expr, body)?;
+                self.compile_while_let(builder, state, pattern, expr, &body)?;
             }
 
             StmtKind::Decorated { decorators, stmt } => {
@@ -921,15 +941,19 @@ impl Compiler<'_> {
                 // compiler state: nsl-semantic enforces exactly-one-@cpdt-
                 // per-program so the single-writer semantics are safe.
                 // See docs/superpowers/specs/2026-04-20-cpdt-weight-aware-opt-out-design.md.
-                for d in decorators {
-                    if d.name.len() == 1 && self.resolve_sym(d.name[0]) == "cpdt"
-                        && let Some(args) = &d.args
+                let decorators = self.arena.decorators(decorators).to_vec();
+                let inner_kind = *self.arena.stmt_kind(stmt);
+                for d in &decorators {
+                    let d_name = self.arena.symbols(d.name);
+                    if d_name.len() == 1 && self.resolve_sym(d_name[0]) == "cpdt"
+                        && let Some(args_slice) = d.args
                     {
+                        let args = self.arena.args(args_slice).to_vec();
                         for arg in args {
                             if let Some(name_sym) = arg.name
                                 && self.resolve_sym(name_sym) == "weight_aware"
                                 && let nsl_ast::expr::ExprKind::BoolLiteral(b) =
-                                    arg.value.kind
+                                    *self.arena.expr_kind(arg.value)
                             {
                                 self.cpdt_weight_aware = b;
                             }
@@ -940,32 +964,34 @@ impl Compiler<'_> {
                     // `@cfie(mode=..., target=...)` on a serve block so
                     // `compile_serve_block` consumes it instead of the
                     // config being validated-then-dropped.
-                    if d.name.len() == 1
-                        && self.resolve_sym(d.name[0]) == "cfie"
-                        && matches!(stmt.kind, StmtKind::ServeBlock(_))
+                    if d_name.len() == 1
+                        && self.resolve_sym(d_name[0]) == "cfie"
+                        && matches!(inner_kind, StmtKind::ServeBlock(_))
                     {
                         // A bare `@cfie` means "enable, full mode".
                         self.cfie_decorator_mode = Some(crate::cfie::CfieMode::Full);
-                        if let Some(args) = &d.args {
+                        if let Some(args_slice) = d.args {
+                            let args = self.arena.args(args_slice).to_vec();
                             for arg in args {
                                 let Some(name_sym) = arg.name else { continue };
                                 let aname = self.resolve_sym(name_sym).to_string();
-                                match (aname.as_str(), &arg.value.kind) {
+                                match (aname.as_str(), *self.arena.expr_kind(arg.value)) {
                                     ("mode", nsl_ast::expr::ExprKind::Ident(sym)) => {
-                                        let m = self.resolve_sym(*sym).to_string();
+                                        let m = self.resolve_sym(sym).to_string();
                                         self.cfie_decorator_mode =
                                             crate::cfie::CfieMode::parse(&m);
                                     }
                                     ("mode", nsl_ast::expr::ExprKind::StringLiteral(s)) => {
                                         self.cfie_decorator_mode =
-                                            crate::cfie::CfieMode::parse(s);
+                                            crate::cfie::CfieMode::parse(self.arena.str(s));
                                     }
                                     ("target", nsl_ast::expr::ExprKind::Ident(sym)) => {
                                         self.cfie_decorator_target =
-                                            Some(self.resolve_sym(*sym).to_string());
+                                            Some(self.resolve_sym(sym).to_string());
                                     }
                                     ("target", nsl_ast::expr::ExprKind::StringLiteral(s)) => {
-                                        self.cfie_decorator_target = Some(s.clone());
+                                        self.cfie_decorator_target =
+                                            Some(self.arena.str(s).to_string());
                                     }
                                     _ => {}
                                 }
@@ -978,9 +1004,9 @@ impl Compiler<'_> {
                     // being validated-then-dropped (the checker's arm at
                     // nsl-semantic/checker/stmt.rs validated and discarded
                     // it; same defect class as the @cfie gap above).
-                    if d.name.len() == 1
-                        && self.resolve_sym(d.name[0]) == "fase"
-                        && matches!(stmt.kind, StmtKind::TrainBlock(_))
+                    if d_name.len() == 1
+                        && self.resolve_sym(d_name[0]) == "fase"
+                        && matches!(inner_kind, StmtKind::TrainBlock(_))
                     {
                         let interner = self.interner;
                         let resolve = |s: nsl_ast::Symbol| -> String {
@@ -988,7 +1014,10 @@ impl Compiler<'_> {
                         };
                         let mut diags = Vec::new();
                         if let Some(cfg) = nsl_semantic::cftp::validate_fase_decorator(
-                            d, &resolve, &mut diags,
+                            &self.arena,
+                            d,
+                            &resolve,
+                            &mut diags,
                         ) {
                             // Invalid configs never get here: nsl-semantic
                             // already failed the compile during analysis.
@@ -1000,23 +1029,28 @@ impl Compiler<'_> {
                 }
 
                 // Check for @no_grad and @fuse on nested function definitions
-                if let StmtKind::FnDef(fn_def) = &stmt.kind {
-                    for d in decorators {
-                        if d.name.len() == 1 {
-                            let dname = self.resolve_sym(d.name[0]);
+                if let StmtKind::FnDef(fn_def) = inner_kind {
+                    for d in &decorators {
+                        let d_name = self.arena.symbols(d.name);
+                        if d_name.len() == 1 {
+                            let dname = self.resolve_sym(d_name[0]);
                             if dname == "no_grad" {
                                 self.registry.no_grad_defs.insert(fn_def.span);
                             } else if dname == "fp8_compute" {
                                 let fname = self.resolve_sym(fn_def.name).to_string();
                                 self.features.fp8_compute_fns.insert(fname);
                             } else if dname == "fuse" {
-                                self.validate_fuse_body(fn_def)?;
+                                self.validate_fuse_body(&fn_def)?;
                                 // Extract the op chain from the function body's return expression
                                 // and register it for fused kernel launch at call sites.
                                 let fname = self.resolve_sym(fn_def.name).to_string();
-                                let num_params = fn_def.params.len();
-                                if let Some(ret_expr) =
-                                    fn_def.body.stmts.iter().rev().find_map(|s| match &s.kind {
+                                let num_params = self.arena.params(fn_def.params).len();
+                                if let Some(ret_expr) = self
+                                    .arena
+                                    .stmts(fn_def.body.stmts)
+                                    .iter()
+                                    .rev()
+                                    .find_map(|&s| match *self.arena.stmt_kind(s) {
                                         StmtKind::Return(Some(e)) => Some(e),
                                         StmtKind::Expr(e) => Some(e),
                                         _ => None,
@@ -1027,7 +1061,11 @@ impl Compiler<'_> {
                                         interner.resolve(sym.0).map(|s| s.to_string())
                                     };
                                     if let Some((ops, _inputs)) =
-                                        crate::fusion::analyze_fusible_chain(ret_expr, &resolve)
+                                        crate::fusion::analyze_fusible_chain(
+                                            &self.arena,
+                                            ret_expr,
+                                            &resolve,
+                                        )
                                         && ops.len() >= 2
                                     {
                                         self.fusion
@@ -1048,19 +1086,108 @@ impl Compiler<'_> {
                 // `compile_options.dev_tools.inspect_enabled` is true and the stmt
                 // is a `let x = ...`.
                 if self.compile_options.dev_tools.inspect_enabled
-                    && let StmtKind::VarDecl { pattern, .. } = &stmt.kind
-                    && let PatternKind::Ident(target_sym) = &pattern.kind
+                    && let StmtKind::VarDecl { pattern, .. } = inner_kind
+                    && let PatternKind::Ident(target_sym) = *self.arena.pattern_kind(pattern)
                 {
-                    for d in decorators {
-                        if d.name.len() == 1
-                            && self.resolve_sym(d.name[0]) == "inspect"
+                    for d in &decorators {
+                        let d_name = self.arena.symbols(d.name);
+                        if d_name.len() == 1
+                            && self.resolve_sym(d_name[0]) == "inspect"
                         {
-                            self.emit_inspect_hook(builder, state, d, *target_sym)?;
+                            self.emit_inspect_hook(builder, state, d, target_sym)?;
                         }
                     }
                 }
             }
+            StmtKind::Fail(expr) => {
+                let err_val = self.compile_expr(builder, state, expr)?;
+                let expr_ty = self.node_type(self.arena.expr_id(expr)).clone();
+                let (tag_name, msg_val) = match &expr_ty {
+                    Type::Struct { name, fields } => {
+                        let tag = self.resolve_sym(*name).to_string();
+                        let msg = if fields
+                            .first()
+                            .is_some_and(|(fsym, _)| self.resolve_sym(*fsym) == "message")
+                        {
+                            builder.ins().load(
+                                cl_types::I64,
+                                cranelift_codegen::ir::MemFlagsData::trusted(),
+                                err_val,
+                                0,
+                            )
+                        } else {
+                            builder.ins().iconst(cl_types::I64, 0)
+                        };
+                        (tag, msg)
+                    }
+                    Type::Enum { name, .. } => {
+                        (self.resolve_sym(*name).to_string(), builder.ins().iconst(cl_types::I64, 0))
+                    }
+                    Type::Str => ("Error".to_string(), err_val),
+                    _ => ("Error".to_string(), builder.ins().iconst(cl_types::I64, 0)),
+                };
+                let tag_val = self.compile_string_literal(builder, &tag_name)?;
+                self.compile_call_by_name(builder, "nsl_error_set", &[tag_val, msg_val, err_val])?;
+                if state.in_main && state.catch_depth == 0 {
+                    self.compile_call_by_name(builder, "nsl_error_abort_if_uncaught", &[])?;
+                    let zero = builder.ins().iconst(cl_types::I32, 0);
+                    builder.ins().return_(&[zero]);
+                } else if !state.in_main {
+                    self.emit_dummy_fail_return(builder, state)?;
+                }
+            }
+            StmtKind::Provide { body, .. } => {
+                let stmts = self.arena.stmts(body.stmts).to_vec();
+                for s in stmts {
+                    self.compile_stmt(builder, state, s)?;
+                }
+            }
+            StmtKind::WithGrad { enabled, body } => {
+                let mode_val = builder.ins().iconst(cl_types::I8, i64::from(enabled));
+                self.compile_call_by_name(builder, "nsl_set_training_mode", &[mode_val])?;
+                let stmts = self.arena.stmts(body.stmts).to_vec();
+                for s in stmts {
+                    self.compile_stmt(builder, state, s)?;
+                }
+                let restore = builder.ins().iconst(cl_types::I8, 0);
+                self.compile_call_by_name(builder, "nsl_set_training_mode", &[restore])?;
+            }
         }
+        Ok(())
+    }
+
+    pub(crate) fn emit_dummy_fail_return(
+        &mut self,
+        builder: &mut FunctionBuilder,
+        state: &mut FuncState,
+    ) -> Result<(), CodegenError> {
+        for handle in state.param_syncs.clone() {
+            self.compile_call_by_name(builder, "nsl_train_params_free", &[handle])?;
+        }
+        self.free_tensor_temporaries(builder, state, None);
+        self.free_enclosing_loop_temporaries(builder, state);
+        self.emit_return_local_sweep(builder, state);
+        let _ = self.free_owned(builder, state, None);
+        let rets: Vec<cl_types::Type> = builder
+            .func
+            .signature
+            .returns
+            .iter()
+            .map(|p| p.value_type)
+            .collect();
+        let vals: Vec<Value> = rets
+            .iter()
+            .map(|&ty| {
+                if ty == cl_types::F64 {
+                    builder.ins().f64const(0.0)
+                } else if ty == cl_types::F32 {
+                    builder.ins().f32const(0.0)
+                } else {
+                    builder.ins().iconst(ty, 0)
+                }
+            })
+            .collect();
+        builder.ins().return_(&vals);
         Ok(())
     }
 
@@ -1070,7 +1197,7 @@ impl Compiler<'_> {
         &mut self,
         builder: &mut FunctionBuilder,
         state: &mut FuncState,
-        expr: &nsl_ast::expr::Expr,
+        expr: ExprId,
     ) -> Result<(), CodegenError> {
         // compile_nested_expr so a discarded owning result (bare
         // `user_fn(x)`, `y.sum()`) registers as a temporary and the
@@ -1091,34 +1218,23 @@ impl Compiler<'_> {
         Ok(())
     }
 
-    /// ELTLS Task 16.1: pre-scan a loop body block for top-level VarDecl
-    /// statements that have a simple Ident target, returning the list of
-    /// symbols. These symbols are candidates for pre-declaration in the
-    /// pre-loop scope so that their second-and-later rebinds are detected
-    /// as reassignments (firing eltls_clear_old_slot and freeing the
-    /// previous iteration's value).
-    ///
-    /// Conservative: does NOT filter by type here — nsl_tensor_free_if_valid
-    /// handles non-tensor values as runtime no-ops. Does NOT descend into
-    /// nested blocks (those are separate scopes and won't share state).
-    /// Skips Decorated VarDecls by unwrapping one level of Decorated.
     pub(crate) fn eltls_collect_loop_let_idents(
         &self,
-        stmts: &[nsl_ast::stmt::Stmt],
+        stmts: &[StmtId],
     ) -> Vec<nsl_ast::Symbol> {
         let mut out = Vec::new();
-        for stmt in stmts {
-            let inner = match &stmt.kind {
-                nsl_ast::stmt::StmtKind::Decorated { stmt, .. } => &stmt.kind,
+        for &stmt in stmts {
+            let inner = match *self.arena.stmt_kind(stmt) {
+                nsl_ast::stmt::StmtKind::Decorated { stmt, .. } => *self.arena.stmt_kind(stmt),
                 other => other,
             };
             if let nsl_ast::stmt::StmtKind::VarDecl { pattern, value, .. } = inner {
                 // Only top-level simple Ident targets
-                if let nsl_ast::pattern::PatternKind::Ident(sym) = &pattern.kind {
+                if let nsl_ast::pattern::PatternKind::Ident(sym) = *self.arena.pattern_kind(pattern) {
                     // Skip declarations with no initializer — nothing useful
                     // to free, and they wouldn't trigger eltls anyway.
                     if value.is_some() {
-                        out.push(*sym);
+                        out.push(sym);
                     }
                 }
             }
@@ -1195,9 +1311,10 @@ impl Compiler<'_> {
         &self,
         builder: &mut FunctionBuilder,
         state: &mut FuncState,
-        body: &nsl_ast::stmt::Block,
+        body: &Block,
     ) -> Vec<nsl_ast::Symbol> {
-        let mut syms = self.eltls_collect_loop_let_idents(&body.stmts);
+        let body_stmts = self.arena.stmts(body.stmts);
+        let mut syms = self.eltls_collect_loop_let_idents(body_stmts);
         for sym in self.loop_owned_bindings(state, body) {
             if !syms.contains(&sym) {
                 syms.push(sym);
@@ -1210,31 +1327,21 @@ impl Compiler<'_> {
         });
         let inserted = self.eltls_predeclare_loop_lets(builder, state, &syms);
 
-        // Dict twin (dict_lifetime.rs): zero-predeclare scan-admitted
-        // loop-body dict locals whose decl sits at THIS body's direct
-        // level, so the rebind clear and the return sweep always see a
-        // defined slot (0 on iteration one / when the loop never runs —
-        // free_dict_impl no-ops on 0). Deliberately NOT recorded in
-        // eltls_loop_predeclared: that set arms the TENSOR clear, whose
-        // free_if_valid must keep no-oping on dict handles; the dict
-        // rebind clear keys off state.dict_loop_predeclared, written
-        // below only when this pass creates the slot. The scan only
-        // admits decls in top-level loops, so this emission point
-        // dominates every later return.
-        let dict_syms: Vec<_> = body
-            .stmts
+        let dict_syms: Vec<_> = body_stmts
             .iter()
-            .filter_map(|s| {
-                let nsl_ast::stmt::StmtKind::VarDecl { pattern, .. } = &s.kind else {
+            .filter_map(|&s| {
+                let nsl_ast::stmt::StmtKind::VarDecl { pattern, .. } = *self.arena.stmt_kind(s)
+                else {
                     return None;
                 };
-                let nsl_ast::pattern::PatternKind::Ident(sym) = &pattern.kind else {
+                let nsl_ast::pattern::PatternKind::Ident(sym) = *self.arena.pattern_kind(pattern)
+                else {
                     return None;
                 };
-                (state.dict_loop_rebind.contains(sym)
-                    && !state.variables.contains_key(sym)
-                    && !state.param_symbols.contains(sym))
-                .then_some(*sym)
+                (state.dict_loop_rebind.contains(&sym)
+                    && !state.variables.contains_key(&sym)
+                    && !state.param_symbols.contains(&sym))
+                .then_some(sym)
             })
             .collect();
         if !dict_syms.is_empty() {
@@ -1276,8 +1383,12 @@ impl Compiler<'_> {
 
     /// Whether `value` names a local that releases what it holds, so that
     /// another name bound to it needs a reference of its own.
-    pub(crate) fn names_releasing_local(state: &FuncState, value: &nsl_ast::expr::Expr) -> bool {
-        Self::bare_ident(value).is_some_and(|source| {
+    pub(crate) fn names_releasing_local(
+        arena: &AstArena,
+        state: &FuncState,
+        value: ExprId,
+    ) -> bool {
+        Self::bare_ident(arena, value).is_some_and(|source| {
             state.variables.contains_key(&source)
                 && !state.param_symbols.contains(&source)
                 && !state.non_owning_symbols.contains(&source)
@@ -1291,10 +1402,10 @@ impl Compiler<'_> {
 
     /// The symbol an expression names when it is a bare identifier, through
     /// any parentheses.
-    fn bare_ident(expr: &nsl_ast::expr::Expr) -> Option<nsl_ast::Symbol> {
-        match &expr.kind {
-            nsl_ast::expr::ExprKind::Ident(sym) => Some(*sym),
-            nsl_ast::expr::ExprKind::Paren(inner) => Self::bare_ident(inner),
+    fn bare_ident(arena: &AstArena, expr: ExprId) -> Option<nsl_ast::Symbol> {
+        match *arena.expr_kind(expr) {
+            nsl_ast::expr::ExprKind::Ident(sym) => Some(sym),
+            nsl_ast::expr::ExprKind::Paren(inner) => Self::bare_ident(arena, inner),
             _ => None,
         }
     }
@@ -1422,12 +1533,13 @@ impl Compiler<'_> {
 
     /// Whether `expr` is a tuple literal that holds its own reference to every
     /// tensor in it, and holds nothing else that could reach a local's.
-    pub(crate) fn returns_own_tuple(&self, expr: &nsl_ast::expr::Expr) -> bool {
-        let ExprKind::TupleLiteral(items) = &crate::tuple_ownership::unparen(expr).kind else {
+    pub(crate) fn returns_own_tuple(&self, expr: ExprId) -> bool {
+        let ExprKind::TupleLiteral(items) = *self.arena.expr_kind(unparen(&self.arena, expr))
+        else {
             return false;
         };
-        items.iter().all(|item| {
-            let ty = self.node_type(item.id);
+        self.arena.exprs(items).iter().all(|&item| {
+            let ty = self.node_type(self.arena.expr_id(item));
             ty.is_tensor()
                 || matches!(ty, Type::Int | Type::Float | Type::Bool | Type::Str)
                 || matches!(ty, Type::F32 | Type::F64 | Type::Int32 | Type::Int64)
@@ -1724,23 +1836,29 @@ impl Compiler<'_> {
         }
     }
 
-    pub(crate) fn expr_is_dataloader_handle(&self, state: &FuncState, expr: &nsl_ast::expr::Expr) -> bool {
-        match &expr.kind {
+    pub(crate) fn expr_is_dataloader_handle(&self, state: &FuncState, expr: ExprId) -> bool {
+        match *self.arena.expr_kind(expr) {
             ExprKind::Call { callee, .. } => {
-                if let ExprKind::Ident(fn_sym) = &callee.kind {
-                    let name = self.resolve_sym(*fn_sym);
+                if let ExprKind::Ident(fn_sym) = *self.arena.expr_kind(callee) {
+                    let name = self.resolve_sym(fn_sym);
                     matches!(name, "DataLoader" | "TensorLoader")
                         && !self.registry.functions.contains_key(name)
                 } else {
                     false
                 }
             }
-            ExprKind::Ident(sym) => state.dataloader_symbols.contains(sym),
+            ExprKind::Ident(sym) => state.dataloader_symbols.contains(&sym),
             ExprKind::Paren(inner) => self.expr_is_dataloader_handle(state, inner),
-            ExprKind::BlockExpr(block) => block
-                .stmts
+            ExprKind::BlockExpr(block) => self
+                .arena
+                .stmts(block.stmts)
                 .last()
-                .is_some_and(|stmt| matches!(&stmt.kind, StmtKind::Expr(expr) if self.expr_is_dataloader_handle(state, expr))),
+                .is_some_and(|&stmt| {
+                    matches!(
+                        *self.arena.stmt_kind(stmt),
+                        StmtKind::Expr(expr) if self.expr_is_dataloader_handle(state, expr)
+                    )
+                }),
             ExprKind::IfExpr { then_expr, else_expr, .. } => {
                 self.expr_is_dataloader_handle(state, then_expr)
                     && self.expr_is_dataloader_handle(state, else_expr)
@@ -1749,14 +1867,20 @@ impl Compiler<'_> {
         }
     }
 
-    pub(crate) fn expr_is_borrowed_batch_handle(&self, state: &FuncState, expr: &nsl_ast::expr::Expr) -> bool {
-        match &expr.kind {
-            ExprKind::Ident(sym) => state.borrowed_batch_symbols.contains(sym),
+    pub(crate) fn expr_is_borrowed_batch_handle(&self, state: &FuncState, expr: ExprId) -> bool {
+        match *self.arena.expr_kind(expr) {
+            ExprKind::Ident(sym) => state.borrowed_batch_symbols.contains(&sym),
             ExprKind::Paren(inner) => self.expr_is_borrowed_batch_handle(state, inner),
-            ExprKind::BlockExpr(block) => block
-                .stmts
+            ExprKind::BlockExpr(block) => self
+                .arena
+                .stmts(block.stmts)
                 .last()
-                .is_some_and(|stmt| matches!(&stmt.kind, StmtKind::Expr(expr) if self.expr_is_borrowed_batch_handle(state, expr))),
+                .is_some_and(|&stmt| {
+                    matches!(
+                        *self.arena.stmt_kind(stmt),
+                        StmtKind::Expr(expr) if self.expr_is_borrowed_batch_handle(state, expr)
+                    )
+                }),
             ExprKind::IfExpr { then_expr, else_expr, .. } => {
                 self.expr_is_borrowed_batch_handle(state, then_expr)
                     && self.expr_is_borrowed_batch_handle(state, else_expr)
@@ -1766,7 +1890,7 @@ impl Compiler<'_> {
     }
 
     /// Check if an iterable expression is a real DataLoader handle.
-    pub(crate) fn is_dataloader_iterable(&self, state: &FuncState, iterable: &nsl_ast::expr::Expr) -> bool {
+    pub(crate) fn is_dataloader_iterable(&self, state: &FuncState, iterable: ExprId) -> bool {
         self.expr_is_dataloader_handle(state, iterable)
     }
 
@@ -2067,6 +2191,18 @@ impl Compiler<'_> {
     ///
     /// Callers needing the negation (v-allocation) invert the returned
     /// value (`icmp_imm == 0`) rather than re-deriving the inverse.
+    pub(crate) fn emit_muon_route_and_rank2(
+        &mut self,
+        builder: &mut FunctionBuilder,
+        is_muon: Value,
+        param: Value,
+    ) -> Result<Value, CodegenError> {
+        let ndim = self.compile_call_by_name(builder, "nsl_tensor_ndim", &[param])?;
+        let two_c = builder.ins().iconst(cl_types::I64, 2);
+        let is_rank2 = builder.ins().icmp(IntCC::Equal, ndim, two_c);
+        Ok(builder.ins().band(is_muon, is_rank2))
+    }
+
     pub(crate) fn emit_muon_route_predicate(
         &mut self,
         builder: &mut FunctionBuilder,
@@ -2232,6 +2368,54 @@ impl Compiler<'_> {
         Ok(())
     }
 
+    #[allow(clippy::too_many_arguments)]
+    pub(crate) fn emit_clip_and_adamw_multi_launch(
+        &mut self,
+        builder: &mut FunctionBuilder,
+        lists: (Value, Value, Value, Value),
+        sc: &crate::stmt_fase::FusedAdamwScalars,
+        lr: Value,
+        bcs: (Value, Value),
+        exempt: (Value, Value),
+        max_norm: Value,
+        keep_mp: bool,
+    ) -> Result<(), CodegenError> {
+        let (param_list, state_list_1, state_list_2, accum) = lists;
+        let (bc1_inv, bc2_inv) = bcs;
+        let (exempt_list, exempt_nr2) = exempt;
+        let b1 = builder.ins().f64const(sc.beta1);
+        let omb1 = builder.ins().f64const(sc.one_minus_beta1);
+        let b2 = builder.ins().f64const(sc.beta2);
+        let omb2 = builder.ins().f64const(sc.one_minus_beta2);
+        let eps = builder.ins().f64const(sc.eps);
+        let wd = builder.ins().f64const(sc.wd);
+        let keep_v = builder.ins().iconst(cl_types::I64, i64::from(keep_mp));
+        let args = [
+            param_list,
+            state_list_1,
+            state_list_2,
+            accum,
+            lr,
+            b1,
+            omb1,
+            b2,
+            omb2,
+            eps,
+            wd,
+            bc1_inv,
+            bc2_inv,
+            exempt_list,
+            exempt_nr2,
+            max_norm,
+            keep_v,
+        ];
+        self.compile_call_by_name(builder, "nsl_fase_clip_and_adamw_step_multi", &args)?;
+        if keep_mp {
+            self.compile_call_by_name(builder, "nsl_accum_mark_fresh", &[accum])?;
+        }
+        Ok(())
+    }
+
     /// Item 12: how a train-loop callback body touches the streamed model θ.
     /// Under `--weight-stream` params are EVICTED (`t.data == null`) when a
     /// callback runs, so a model-field read launches on a null pointer (the
@@ -2240,11 +2424,11 @@ impl Compiler<'_> {
     /// into a compile-time-inserted residency window.
     fn analyze_callback_model_touch(
         &self,
-        block: &nsl_ast::stmt::Block,
+        block: &Block,
         model_sym: nsl_ast::Symbol,
     ) -> CallbackModelTouch {
         let mut acc = CallbackModelTouch::default();
-        for stmt in &block.stmts {
+        for &stmt in self.arena.stmts(block.stmts) {
             self.walk_stmt_model_touch(stmt, model_sym, &mut acc);
         }
         // The walker above classifies reads and writes, but it walks only the
@@ -2265,50 +2449,38 @@ impl Compiler<'_> {
         acc
     }
 
-    /// Whether a callback body references the trained model anywhere, read
-    /// conservatively: the model's name in any expression or statement
-    /// (through the AST visitor, which walks every kind that holds one), any
-    /// expression the type checker typed as a model (an alias bound before the
-    /// block, `let m2 = m`, or a submodule, `let blk = m.b1`), and any
-    /// statement kind the visitor does not descend into. With
-    /// `exempt_model_save`, the model passed as `model_save`'s first argument
-    /// does not count (it writes the exact f32 masters of bf16-stored
-    /// parameters). What it cannot see is a tensor alias of one parameter
-    /// (`let w = m.b1.w` before the block): the runtime stops a host read of a
-    /// stored parameter, and the device kernels refuse a dtype they do not
-    /// read. Returns the first reference found, as written.
     fn callback_references_model(
         &self,
-        block: &nsl_ast::stmt::Block,
+        block: &Block,
         model_sym: nsl_ast::Symbol,
         exempt_model_save: bool,
     ) -> Option<String> {
-        use nsl_ast::expr::{Expr, ExprKind as E};
+        use nsl_ast::expr::ExprKind as E;
         use nsl_ast::visitor::{Visitor, walk_expr, walk_stmt};
 
         struct Scan<'a> {
-            is_model: &'a dyn Fn(&Expr) -> bool,
-            describe: &'a dyn Fn(&Expr) -> String,
+            is_model: &'a dyn Fn(ExprId) -> bool,
+            describe: &'a dyn Fn(ExprId) -> String,
             is_model_save: &'a dyn Fn(nsl_ast::Symbol) -> bool,
             exempt_model_save: bool,
             found: Option<String>,
         }
         impl Visitor for Scan<'_> {
-            fn visit_stmt(&mut self, s: &Stmt) {
+            fn visit_stmt(&mut self, arena: &AstArena, s: StmtId) {
                 if self.found.is_some() {
                     return;
                 }
                 if matches!(
-                    s.kind,
+                    *arena.stmt_kind(s),
                     StmtKind::QuantBlock(_) | StmtKind::ServeBlock(_) | StmtKind::DatatypeDef(_)
                 ) {
                     // Not walked by the visitor: count it as a reference.
                     self.found = Some("a statement the analysis does not walk".to_string());
                     return;
                 }
-                walk_stmt(self, s);
+                walk_stmt(self, arena, s);
             }
-            fn visit_expr(&mut self, e: &Expr) {
+            fn visit_expr(&mut self, arena: &AstArena, e: ExprId) {
                 if self.found.is_some() {
                     return;
                 }
@@ -2316,30 +2488,30 @@ impl Compiler<'_> {
                     self.found = Some((self.describe)(e));
                     return;
                 }
-                if let E::Call { callee, args } = &e.kind
+                if let E::Call { callee, args } = *arena.expr_kind(e)
                     && self.exempt_model_save
-                    && matches!(&callee.kind, E::Ident(s) if (self.is_model_save)(*s))
+                    && matches!(*arena.expr_kind(callee), E::Ident(s) if (self.is_model_save)(s))
                 {
-                    for (i, a) in args.iter().enumerate() {
+                    for (i, a) in arena.args(args).iter().enumerate() {
                         if i == 0
-                            && (self.is_model)(&a.value)
-                            && matches!(a.value.kind, E::Ident(_))
+                            && (self.is_model)(a.value)
+                            && matches!(*arena.expr_kind(a.value), E::Ident(_))
                         {
                             continue;
                         }
-                        self.visit_expr(&a.value);
+                        self.visit_expr(arena, a.value);
                     }
                     return;
                 }
-                walk_expr(self, e);
+                walk_expr(self, arena, e);
             }
         }
 
-        let is_model = |e: &Expr| {
-            matches!(e.kind, E::Ident(s) if s == model_sym)
-                || matches!(self.node_type(e.id), Type::Model { .. })
+        let is_model = |e: ExprId| {
+            matches!(*self.arena.expr_kind(e), E::Ident(s) if s == model_sym)
+                || matches!(self.node_type(self.arena.expr_id(e)), Type::Model { .. })
         };
-        let describe = |e: &Expr| {
+        let describe = |e: ExprId| {
             self.model_access_path(e)
                 .unwrap_or_else(|| self.resolve_sym(model_sym).to_string())
         };
@@ -2351,53 +2523,45 @@ impl Compiler<'_> {
             exempt_model_save,
             found: None,
         };
-        for stmt in &block.stmts {
-            scan.visit_stmt(stmt);
+        for &stmt in self.arena.stmts(block.stmts) {
+            scan.visit_stmt(&self.arena, stmt);
         }
         scan.found
     }
 
-    /// `param_dtype=`: a description of the first model access in a callback
-    /// body, or `None` when the body does not reference the model (the
-    /// conservative [`Self::callback_references_model`], with `model_save`
-    /// of the model allowed).
     pub(crate) fn callback_model_access(
         &self,
-        block: &nsl_ast::stmt::Block,
+        block: &Block,
         model_sym: nsl_ast::Symbol,
     ) -> Option<String> {
         self.callback_references_model(block, model_sym, true)
     }
 
-    /// NSL in-place tensor mutators — the only calls that write a param
-    /// through a receiver/dest operand (`copy_data(dest, src)`,
-    /// `zero_inplace(t)`, the `nsl_tensor_{op}_inplace` family). Everything
-    /// else is functional (returns a fresh tensor).
     fn is_inplace_mutator(name: &str) -> bool {
         matches!(name, "copy_data" | "copy_") || name.ends_with("_inplace")
     }
 
     /// Root identifier of an lvalue/access chain (`model.enc.w[0]` -> `model`).
-    fn expr_root_ident(e: &nsl_ast::expr::Expr) -> Option<nsl_ast::Symbol> {
+    fn expr_root_ident(&self, e: ExprId) -> Option<nsl_ast::Symbol> {
         use nsl_ast::expr::ExprKind as E;
-        match &e.kind {
-            E::Ident(s) => Some(*s),
-            E::MemberAccess { object, .. } => Self::expr_root_ident(object),
-            E::Subscript { object, .. } => Self::expr_root_ident(object),
-            E::Paren(inner) => Self::expr_root_ident(inner),
+        match *self.arena.expr_kind(e) {
+            E::Ident(s) => Some(s),
+            E::MemberAccess { object, .. } => self.expr_root_ident(object),
+            E::Subscript { object, .. } => self.expr_root_ident(object),
+            E::Paren(inner) => self.expr_root_ident(inner),
             _ => None,
         }
     }
 
     /// Dotted path of a model-rooted member chain, for the diagnostic
     /// (`model.encoder.weight`). Best-effort — falls back to the model name.
-    fn model_access_path(&self, e: &nsl_ast::expr::Expr) -> Option<String> {
+    fn model_access_path(&self, e: ExprId) -> Option<String> {
         use nsl_ast::expr::ExprKind as E;
-        match &e.kind {
-            E::Ident(s) => Some(self.resolve_sym(*s).to_string()),
+        match *self.arena.expr_kind(e) {
+            E::Ident(s) => Some(self.resolve_sym(s).to_string()),
             E::MemberAccess { object, member } => {
                 let base = self.model_access_path(object)?;
-                Some(format!("{base}.{}", self.resolve_sym(*member)))
+                Some(format!("{base}.{}", self.resolve_sym(member)))
             }
             E::Subscript { object, .. } => self.model_access_path(object),
             E::Paren(inner) => self.model_access_path(inner),
@@ -2407,15 +2571,15 @@ impl Compiler<'_> {
 
     fn walk_stmt_model_touch(
         &self,
-        stmt: &nsl_ast::stmt::Stmt,
+        stmt: StmtId,
         model_sym: nsl_ast::Symbol,
         acc: &mut CallbackModelTouch,
     ) {
         use nsl_ast::stmt::StmtKind as S;
-        match &stmt.kind {
+        match *self.arena.stmt_kind(stmt) {
             S::Assign { target, value, .. } => {
                 // A write whose lvalue is rooted at the model mutates θ.
-                if Self::expr_root_ident(target) == Some(model_sym) {
+                if self.expr_root_ident(target) == Some(model_sym) {
                     acc.touches = true;
                     acc.may_write = true;
                     if acc.first_path.is_none() {
@@ -2433,7 +2597,7 @@ impl Compiler<'_> {
                 // conservatively treat any model-rooted binding as a possible
                 // write (writeback=1 is always safe — for an unmutated param
                 // device==mirror, so the extra DtoH is byte-identical).
-                if Self::expr_root_ident(v) == Some(model_sym) {
+                if self.expr_root_ident(v) == Some(model_sym) {
                     acc.touches = true;
                     acc.may_write = true;
                     if acc.first_path.is_none() {
@@ -2452,30 +2616,30 @@ impl Compiler<'_> {
                 else_block,
             } => {
                 self.walk_expr_model_touch(condition, model_sym, acc);
-                for s in &then_block.stmts {
+                for &s in self.arena.stmts(then_block.stmts) {
                     self.walk_stmt_model_touch(s, model_sym, acc);
                 }
-                for (c, b) in elif_clauses {
-                    self.walk_expr_model_touch(c, model_sym, acc);
-                    for s in &b.stmts {
+                for &(elif_cond, elif_body) in self.arena.elifs(elif_clauses) {
+                    self.walk_expr_model_touch(elif_cond, model_sym, acc);
+                    for &s in self.arena.stmts(elif_body.stmts) {
                         self.walk_stmt_model_touch(s, model_sym, acc);
                     }
                 }
                 if let Some(b) = else_block {
-                    for s in &b.stmts {
+                    for &s in self.arena.stmts(b.stmts) {
                         self.walk_stmt_model_touch(s, model_sym, acc);
                     }
                 }
             }
             S::For { iterable, body, .. } => {
                 self.walk_expr_model_touch(iterable, model_sym, acc);
-                for s in &body.stmts {
+                for &s in self.arena.stmts(body.stmts) {
                     self.walk_stmt_model_touch(s, model_sym, acc);
                 }
             }
             S::While { condition, body } => {
                 self.walk_expr_model_touch(condition, model_sym, acc);
-                for s in &body.stmts {
+                for &s in self.arena.stmts(body.stmts) {
                     self.walk_stmt_model_touch(s, model_sym, acc);
                 }
             }
@@ -2484,14 +2648,14 @@ impl Compiler<'_> {
             // the #395 crash returns (e.g. `@no_grad: print(m.x.sum())`).
             S::WhileLet { expr, body, .. } => {
                 self.walk_expr_model_touch(expr, model_sym, acc);
-                for s in &body.stmts {
+                for &s in self.arena.stmts(body.stmts) {
                     self.walk_stmt_model_touch(s, model_sym, acc);
                 }
             }
             S::Match { subject, arms } => {
                 self.walk_expr_model_touch(subject, model_sym, acc);
-                for arm in arms {
-                    for s in &arm.body.stmts {
+                for arm in self.arena.match_arms(arms) {
+                    for &s in self.arena.stmts(arm.body.stmts) {
                         self.walk_stmt_model_touch(s, model_sym, acc);
                     }
                 }
@@ -2505,20 +2669,20 @@ impl Compiler<'_> {
 
     fn walk_expr_model_touch(
         &self,
-        e: &nsl_ast::expr::Expr,
+        e: ExprId,
         model_sym: nsl_ast::Symbol,
         acc: &mut CallbackModelTouch,
     ) {
         use nsl_ast::expr::ExprKind as E;
-        match &e.kind {
-            E::Ident(s) if *s == model_sym => {
+        match *self.arena.expr_kind(e) {
+            E::Ident(s) if s == model_sym => {
                 acc.touches = true;
                 if acc.first_path.is_none() {
-                    acc.first_path = Some(self.resolve_sym(*s).to_string());
+                    acc.first_path = Some(self.resolve_sym(s).to_string());
                 }
             }
             E::MemberAccess { object, .. } => {
-                if Self::expr_root_ident(e) == Some(model_sym) {
+                if self.expr_root_ident(e) == Some(model_sym) {
                     acc.touches = true;
                     if acc.first_path.is_none() {
                         acc.first_path = self.model_access_path(e);
@@ -2527,54 +2691,39 @@ impl Compiler<'_> {
                 self.walk_expr_model_touch(object, model_sym, acc);
             }
             E::Call { callee, args } => {
-                // Only a genuine IN-PLACE mutator (`copy_data(m.x, ..)`,
-                // `m.x.add_inplace(..)`, any `*_inplace`) writes θ. Functional
-                // methods (`.sum()`, `.transpose()`, `.mean()`) return new
-                // tensors and never mutate the receiver, so they are read-only
-                // — flagging them would force a needless full-model writeback
-                // on every logging callback. The callee name is the free-fn
-                // ident or the method member.
-                let callee_name = match &callee.kind {
-                    E::Ident(s) => Some(self.resolve_sym(*s).to_string()),
+                let callee_name = match *self.arena.expr_kind(callee) {
+                    E::Ident(s) => Some(self.resolve_sym(s).to_string()),
                     E::MemberAccess { member, .. } => {
-                        Some(self.resolve_sym(*member).to_string())
+                        Some(self.resolve_sym(member).to_string())
                     }
                     _ => None,
                 };
                 let is_mutator = callee_name.as_deref().is_some_and(Self::is_inplace_mutator);
-                // A FREE-FN call passing a model-rooted param to a callee that
-                // is not a known read-only sink could mutate that param in
-                // place (`my_ema(m.field, ..)`), so treat it conservatively as
-                // a write. `print`/`model_save` provably don't mutate their
-                // tensor args. Method calls are covered by the mutator check
-                // above (functional methods return fresh tensors).
-                let is_free_fn = matches!(&callee.kind, E::Ident(_));
+                let is_free_fn = matches!(*self.arena.expr_kind(callee), E::Ident(_));
                 let is_readonly_sink = callee_name
                     .as_deref()
                     .is_some_and(|n| matches!(n, "print" | "model_save"));
                 let unknown_free_fn_write =
                     is_free_fn && !is_readonly_sink && !Self::is_inplace_mutator(callee_name.as_deref().unwrap_or(""));
+                let args_slice = self.arena.args(args);
                 if is_mutator || unknown_free_fn_write {
-                    // Dest is the model-rooted operand: the receiver for the
-                    // method form (`m.x.add_inplace(..)`), an arg for the
-                    // free-fn form (`copy_data(m.x, ..)` / `my_ema(m.x, ..)`).
-                    let receiver_model = matches!(&callee.kind, E::MemberAccess { object, .. }
-                        if Self::expr_root_ident(object) == Some(model_sym));
-                    let arg_model = args
+                    let receiver_model = matches!(*self.arena.expr_kind(callee), E::MemberAccess { object, .. }
+                        if self.expr_root_ident(object) == Some(model_sym));
+                    let arg_model = args_slice
                         .iter()
-                        .any(|a| Self::expr_root_ident(&a.value) == Some(model_sym));
+                        .any(|a| self.expr_root_ident(a.value) == Some(model_sym));
                     if receiver_model || arg_model {
                         acc.touches = true;
                         acc.may_write = true;
                         if acc.first_path.is_none() {
-                            acc.first_path = args
+                            acc.first_path = args_slice
                                 .iter()
                                 .find_map(|a| {
-                                    (Self::expr_root_ident(&a.value) == Some(model_sym))
-                                        .then(|| self.model_access_path(&a.value))
+                                    (self.expr_root_ident(a.value) == Some(model_sym))
+                                        .then(|| self.model_access_path(a.value))
                                         .flatten()
                                 })
-                                .or_else(|| match &callee.kind {
+                                .or_else(|| match *self.arena.expr_kind(callee) {
                                     E::MemberAccess { object, .. } => {
                                         self.model_access_path(object)
                                     }
@@ -2584,8 +2733,8 @@ impl Compiler<'_> {
                     }
                 }
                 self.walk_expr_model_touch(callee, model_sym, acc);
-                for a in args {
-                    self.walk_expr_model_touch(&a.value, model_sym, acc);
+                for a in args_slice {
+                    self.walk_expr_model_touch(a.value, model_sym, acc);
                 }
             }
             E::BinaryOp { left, right, .. } => {
@@ -2603,13 +2752,13 @@ impl Compiler<'_> {
                 self.walk_expr_model_touch(object, model_sym, acc)
             }
             E::ListLiteral(xs) | E::TupleLiteral(xs) => {
-                for x in xs {
+                for &x in self.arena.exprs(xs) {
                     self.walk_expr_model_touch(x, model_sym, acc);
                 }
             }
             E::FString(parts) => {
-                for p in parts {
-                    if let nsl_ast::expr::FStringPart::Expr(x) = p {
+                for p in self.arena.fstring_parts(parts) {
+                    if let nsl_ast::expr::FStringPart::Expr(x) = *p {
                         self.walk_expr_model_touch(x, model_sym, acc);
                     }
                 }
@@ -2628,7 +2777,7 @@ impl Compiler<'_> {
     pub(crate) fn emit_callback_residency_open(
         &mut self,
         builder: &mut FunctionBuilder,
-        body: &nsl_ast::stmt::Block,
+        body: &Block,
         model_sym: nsl_ast::Symbol,
         cb_name: &str,
     ) -> Result<Option<bool>, CodegenError> {
@@ -2920,9 +3069,7 @@ impl Compiler<'_> {
     ///      and `nsl_pipeline_destroy()`.
     ///
     pub(crate) fn is_trainable_param_name(&self, param_name: &str) -> bool {
-        is_trainable_param_leaf_name(param_name)
-            && !self.is_buffer_param_path(param_name)
-            && !self.is_frozen_param_path(param_name)
+        !self.is_buffer_param_path(param_name) && !self.is_frozen_param_path(param_name)
     }
 
     /// Whether `path` (`m.blocks.0.buf`) names a `Buffer<...>` field of the
@@ -2978,8 +3125,7 @@ impl Compiler<'_> {
             .into_iter()
             .filter(|p| {
                 let leaf = p.rsplit('.').next().unwrap_or(p);
-                is_trainable_param_leaf_name(p)
-                    && !self.is_buffer_param_path(p)
+                !self.is_buffer_param_path(p)
                     && !crate::expr::access::is_synthesized_adapter_field_name(leaf)
             })
             .collect();
@@ -3147,8 +3293,8 @@ impl Compiler<'_> {
             None => Ok(()),
             Some((path, true)) => Err(CodegenError::new(format!(
                 "{what}(): `{path}` is a `[Tensor; N]` field, whose tensors are never trained or \
-                 saved: declare them as separate fields, or give the field a name starting with \
-                 `_` if it holds no parameters"
+                 saved: declare them as separate fields, or mark the field `buffer` if it holds \
+                 no trainable parameters"
             ))),
             Some((path, false)) => Err(CodegenError::new(format!(
                 "{what}(): `{path}` holds parameters in a list, dict or tuple, which are never \
@@ -3190,7 +3336,11 @@ impl Compiler<'_> {
                     // Not `Buffer`: the optimizer never updates one, so
                     // there is nothing to refuse.
                     if matches!(element, "Tensor" | "Param") {
-                        (!field.name.starts_with('_')).then(|| (path.clone(), true))
+                        (!self
+                            .models
+                            .model_buffer_fields
+                            .contains(&(type_name.to_string(), field.name.clone())))
+                        .then(|| (path.clone(), true))
                     } else {
                         self.container_param_path(&format!("{path}.0"), element, depth + 1)
                     }
@@ -3579,7 +3729,7 @@ impl Compiler<'_> {
     }
 
     /// Emit the runtime in-place-suppression guard around a source-AD FORWARD
-    /// primal pass. Raise (`on=true`) before lowering the forward `WengertList`
+    /// primal pass. Raise (`on=true`) before lowering the forward `WengertTape`
     /// so FBIP does not overwrite a uniquely-owned input the adjoint still reads
     /// (e.g. `silu(x@W)`'s matmul temp, refcount 1, feeding an input-reading
     /// `SiluBackward`); lower (`on=false`) before the adjoint pass so backward
@@ -3719,7 +3869,8 @@ impl Compiler<'_> {
                     .iter()
                     .map(|field| {
                         let leaf = match field.kind {
-                            FieldKind::Tensor | FieldKind::Buffer | FieldKind::Nested => FieldLeaf::Tensor,
+                            FieldKind::Tensor | FieldKind::Nested => FieldLeaf::Tensor,
+                            FieldKind::Buffer => FieldLeaf::Buffer,
                             FieldKind::Scalar if field.cl_type == cl_types::F64 => FieldLeaf::Float,
                             FieldKind::Scalar if field.cl_type == cl_types::I64 => FieldLeaf::Int,
                             FieldKind::Scalar => FieldLeaf::Opaque("a `bool` or a narrow number"),
@@ -3772,12 +3923,12 @@ impl Compiler<'_> {
             .filter(|name| self.types.struct_layouts.contains_key(name))
     }
 
-    fn resolve_source_ad_expr_name(&self, expr: &nsl_ast::expr::Expr) -> Option<String> {
-        match &expr.kind {
-            ExprKind::Ident(sym) => Some(self.resolve_sym(*sym).to_string()),
+    fn resolve_source_ad_expr_name(&self, expr: ExprId) -> Option<String> {
+        match *self.arena.expr_kind(expr) {
+            ExprKind::Ident(sym) => Some(self.resolve_sym(sym).to_string()),
             ExprKind::MemberAccess { object, member } => {
                 let prefix = self.resolve_source_ad_expr_name(object)?;
-                let member_name = self.resolve_sym(*member).to_string();
+                let member_name = self.resolve_sym(member).to_string();
                 Some(format!("{}.{}", prefix, member_name))
             }
             _ => None,
@@ -3787,10 +3938,10 @@ impl Compiler<'_> {
     pub(crate) fn resolve_source_ad_expr_var_id(
         &self,
         extractor: &crate::source_ad::WengertExtractor<'_>,
-        expr: &nsl_ast::expr::Expr,
+        expr: ExprId,
     ) -> Option<crate::wengert::VarId> {
-        match &expr.kind {
-            ExprKind::Ident(sym) => extractor.symbol_var_map().get(sym).copied(),
+        match *self.arena.expr_kind(expr) {
+            ExprKind::Ident(sym) => extractor.symbol_var_map().get(&sym).copied(),
             ExprKind::MemberAccess { .. } => {
                 let name = self.resolve_source_ad_expr_name(expr)?;
                 extractor
@@ -3798,9 +3949,15 @@ impl Compiler<'_> {
                     .iter()
                     .find_map(|(compound_name, vid)| (compound_name == &name).then_some(*vid))
                     .or_else(|| {
-                        extractor.wengert_list().var_names.iter().find_map(
-                            |(vid, existing_name)| (existing_name == &name).then_some(*vid),
-                        )
+                        extractor
+                            .wengert_list()
+                            .var_names
+                            .iter()
+                            .enumerate()
+                            .find_map(|(vid, existing_name)| {
+                                (existing_name.as_deref() == Some(name.as_str()))
+                                    .then_some(vid as crate::wengert::VarId)
+                            })
                     })
             }
             _ => None,
@@ -3959,7 +4116,9 @@ pub(crate) fn glob_match(pattern: &str, text: &str) -> bool {
 /// from `invoke_cpdt_if_enabled` via `&compiler.interner`) and is
 /// straightforward to unit-test with a local `Interner`. Missing symbols
 /// resolve to `"<unknown>"` to mirror `Compiler::resolve_sym`.
+#[cfg(feature = "experimental-cpdt")]
 pub(crate) fn adamw_from_train_block(
+    arena: &AstArena,
     train: Option<&nsl_ast::block::TrainBlock>,
     interner: &nsl_lexer::Interner,
 ) -> crate::cpdt_optim::AdamWHyperparams {
@@ -3970,7 +4129,8 @@ pub(crate) fn adamw_from_train_block(
     };
 
     let Ok(cfg) = nsl_semantic::optim_config::resolve_optim_config(
-        &train.sections,
+        arena,
+        train.sections,
         train.span,
         &|sym| interner.resolve(sym.0).unwrap_or("<unknown>").to_string(),
         nsl_semantic::train_config::TrainConfigPurpose::UserTrainBlock,
@@ -3989,17 +4149,13 @@ pub(crate) fn adamw_from_train_block(
 
 #[cfg(test)]
 mod tests {
-    use super::{
-        adamw_from_train_block, classify_source_ad_param_name, is_trainable_param_leaf_name,
-        SourceAdParamDiagnosticKind,
-    };
+    use super::{classify_source_ad_param_name, SourceAdParamDiagnosticKind};
     use std::collections::HashSet;
 
     #[test]
     fn source_ad_param_classification_separates_tensor_and_non_tensor_noise() {
-        // `m.blocks.0.pos_cache` stands for a `Buffer<...>` field: a tensor
-        // the walk reports, with a trainable-looking leaf name, that the
-        // trainable set leaves out by its declared kind.
+        // `m.blocks.0.pos_cache` and `m.blocks.0.attn.rope.inv_freq` stand
+        // for `buffer` fields excluded from the trainable set by FieldKind::Buffer.
         let tensor_paths: HashSet<String> = [
             "m.blocks.0.attn.wq".to_string(),
             "m.blocks.0.attn._dropout_p".to_string(),
@@ -4008,22 +4164,16 @@ mod tests {
         ]
         .into_iter()
         .collect();
-        let trainable: HashSet<String> = tensor_paths
-            .iter()
-            .filter(|p| is_trainable_param_leaf_name(p) && p.as_str() != "m.blocks.0.pos_cache")
-            .cloned()
-            .collect();
-
-        assert!(is_trainable_param_leaf_name("m.blocks.0.attn.wq"));
-        assert!(!is_trainable_param_leaf_name("m.blocks.0.attn._dropout_p"));
-        assert!(!is_trainable_param_leaf_name(
-            "m.blocks.0.attn.rope.inv_freq"
-        ));
-        assert!(is_trainable_param_leaf_name("m.blocks.0.pos_cache"));
+        let trainable: HashSet<String> = [
+            "m.blocks.0.attn.wq".to_string(),
+            "m.blocks.0.attn._dropout_p".to_string(),
+        ]
+        .into_iter()
+        .collect();
 
         let classify = |name: &str| classify_source_ad_param_name(name, &tensor_paths, &trainable);
         assert_eq!(classify("m.blocks.0.attn.wq"), SourceAdParamDiagnosticKind::Trainable);
-        assert_eq!(classify("m.blocks.0.attn._dropout_p"), SourceAdParamDiagnosticKind::IgnoredConfig);
+        assert_eq!(classify("m.blocks.0.attn._dropout_p"), SourceAdParamDiagnosticKind::Trainable);
         assert_eq!(
             classify("m.blocks.0.attn.rope.inv_freq"),
             SourceAdParamDiagnosticKind::IgnoredConfig,
@@ -4031,25 +4181,18 @@ mod tests {
         assert_eq!(classify("m.blocks.0.pos_cache"), SourceAdParamDiagnosticKind::IgnoredConfig);
         assert_eq!(classify("m.blocks.0.attn_norm.eps"), SourceAdParamDiagnosticKind::IgnoredNonTensor);
     }
+}
 
-    // ── Task 2: adamw_from_train_block helper ───────────────────────────
-    //
-    // Build small TrainBlock fixtures directly (simpler than running the
-    // parser + semantic passes just to get AST shape we control).
+#[cfg(all(test, feature = "experimental-cpdt"))]
+mod cpdt_tests {
+    use super::adamw_from_train_block;
+    use nsl_ast::arena::{AstArena, ExprId};
     use nsl_ast::block::{TrainBlock, TrainSection};
-    use nsl_ast::expr::{Arg, Expr, ExprKind};
-    use nsl_ast::{NodeId, Span, Symbol};
+    use nsl_ast::expr::{Arg, ExprKind};
+    use nsl_ast::{Span, Symbol};
     use nsl_lexer::Interner;
 
-    fn mk_expr(kind: ExprKind) -> Expr {
-        Expr {
-            kind,
-            span: Span::dummy(),
-            id: NodeId::next(),
-        }
-    }
-
-    fn mk_arg(name: Option<Symbol>, value: Expr) -> Arg {
+    fn mk_arg(name: Option<Symbol>, value: ExprId) -> Arg {
         Arg {
             name,
             value,
@@ -4060,7 +4203,8 @@ mod tests {
     #[test]
     fn adamw_hyperparams_default_when_no_train_block() {
         let interner: Interner = Interner::new();
-        let hp = adamw_from_train_block(None, &interner);
+        let arena = AstArena::new();
+        let hp = adamw_from_train_block(&arena, None, &interner);
         let d = crate::cpdt_optim::AdamWHyperparams::default();
         assert!((hp.beta1 - d.beta1).abs() < 1e-12);
         assert!((hp.beta2 - d.beta2).abs() < 1e-12);
@@ -4070,25 +4214,27 @@ mod tests {
     #[test]
     fn adamw_hyperparams_derived_from_train_block() {
         let mut interner: Interner = Interner::new();
+        let mut arena = AstArena::new();
         let adamw_sym = Symbol(interner.get_or_intern("AdamW"));
         let beta1_sym = Symbol(interner.get_or_intern("beta1"));
         let beta2_sym = Symbol(interner.get_or_intern("beta2"));
 
         // optimizer = AdamW(beta1=0.85, beta2=0.99)
-        let callee = Box::new(mk_expr(ExprKind::Ident(adamw_sym)));
-        let args = vec![
-            mk_arg(Some(beta1_sym), mk_expr(ExprKind::FloatLiteral(0.85))),
-            mk_arg(Some(beta2_sym), mk_expr(ExprKind::FloatLiteral(0.99))),
-        ];
-        let opt_call = mk_expr(ExprKind::Call { callee, args });
+        let callee = arena.alloc_expr(ExprKind::Ident(adamw_sym), Span::dummy());
+        let v1 = arena.alloc_expr(ExprKind::FloatLiteral(0.85), Span::dummy());
+        let v2 = arena.alloc_expr(ExprKind::FloatLiteral(0.99), Span::dummy());
+        let args = arena.alloc_args([mk_arg(Some(beta1_sym), v1), mk_arg(Some(beta2_sym), v2)]);
+        let opt_call = arena.alloc_expr(ExprKind::Call { callee, args }, Span::dummy());
 
+        let config = arena.alloc_args(std::iter::empty());
+        let sections = arena.alloc_train_sections([TrainSection::Optimizer(opt_call)]);
         let train = TrainBlock {
-            config: vec![],
-            sections: vec![TrainSection::Optimizer(opt_call)],
+            config,
+            sections,
             span: Span::dummy(),
         };
 
-        let hp = adamw_from_train_block(Some(&train), &interner);
+        let hp = adamw_from_train_block(&arena, Some(&train), &interner);
         let d = crate::cpdt_optim::AdamWHyperparams::default();
         assert!((hp.beta1 - 0.85).abs() < 1e-12, "beta1 = {}", hp.beta1);
         assert!((hp.beta2 - 0.99).abs() < 1e-12, "beta2 = {}", hp.beta2);
@@ -4105,24 +4251,26 @@ mod tests {
         // helper would have silently returned beta1=0.85 while the typo
         // trained at the default lr.)
         let mut interner: Interner = Interner::new();
+        let mut arena = AstArena::new();
         let adamw_sym = Symbol(interner.get_or_intern("AdamW"));
         let beta1_sym = Symbol(interner.get_or_intern("beta1"));
         let lrr_sym = Symbol(interner.get_or_intern("lrr"));
 
-        let callee = Box::new(mk_expr(ExprKind::Ident(adamw_sym)));
-        let args = vec![
-            mk_arg(Some(beta1_sym), mk_expr(ExprKind::FloatLiteral(0.85))),
-            mk_arg(Some(lrr_sym), mk_expr(ExprKind::FloatLiteral(0.01))),
-        ];
-        let opt_call = mk_expr(ExprKind::Call { callee, args });
+        let callee = arena.alloc_expr(ExprKind::Ident(adamw_sym), Span::dummy());
+        let v1 = arena.alloc_expr(ExprKind::FloatLiteral(0.85), Span::dummy());
+        let v2 = arena.alloc_expr(ExprKind::FloatLiteral(0.01), Span::dummy());
+        let args = arena.alloc_args([mk_arg(Some(beta1_sym), v1), mk_arg(Some(lrr_sym), v2)]);
+        let opt_call = arena.alloc_expr(ExprKind::Call { callee, args }, Span::dummy());
 
+        let config = arena.alloc_args(std::iter::empty());
+        let sections = arena.alloc_train_sections([TrainSection::Optimizer(opt_call)]);
         let train = TrainBlock {
-            config: vec![],
-            sections: vec![TrainSection::Optimizer(opt_call)],
+            config,
+            sections,
             span: Span::dummy(),
         };
 
-        let hp = adamw_from_train_block(Some(&train), &interner);
+        let hp = adamw_from_train_block(&arena, Some(&train), &interner);
         let d = crate::cpdt_optim::AdamWHyperparams::default();
         assert!(
             (hp.beta1 - d.beta1).abs() < 1e-12,
@@ -4134,23 +4282,24 @@ mod tests {
     fn adamw_hyperparams_falls_back_for_non_adamw_optimizer() {
         // SGD(momentum=0.9) should yield library defaults — no silent β1 override.
         let mut interner: Interner = Interner::new();
+        let mut arena = AstArena::new();
         let sgd_sym = Symbol(interner.get_or_intern("SGD"));
         let momentum_sym = Symbol(interner.get_or_intern("momentum"));
 
-        let callee = Box::new(mk_expr(ExprKind::Ident(sgd_sym)));
-        let args = vec![mk_arg(
-            Some(momentum_sym),
-            mk_expr(ExprKind::FloatLiteral(0.9)),
-        )];
-        let opt_call = mk_expr(ExprKind::Call { callee, args });
+        let callee = arena.alloc_expr(ExprKind::Ident(sgd_sym), Span::dummy());
+        let v1 = arena.alloc_expr(ExprKind::FloatLiteral(0.9), Span::dummy());
+        let args = arena.alloc_args([mk_arg(Some(momentum_sym), v1)]);
+        let opt_call = arena.alloc_expr(ExprKind::Call { callee, args }, Span::dummy());
 
+        let config = arena.alloc_args(std::iter::empty());
+        let sections = arena.alloc_train_sections([TrainSection::Optimizer(opt_call)]);
         let train = TrainBlock {
-            config: vec![],
-            sections: vec![TrainSection::Optimizer(opt_call)],
+            config,
+            sections,
             span: Span::dummy(),
         };
 
-        let hp = adamw_from_train_block(Some(&train), &interner);
+        let hp = adamw_from_train_block(&arena, Some(&train), &interner);
         let d = crate::cpdt_optim::AdamWHyperparams::default();
         assert!((hp.beta1 - d.beta1).abs() < 1e-12);
         assert!((hp.beta2 - d.beta2).abs() < 1e-12);

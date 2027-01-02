@@ -1,0 +1,88 @@
+{
+  "sloc": {
+    "total_files": 1516,
+    "total_lines": 780256,
+    "code_lines": 587312,
+    "per_crate": {
+      "nsl-abi": {
+        "files": 7,
+        "total_lines": 3422,
+        "code_lines": 2096
+      },
+      "nsl-ast": {
+        "files": 11,
+        "total_lines": 2930,
+        "code_lines": 2633
+      },
+      "nsl-cli": {
+        "files": 414,
+        "total_lines": 148559,
+        "code_lines": 116600
+      },
+      "nsl-codegen": {
+        "files": 625,
+        "total_lines": 354241,
+        "code_lines": 259717
+      },
+      "nsl-env": {
+        "files": 4,
+        "total_lines": 3085,
+        "code_lines": 2802
+      },
+      "nsl-errors": {
+        "files": 4,
+        "total_lines": 529,
+        "code_lines": 450
+      },
+      "nsl-kir": {
+        "files": 55,
+        "total_lines": 36035,
+        "code_lines": 28436
+      },
+      "nsl-lexer": {
+        "files": 10,
+        "total_lines": 1547,
+        "code_lines": 1289
+      },
+      "nsl-log": {
+        "files": 1,
+        "total_lines": 351,
+        "code_lines": 205
+      },
+      "nsl-parser": {
+        "files": 22,
+        "total_lines": 5940,
+        "code_lines": 4998
+      },
+      "nsl-runtime": {
+        "files": 305,
+        "total_lines": 192336,
+        "code_lines": 141886
+      },
+      "nsl-semantic": {
+        "files": 58,
+        "total_lines": 31281,
+        "code_lines": 26200
+      }
+    }
+  },
+  "build": {
+    "clean_release_cuda_wall_s": 71.879,
+    "clean_release_cuda_max_child_rss_kb": 1293564,
+    "clean_release_cuda_peak_tree_rss_kb": 2375196,
+    "clean_target_bytes": 634987909,
+    "nsl_unstripped_bytes": 11116768,
+    "nsl_stripped_bytes": 11116760,
+    "libnsl_runtime_a_bytes": 48333170,
+    "stdlib_bytes": 117495,
+    "toolchain_footprint_bytes": 59567425,
+    "cargo_check_semantic_cold_s": 2.589,
+    "cargo_check_semantic_warm_s": 0.028,
+    "nsl_check_hello_median_s": 0.0017,
+    "nsl_check_coder50m_model_median_s": 0.0039,
+    "nsl_build_hello_median_s": 0.031,
+    "nsl_test_example_median_s": 0.0308
+  },
+  "checks": {},
+  "passed": true
+}

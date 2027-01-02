@@ -14,6 +14,7 @@
 //!      head_dim) — flagged as `defaults` in the provenance string so
 //!      the build report never silently passes them off as measured.
 
+use nsl_ast::arena::AstArena;
 use nsl_ast::block::{ServeBlock, ServeConfigEntry, ServeSubBlock};
 use nsl_ast::expr::ExprKind;
 use nsl_ast::Symbol;
@@ -141,33 +142,34 @@ impl CfieServeConfig {
 }
 
 fn entry_string(
+    arena: &AstArena,
     entry: &ServeConfigEntry,
     resolve: &dyn Fn(Symbol) -> String,
 ) -> Option<String> {
-    match &entry.value.kind {
-        ExprKind::StringLiteral(s) => Some(s.clone()),
+    match arena.expr_kind(entry.value) {
+        ExprKind::StringLiteral(s) => Some(arena.str(*s).to_owned()),
         ExprKind::Ident(sym) => Some(resolve(*sym)),
         _ => None,
     }
 }
 
-fn entry_int(entry: &ServeConfigEntry) -> Option<i64> {
-    match &entry.value.kind {
+fn entry_int(arena: &AstArena, entry: &ServeConfigEntry) -> Option<i64> {
+    match arena.expr_kind(entry.value) {
         ExprKind::IntLiteral(v) => Some(*v),
         _ => None,
     }
 }
 
-fn entry_float(entry: &ServeConfigEntry) -> Option<f64> {
-    match &entry.value.kind {
+fn entry_float(arena: &AstArena, entry: &ServeConfigEntry) -> Option<f64> {
+    match arena.expr_kind(entry.value) {
         ExprKind::FloatLiteral(f) => Some(*f),
         ExprKind::IntLiteral(v) => Some(*v as f64),
         _ => None,
     }
 }
 
-fn entry_bool(entry: &ServeConfigEntry) -> Option<bool> {
-    match &entry.value.kind {
+fn entry_bool(arena: &AstArena, entry: &ServeConfigEntry) -> Option<bool> {
+    match arena.expr_kind(entry.value) {
         ExprKind::BoolLiteral(b) => Some(*b),
         _ => None,
     }
@@ -177,45 +179,49 @@ fn entry_bool(entry: &ServeConfigEntry) -> Option<bool> {
 /// keys/sections are ignored here — nsl-semantic already diagnosed
 /// them; codegen extraction is deliberately permissive so it never
 /// double-reports.
-pub fn extract(serve: &ServeBlock, resolve: &dyn Fn(Symbol) -> String) -> CfieServeConfig {
+pub fn extract(
+    arena: &AstArena,
+    serve: &ServeBlock,
+    resolve: &dyn Fn(Symbol) -> String,
+) -> CfieServeConfig {
     let mut cfg = CfieServeConfig::default();
 
-    for entry in &serve.config {
+    for entry in arena.serve_configs(serve.config) {
         match resolve(entry.key).as_str() {
-            "kv_layout" => cfg.kv_layout = entry_string(entry, resolve),
-            "kv_quant" => cfg.kv_quant = entry_string(entry, resolve),
+            "kv_layout" => cfg.kv_layout = entry_string(arena, entry, resolve),
+            "kv_quant" => cfg.kv_quant = entry_string(arena, entry, resolve),
             // Accept both the paper's `max_seq` and the M29 `max_seq_len`.
-            "max_seq" | "max_seq_len" => cfg.max_seq = entry_int(entry),
-            "max_batch" => cfg.max_batch = entry_int(entry),
-            "target_gpu" => cfg.target_gpu = entry_string(entry, resolve),
-            "n_layers" => cfg.n_layers = entry_int(entry),
-            "n_kv_heads" | "kv_heads" => cfg.n_kv_heads = entry_int(entry),
-            "n_heads" => cfg.n_heads = entry_int(entry),
-            "head_dim" => cfg.head_dim = entry_int(entry),
-            "d_model" => cfg.d_model = entry_int(entry),
-            "d_ff" => cfg.d_ff = entry_int(entry),
-            "vocab_size" => cfg.vocab_size = entry_int(entry),
-            "rope_theta" => cfg.rope_theta = entry_float(entry),
-            "norm_eps" => cfg.norm_eps = entry_float(entry),
+            "max_seq" | "max_seq_len" => cfg.max_seq = entry_int(arena, entry),
+            "max_batch" => cfg.max_batch = entry_int(arena, entry),
+            "target_gpu" => cfg.target_gpu = entry_string(arena, entry, resolve),
+            "n_layers" => cfg.n_layers = entry_int(arena, entry),
+            "n_kv_heads" | "kv_heads" => cfg.n_kv_heads = entry_int(arena, entry),
+            "n_heads" => cfg.n_heads = entry_int(arena, entry),
+            "head_dim" => cfg.head_dim = entry_int(arena, entry),
+            "d_model" => cfg.d_model = entry_int(arena, entry),
+            "d_ff" => cfg.d_ff = entry_int(arena, entry),
+            "vocab_size" => cfg.vocab_size = entry_int(arena, entry),
+            "rope_theta" => cfg.rope_theta = entry_float(arena, entry),
+            "norm_eps" => cfg.norm_eps = entry_float(arena, entry),
             // Cycle 11 endpoint-wiring keys.
-            "weights" => cfg.weights_path = entry_string(entry, resolve),
-            "tokenizer" => cfg.tokenizer_path = entry_string(entry, resolve),
-            "prompt" => cfg.prompt = entry_string(entry, resolve),
-            "max_new_tokens" => cfg.max_new_tokens = entry_int(entry),
-            "eos_token_id" => cfg.eos_token_id = entry_int(entry),
+            "weights" => cfg.weights_path = entry_string(arena, entry, resolve),
+            "tokenizer" => cfg.tokenizer_path = entry_string(arena, entry, resolve),
+            "prompt" => cfg.prompt = entry_string(arena, entry, resolve),
+            "max_new_tokens" => cfg.max_new_tokens = entry_int(arena, entry),
+            "eos_token_id" => cfg.eos_token_id = entry_int(arena, entry),
             _ => {}
         }
     }
 
-    for sub in &serve.sub_blocks {
+    for sub in arena.serve_sub_blocks(serve.sub_blocks) {
         match resolve(sub.key).as_str() {
-            "sampling" => cfg.sampling = Some(extract_sampling(sub, resolve)),
-            "speculative" => cfg.speculative = Some(extract_speculative(sub, resolve)),
+            "sampling" => cfg.sampling = Some(extract_sampling(arena, sub, resolve)),
+            "speculative" => cfg.speculative = Some(extract_speculative(arena, sub, resolve)),
             "grammar" => {
-                for entry in &sub.entries {
+                for entry in arena.serve_configs(sub.entries) {
                     match resolve(entry.key).as_str() {
-                        "schema" => cfg.grammar_schema = entry_string(entry, resolve),
-                        "tokenizer" => cfg.grammar_tokenizer = entry_string(entry, resolve),
+                        "schema" => cfg.grammar_schema = entry_string(arena, entry, resolve),
+                        "tokenizer" => cfg.grammar_tokenizer = entry_string(arena, entry, resolve),
                         _ => {}
                     }
                 }
@@ -227,15 +233,19 @@ pub fn extract(serve: &ServeBlock, resolve: &dyn Fn(Symbol) -> String) -> CfieSe
     cfg
 }
 
-fn extract_sampling(sub: &ServeSubBlock, resolve: &dyn Fn(Symbol) -> String) -> SamplingSection {
+fn extract_sampling(
+    arena: &AstArena,
+    sub: &ServeSubBlock,
+    resolve: &dyn Fn(Symbol) -> String,
+) -> SamplingSection {
     let mut s = SamplingSection::default();
-    for entry in &sub.entries {
+    for entry in arena.serve_configs(sub.entries) {
         match resolve(entry.key).as_str() {
-            "temperature" => s.temperature = entry_float(entry),
-            "top_k" => s.top_k = entry_int(entry),
-            "top_p" => s.top_p = entry_float(entry),
-            "fused" => s.fused = entry_bool(entry),
-            "seed" => s.seed = entry_int(entry),
+            "temperature" => s.temperature = entry_float(arena, entry),
+            "top_k" => s.top_k = entry_int(arena, entry),
+            "top_p" => s.top_p = entry_float(arena, entry),
+            "fused" => s.fused = entry_bool(arena, entry),
+            "seed" => s.seed = entry_int(arena, entry),
             _ => {}
         }
     }
@@ -243,25 +253,26 @@ fn extract_sampling(sub: &ServeSubBlock, resolve: &dyn Fn(Symbol) -> String) -> 
 }
 
 fn extract_speculative(
+    arena: &AstArena,
     sub: &ServeSubBlock,
     resolve: &dyn Fn(Symbol) -> String,
 ) -> SpeculativeSection {
     let mut s = SpeculativeSection::default();
-    for entry in &sub.entries {
+    for entry in arena.serve_configs(sub.entries) {
         match resolve(entry.key).as_str() {
-            "draft" => s.draft_path = entry_string(entry, resolve),
-            "tokens" => s.tokens = entry_int(entry),
-            "method" => s.method = entry_string(entry, resolve),
-            "tree_width" => s.tree_width = entry_int(entry),
-            "temperature" => s.temperature = entry_float(entry),
+            "draft" => s.draft_path = entry_string(arena, entry, resolve),
+            "tokens" => s.tokens = entry_int(arena, entry),
+            "method" => s.method = entry_string(arena, entry, resolve),
+            "tree_width" => s.tree_width = entry_int(arena, entry),
+            "temperature" => s.temperature = entry_float(arena, entry),
             // Cycle 13 (G15): draft-model-in-binary keys.
-            "draft_weights" => s.draft_weights = entry_string(entry, resolve),
-            "draft_n_layers" => s.draft_n_layers = entry_int(entry),
-            "draft_d_model" => s.draft_d_model = entry_int(entry),
-            "draft_n_heads" => s.draft_n_heads = entry_int(entry),
-            "draft_n_kv_heads" => s.draft_n_kv_heads = entry_int(entry),
-            "draft_head_dim" => s.draft_head_dim = entry_int(entry),
-            "draft_d_ff" => s.draft_d_ff = entry_int(entry),
+            "draft_weights" => s.draft_weights = entry_string(arena, entry, resolve),
+            "draft_n_layers" => s.draft_n_layers = entry_int(arena, entry),
+            "draft_d_model" => s.draft_d_model = entry_int(arena, entry),
+            "draft_n_heads" => s.draft_n_heads = entry_int(arena, entry),
+            "draft_n_kv_heads" => s.draft_n_kv_heads = entry_int(arena, entry),
+            "draft_head_dim" => s.draft_head_dim = entry_int(arena, entry),
+            "draft_d_ff" => s.draft_d_ff = entry_int(arena, entry),
             _ => {}
         }
     }

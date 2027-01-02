@@ -16,6 +16,7 @@ pub(crate) mod fused_kernels;
 #[cfg(feature = "cuda")]
 pub(crate) mod fused_ce_kernels;
 #[cfg(feature = "cuda")]
+#[cfg(feature = "experimental-cpkd")]
 pub(crate) mod fused_kl_ce_kernels;
 #[cfg(feature = "cuda")]
 pub(crate) mod kernels_hopper;
@@ -64,6 +65,11 @@ pub(crate) mod storage_copy;
 
 #[cfg(feature = "cuda")]
 pub(crate) mod param_store_gpu;
+
+#[cfg(feature = "cuda")]
+pub(crate) mod optim_ctrl;
+
+pub(crate) mod step_graph;
 
 /// Test-only views of the bf16 cast cache (re-exported from lib.rs): the
 /// integration gate drives registration through the REAL fused-AdamW extern
@@ -318,11 +324,16 @@ pub(crate) mod inner {
                 fn atexit(callback: extern "C" fn()) -> i32;
             }
             extern "C" fn memstats_atexit() {
-                super::caching_allocator::print_memory_summary();
+                if !MEMSTATS_PRINTED.swap(true, std::sync::atomic::Ordering::AcqRel) {
+                    super::caching_allocator::print_memory_summary();
+                }
             }
             unsafe { atexit(memstats_atexit) };
         }
     }
+
+    pub(super) static MEMSTATS_PRINTED: std::sync::atomic::AtomicBool =
+        std::sync::atomic::AtomicBool::new(false);
 
     /// Detect the SM compute capability of the current GPU.
     /// Returns e.g. 90 for Hopper H100, 89 for Ada RTX 4090, 100 for Blackwell B200.
@@ -878,6 +889,7 @@ pub(crate) mod inner {
     /// Free device-only memory allocated with `alloc_device`.
     pub(crate) fn free_device(ptr: *mut c_void) {
         let _hp = crate::host_profile::Timer::start(crate::host_profile::Probe::DeviceFree);
+        super::bf16_cast_cache::evict(ptr as u64);
         // A1: decrement the unified accounting for this direct allocation.
         super::caching_allocator::allocator()
             .lock()
@@ -960,6 +972,15 @@ pub(crate) mod inner {
     /// that share a lifetime (all consumed by the same preceding kernels).
     /// A single event guards the whole group.
     pub(crate) fn defer_free_device(ptrs: &[*mut c_void]) {
+        // StepGraph: single-stream capture is strictly FIFO on `current_stream()`,
+        // so returning freed blocks directly to `CachingAllocator` lets later ops
+        // in the capture safely reuse those addresses without inflating peak VRAM.
+        if super::step_graph::is_capturing() {
+            for p in ptrs.iter().filter(|p| !p.is_null()) {
+                free_device(*p);
+            }
+            return;
+        }
         // cuda-graphs: inside a region the completion event must NOT be
         // recorded yet — during replay the consuming kernels are not on the
         // stream until the region-end graph launch, so an event recorded now
@@ -1195,13 +1216,34 @@ pub(crate) mod inner {
             crate::nsl_log!(INFO, "copy", "[copy] H2D {:>9} KB  ctx={}", size_bytes / 1024, current_oom_context());
         }
         let _hp = crate::host_profile::Timer::start(crate::host_profile::Probe::Memcpy);
-        crate::host_profile::record_h2d(size_bytes);
         ensure_context();
+        if super::step_graph::is_capturing() {
+            crate::host_profile::record_h2d(size_bytes);
+            let pinned = super::step_graph::stage_capture_htod(src_host, size_bytes);
+            unsafe {
+                let result = cuMemcpyHtoDAsync_v2(
+                    dst_device as CUdeviceptr,
+                    pinned,
+                    size_bytes,
+                    current_stream(),
+                );
+                assert_eq!(
+                    result,
+                    CUresult::CUDA_SUCCESS,
+                    "cuMemcpyHtoDAsync_v2({} bytes) failed: {:?}",
+                    size_bytes,
+                    result
+                );
+            }
+            return;
+        }
         // cuda-graphs: uploads inside a region are pseudo-ops — the payload
         // flows through a graph-owned pinned staging buffer (see `on_htod`).
         if !super::graph_capture::on_htod(dst_device, src_host, size_bytes) {
+            crate::host_profile::record_h2d(size_bytes);
             return;
         }
+        crate::host_profile::record_h2d(size_bytes);
         unsafe {
             let result = cuMemcpyHtoD_v2(dst_device as CUdeviceptr, src_host, size_bytes);
             // Build the context string only on failure: this ran on every
@@ -1300,6 +1342,24 @@ pub(crate) mod inner {
         ensure_context();
         // cuda-graphs: device-to-device copies are pseudo-ops (no host data).
         if !super::graph_capture::on_dtod(dst_device, src_device, size_bytes) {
+            return;
+        }
+        if super::step_graph::is_capturing() {
+            unsafe {
+                let result = cuMemcpyDtoDAsync_v2(
+                    dst_device as CUdeviceptr,
+                    src_device as CUdeviceptr,
+                    size_bytes,
+                    current_stream(),
+                );
+                assert_eq!(
+                    result,
+                    CUresult::CUDA_SUCCESS,
+                    "cuMemcpyDtoDAsync_v2({} bytes) failed: {:?}",
+                    size_bytes,
+                    result
+                );
+            }
             return;
         }
         unsafe {
@@ -1739,6 +1799,24 @@ pub(crate) mod inner {
         // remembering a hook. One relaxed load when the cache never armed.
         super::bf16_cast_cache::evict(device_ptr as u64);
         ensure_context();
+        if super::step_graph::is_capturing() {
+            unsafe {
+                let result = cuMemsetD8Async(
+                    device_ptr as CUdeviceptr,
+                    0,
+                    size_bytes,
+                    current_stream(),
+                );
+                assert_eq!(
+                    result,
+                    CUresult::CUDA_SUCCESS,
+                    "cuMemsetD8Async({} bytes) failed: {:?}",
+                    size_bytes,
+                    result
+                );
+            }
+            return;
+        }
         match super::graph_capture::on_memset(device_ptr as usize, size_bytes) {
             super::graph_capture::MemsetAction::Skip => return,
             super::graph_capture::MemsetAction::AsyncOnComputeStream => {
@@ -2177,6 +2255,7 @@ pub(crate) mod inner {
     /// hash cost is fine here; launching must NOT re-hash).  `ptx_nul`
     /// must be NUL-terminated.  Returns the CUmodule as `usize`, or
     /// `Err(positive CUresult code)`.
+    #[cfg(feature = "experimental-cfie")]
     pub(crate) fn load_module_once(ptx_nul: &[u8]) -> Result<usize, u32> {
         debug_assert_eq!(ptx_nul.last(), Some(&0u8), "PTX must be NUL-terminated");
         let ctx = super::context::current();
@@ -2205,6 +2284,7 @@ pub(crate) mod inner {
     /// Resolve a kernel entry point in a module returned by
     /// `load_module_once`.  Returns the CUfunction as `usize`, or
     /// `Err(positive CUresult code)`.
+    #[cfg(feature = "experimental-cfie")]
     pub(crate) fn get_function(module: usize, name: &std::ffi::CStr) -> Result<usize, u32> {
         ensure_context();
         let mut func: CUfunction = std::ptr::null_mut();
@@ -2219,6 +2299,7 @@ pub(crate) mod inner {
     /// table).  Returns `(device_address, size_bytes)` on success, or
     /// `Err(positive CUresult code)` — the caller distinguishes
     /// CUDA_ERROR_NOT_FOUND (symbol absent, legal) from real failures.
+    #[cfg(feature = "experimental-cfie")]
     pub(crate) fn module_get_global(
         module: usize,
         name: &std::ffi::CStr,
@@ -2242,6 +2323,7 @@ pub(crate) mod inner {
     /// error code instead of panicking so the engine FFIs can surface
     /// it per the CFIE ABI.  Returns 0 on success or the positive
     /// CUresult code.
+    #[cfg(feature = "experimental-cfie")]
     pub(crate) fn launch_function_raw(
         func: usize,
         grid: [u32; 3],
@@ -2538,116 +2620,103 @@ pub(crate) mod cublas_inner {
     /// FFI since cudarc does not expose it through its safe API.  Logs the
     /// active mode once at init for discoverability (spec §9).
     pub(crate) fn cublas_handle() -> cublas_sys::cublasHandle_t {
-        // Roadmap A4 step 3a: the handle lives on the current device's
-        // context. Same `OnceLock`, so still created exactly once — but once
-        // PER DEVICE rather than per process, which is what a handle bound to
-        // a context has to be.
         let ctx = super::context::current();
-        ctx.cublas
-            .get_or_init(|| {
-                // Ensure the CUDA primary context is current on this thread
-                // before calling any cuBLAS API (cuBLAS piggybacks the current
-                // context at handle creation).
-                super::inner::ensure_context();
-                let handle = cublas_result::create_handle()
-                    .expect("cublasCreate_v2 failed during lazy init");
-                // cuBLAS defaults to the NULL/default stream, which matches
-                // `inner::current_stream()`. No `cublasSetStream` call needed.
+        let mut guard = ctx.cublas.lock().unwrap();
+        if let Some(h) = *guard {
+            return h.0;
+        }
+        // Ensure the CUDA primary context is current on this thread
+        // before calling any cuBLAS API (cuBLAS piggybacks the current
+        // context at handle creation).
+        super::inner::ensure_context();
+        let handle = cublas_result::create_handle()
+            .expect("cublasCreate_v2 failed during lazy init");
 
-                // Apply the resolved math mode via raw FFI.  `cublasSetMathMode`
-                // is exported by `cudarc::cublas::sys` but not wrapped by the
-                // safe API surface — raw call is the canonical path.
-                let mode = resolved_math_mode();
-                let raw_mode = match mode {
-                    CublasMathMode::Fp32Cores => cublas_sys::cublasMath_t::CUBLAS_DEFAULT_MATH,
-                    CublasMathMode::Pedantic => cublas_sys::cublasMath_t::CUBLAS_PEDANTIC_MATH,
-                    CublasMathMode::Tf32 => cublas_sys::cublasMath_t::CUBLAS_TF32_TENSOR_OP_MATH,
-                    // BF16 deliberately leaves the handle in DEFAULT_MATH:
-                    // there is no BF16 cublasMath_t, and on CUDA 13.3 a TF32
-                    // handle would OVERRIDE the per-call FAST_16BF compute
-                    // type that actually carries this mode (see the
-                    // `sgemm_batched_row_major` floor-not-guarantee note).
-                    CublasMathMode::Bf16 => cublas_sys::cublasMath_t::CUBLAS_DEFAULT_MATH,
-                };
-                // SAFETY: `handle` was just returned by `create_handle` and is a
-                // valid `cublasHandle_t`; `raw_mode` is a valid enum variant.
-                let status = unsafe { cublas_sys::cublasSetMathMode(handle, raw_mode) };
-                if status != cublas_sys::cublasStatus_t::CUBLAS_STATUS_SUCCESS {
-                    crate::nsl_log!(ERROR, "nsl-matmul", 
-                        "[nsl-matmul] cublasSetMathMode({raw_mode:?}) failed: {status:?} \
-                         (handle left in cuBLAS default math mode)"
+        let mode = resolved_math_mode();
+        let raw_mode = match mode {
+            CublasMathMode::Fp32Cores => cublas_sys::cublasMath_t::CUBLAS_DEFAULT_MATH,
+            CublasMathMode::Pedantic => cublas_sys::cublasMath_t::CUBLAS_PEDANTIC_MATH,
+            CublasMathMode::Tf32 => cublas_sys::cublasMath_t::CUBLAS_TF32_TENSOR_OP_MATH,
+            CublasMathMode::Bf16 => cublas_sys::cublasMath_t::CUBLAS_DEFAULT_MATH,
+        };
+        let status = unsafe { cublas_sys::cublasSetMathMode(handle, raw_mode) };
+        if status != cublas_sys::cublasStatus_t::CUBLAS_STATUS_SUCCESS {
+            crate::nsl_log!(ERROR, "nsl-matmul",
+                "[nsl-matmul] cublasSetMathMode({raw_mode:?}) failed: {status:?} \
+                 (handle left in cuBLAS default math mode)"
+            );
+        }
+
+        match mode {
+            CublasMathMode::Fp32Cores => crate::nsl_log!(INFO, "nsl-matmul",
+                "[nsl-matmul] cuBLAS math mode: f32 on FP32 CUDA cores ({})",
+                resolved_math_mode_source()
+            ),
+            CublasMathMode::Pedantic => crate::nsl_log!(INFO, "nsl-matmul",
+                "[nsl-matmul] cuBLAS math mode: pedantic (strict f32; same arithmetic \
+                 units as FP32 cores, fewer internal shortcuts) ({})",
+                resolved_math_mode_source()
+            ),
+            CublasMathMode::Tf32 => crate::nsl_log!(INFO, "nsl-matmul",
+                "[nsl-matmul] cuBLAS math mode: TF32 tensor cores ({}) — 1.55x on \
+                 gemms, 1.18x on total kernel time at Coder-50M, at ~13 bits less \
+                 mantissa per product. `--matmul-mode f32` for full f32.",
+                resolved_math_mode_source()
+            ),
+            CublasMathMode::Bf16 => crate::nsl_log!(INFO, "nsl-matmul",
+                "[nsl-matmul] cuBLAS math mode: BF16 tensor-core GEMMs \
+                 ({}) — high-intensity products cast operands to \
+                 bf16 storage (measured 71.3 vs TF32's 36.4 TFLOPS at N=4096, \
+                 ~7x TF32's numeric drift), low-intensity ones stay f32 at \
+                 FAST_TF32. Accumulation and outputs remain f32. Handle stays \
+                 in DEFAULT_MATH so per-call compute types are authoritative.",
+                resolved_math_mode_source()
+            ),
+        }
+
+        const CUBLAS_WORKSPACE_BYTES: usize = 32 << 20;
+        let (ws_ptr, ws_bytes) = {
+            let mut ws_guard = ctx.cublas_workspace.lock().unwrap();
+            if let Some(ws) = *ws_guard {
+                ws
+            } else {
+                let ptr = super::lt_matmul::raw_device_alloc(CUBLAS_WORKSPACE_BYTES);
+                let ws = if ptr == 0 {
+                    crate::nsl_log!(
+                        WARN,
+                        "nsl-matmul",
+                        "[nsl-matmul] cuBLAS 32 MiB workspace alloc failed — continuing with internal workspace"
                     );
-                }
+                    (0, 0)
+                } else {
+                    (ptr, CUBLAS_WORKSPACE_BYTES)
+                };
+                *ws_guard = Some(ws);
+                ws
+            }
+        };
+        if ws_ptr != 0 && ws_bytes > 0 {
+            let ws_status = unsafe {
+                cublas_sys::cublasSetWorkspace_v2(
+                    handle,
+                    ws_ptr as *mut std::ffi::c_void,
+                    ws_bytes,
+                )
+            };
+            if ws_status != cublas_sys::cublasStatus_t::CUBLAS_STATUS_SUCCESS {
+                crate::nsl_log!(
+                    WARN,
+                    "nsl-matmul",
+                    "[nsl-matmul] cublasSetWorkspace_v2({} MiB) failed: {ws_status:?} \
+                     (handle stays on cuBLAS internal workspace)",
+                    ws_bytes >> 20
+                );
+            }
+        }
 
-                match mode {
-                    CublasMathMode::Fp32Cores => crate::nsl_log!(INFO, "nsl-matmul", 
-                        "[nsl-matmul] cuBLAS math mode: f32 on FP32 CUDA cores ({})",
-                        resolved_math_mode_source()
-                    ),
-                    CublasMathMode::Pedantic => crate::nsl_log!(INFO, "nsl-matmul", 
-                        "[nsl-matmul] cuBLAS math mode: pedantic (strict f32; same arithmetic \
-                         units as FP32 cores, fewer internal shortcuts) ({})",
-                        resolved_math_mode_source()
-                    ),
-                    CublasMathMode::Tf32 => crate::nsl_log!(INFO, "nsl-matmul", 
-                        "[nsl-matmul] cuBLAS math mode: TF32 tensor cores ({}) — 1.55x on \
-                         gemms, 1.18x on total kernel time at Coder-50M, at ~13 bits less \
-                         mantissa per product. `--matmul-mode f32` for full f32.",
-                        resolved_math_mode_source()
-                    ),
-                    CublasMathMode::Bf16 => crate::nsl_log!(INFO, "nsl-matmul", 
-                        "[nsl-matmul] cuBLAS math mode: BF16 tensor-core GEMMs \
-                         ({}) — high-intensity products cast operands to \
-                         bf16 storage (measured 71.3 vs TF32's 36.4 TFLOPS at N=4096, \
-                         ~7x TF32's numeric drift), low-intensity ones stay f32 at \
-                         FAST_TF32. Accumulation and outputs remain f32. Handle stays \
-                         in DEFAULT_MATH so per-call compute types are authoritative.",
-                        resolved_math_mode_source()
-                    ),
-                }
-
-                // Allocate and bind a per-device 32 MiB workspace on `ctx.cublas_workspace`
-                // so Hopper/Blackwell (`sm_90`/`sm_100`/`sm_120`) cuBLAS kernels have room
-                // for split-K and wide-tile Tensor Core paths instead of the legacy ~4 MiB
-                // internal workspace. Degrades cleanly if VRAM is full.
-                const CUBLAS_WORKSPACE_BYTES: usize = 32 << 20;
-                let (ws_ptr, ws_bytes) = *ctx.cublas_workspace.get_or_init(|| {
-                    let ptr = super::lt_matmul::raw_device_alloc(CUBLAS_WORKSPACE_BYTES);
-                    if ptr == 0 {
-                        crate::nsl_log!(
-                            WARN,
-                            "nsl-matmul",
-                            "[nsl-matmul] cuBLAS 32 MiB workspace alloc failed — continuing with internal workspace"
-                        );
-                        (0, 0)
-                    } else {
-                        (ptr, CUBLAS_WORKSPACE_BYTES)
-                    }
-                });
-                if ws_ptr != 0 && ws_bytes > 0 {
-                    // SAFETY: `handle` is live; `ws_ptr` is owned by `ctx.cublas_workspace`
-                    // for the lifetime of `CudaContext`.
-                    let ws_status = unsafe {
-                        cublas_sys::cublasSetWorkspace_v2(
-                            handle,
-                            ws_ptr as *mut std::ffi::c_void,
-                            ws_bytes,
-                        )
-                    };
-                    if ws_status != cublas_sys::cublasStatus_t::CUBLAS_STATUS_SUCCESS {
-                        crate::nsl_log!(
-                            WARN,
-                            "nsl-matmul",
-                            "[nsl-matmul] cublasSetWorkspace_v2({} MiB) failed: {ws_status:?} \
-                             (handle stays on cuBLAS internal workspace)",
-                            ws_bytes >> 20
-                        );
-                    }
-                }
-
-                CublasHandle(handle)
-            })
-            .0
+        let ch = CublasHandle(handle);
+        *guard = Some(ch);
+        handle
     }
 
     /// The per-call compute type for `cublasGemmStridedBatchedEx` under the
@@ -4299,6 +4368,7 @@ pub(crate) fn gpu_rotate_half_neg_f32(tensor_ptr: i64) -> i64 {
 pub(crate) fn gpu_elementwise_unary_inplace(a_ptr: i64, ptx: &str, kernel_name: &str) {
     use crate::tensor::NslTensor;
     let a = NslTensor::from_ptr_ref(a_ptr);
+    bf16_cast_cache::evict(a.data as u64);
     // Every caller passes an `*_f32` kernel, which would write twice the size
     // of an fp16/bf16 tensor's buffer.
     assert_gpu_f32(a, kernel_name, "input");
@@ -4329,6 +4399,7 @@ pub(crate) fn gpu_elementwise_binary_inplace(a_ptr: i64, b_ptr: i64, ptx: &str, 
     use crate::tensor::NslTensor;
     let a = NslTensor::from_ptr_ref(a_ptr);
     let b = NslTensor::from_ptr_ref(b_ptr);
+    bf16_cast_cache::evict(a.data as u64);
     assert_eq!(a.len, b.len, "GPU inplace elementwise: length mismatch");
     assert_gpu_f32(a, kernel_name, "destination");
     assert_gpu_f32(b, kernel_name, "rhs");
@@ -4359,6 +4430,7 @@ pub(crate) fn gpu_elementwise_binary_inplace(a_ptr: i64, b_ptr: i64, ptx: &str, 
 pub(crate) fn gpu_scalar_op_inplace(a_ptr: i64, scalar: f32, ptx: &str, kernel_name: &str) {
     use crate::tensor::NslTensor;
     let a = NslTensor::from_ptr_ref(a_ptr);
+    bf16_cast_cache::evict(a.data as u64);
     assert_gpu_f32(a, kernel_name, "destination");
     let n = a.len as usize;
 
@@ -4505,6 +4577,25 @@ pub(crate) fn gpu_wgrad_accum_f32(
     }
 }
 
+#[cfg(feature = "cuda")]
+pub(crate) fn gpu_copy_f32_bytes(dst: u64, src: u64, bytes: usize) {
+    if bytes == 0 || dst == src {
+        return;
+    }
+    bf16_cast_cache::evict(dst);
+    inner::ensure_context();
+    let stream = inner::current_stream();
+    let rc = unsafe {
+        cudarc::driver::sys::cuMemcpyDtoDAsync_v2(
+            dst as cudarc::driver::sys::CUdeviceptr,
+            src as cudarc::driver::sys::CUdeviceptr,
+            bytes,
+            stream,
+        )
+    };
+    assert_eq!(rc, cudarc::driver::sys::CUresult::CUDA_SUCCESS, "gpu_copy_f32_bytes failed: {rc:?}");
+}
+
 /// FASE fused scaled-add (Milestone C · p4): `m[i] = m[i] + g[i] * scale`,
 /// in place into `m`. `m` and `g` must be contiguous device f32 buffers of the
 /// same length `n`. Bit-exact with `gpu_scalar_op_inplace(g, scale, MUL_SCALAR)`
@@ -4514,6 +4605,7 @@ pub(crate) fn gpu_scalar_mul_add_inplace_f32(m_ptr: i64, g_ptr: i64, scale: f32)
     use crate::tensor::NslTensor;
     let m = NslTensor::from_ptr_ref(m_ptr);
     let g = NslTensor::from_ptr_ref(g_ptr);
+    bf16_cast_cache::evict(m.data as u64);
     let n = m.len as usize;
     debug_assert_eq!(m.len, g.len, "scalar_mul_add_inplace length mismatch");
 
@@ -4565,7 +4657,7 @@ pub(crate) fn gpu_fase_fused_adamw_step(
     assert_gpu_f32(th, op, "theta");
     assert_gpu_f32(v, op, "v");
     assert_gpu_f32(mp, op, "m_partial");
-    let m_bf16 = m.dtype == crate::tensor_parallel::collective::DTYPE_BF16;
+    let m_bf16 = m.dtype == crate::tensor::DTYPE_BF16;
     if !m_bf16 {
         assert_gpu_f32(m, op, "m");
     }
@@ -4590,7 +4682,7 @@ pub(crate) fn gpu_fase_fused_adamw_step(
 /// contiguous f32 device elements — no `NslTensor` in the signature, so the
 /// caller owns the dtype/contiguity/device guarantees (the
 /// `gpu_scale_raw_f32` discipline).
-#[cfg(feature = "cuda")]
+#[cfg(all(feature = "cuda", feature = "experimental-cpdt"))]
 #[allow(clippy::too_many_arguments)]
 pub(crate) fn gpu_fase_fused_adamw_step_raw(
     th_data: u64, m_data: u64, v_data: u64, mp_data: u64, n: usize,
@@ -4807,6 +4899,22 @@ pub(crate) fn gpu_fase_fused_adamw_step_multi(
             Self(std::ptr::null_mut())
         }
     }
+    impl Drop for WsSlot {
+        fn drop(&mut self) {
+            if !self.0.is_null() && context::initialized() {
+                unsafe {
+                    let mut old = Box::from_raw(self.0);
+                    for t in old.tabs {
+                        inner::free_managed(t as *mut c_void);
+                    }
+                    inner::free_managed(old.ntab as *mut c_void);
+                    old.blk_cache.free_all();
+                    let _ = cudarc::driver::sys::cuMemFreeHost(old.stage as *mut c_void);
+                }
+                self.0 = std::ptr::null_mut();
+            }
+        }
+    }
 
     inner::set_oom_context("fase_fused_adamw_multi");
     let ws_raw = context::current().with_workspace(|c: &mut WsSlot| {
@@ -5008,6 +5116,22 @@ pub(crate) fn gpu_fase_fused_adamw_step_bf16sr_multi(
     impl Default for SrWsSlot {
         fn default() -> Self {
             Self(std::ptr::null_mut())
+        }
+    }
+    impl Drop for SrWsSlot {
+        fn drop(&mut self) {
+            if !self.0.is_null() && context::initialized() {
+                unsafe {
+                    let mut old = Box::from_raw(self.0);
+                    for t in old.tabs {
+                        inner::free_managed(t as *mut c_void);
+                    }
+                    inner::free_managed(old.ntab as *mut c_void);
+                    old.blk_cache.free_all();
+                    let _ = cudarc::driver::sys::cuMemFreeHost(old.stage as *mut c_void);
+                }
+                self.0 = std::ptr::null_mut();
+            }
         }
     }
 
@@ -6613,6 +6737,24 @@ pub extern "C" fn nsl_cuda_init() -> i64 {
     }
 }
 
+/// Deterministically tear down every CUDA resource (graphs, caches, allocator
+/// segments, cuBLAS/cuBLASLt handles & workspaces, PTX modules, streams, events,
+/// and the primary context). Idempotent and safe on CPU-only / uninitialized runs.
+#[unsafe(no_mangle)]
+pub extern "C" fn nsl_cuda_shutdown() {
+    #[cfg(feature = "cuda")]
+    {
+        if context::initialized() {
+            if caching_allocator::memstats_enabled()
+                && !inner::MEMSTATS_PRINTED.swap(true, std::sync::atomic::Ordering::AcqRel)
+            {
+                caching_allocator::print_memory_summary();
+            }
+            context::shutdown_all();
+        }
+    }
+}
+
 /// Marketing name of CUDA device 0 with the vendor/brand prefixes stripped
 /// (e.g. "RTX 5070 Ti"), for `nsl-codegen`'s GPU-database lookup
 /// (`gpu_specs::find_gpu` normalizes spaces to dashes). Non-panicking by
@@ -7039,23 +7181,48 @@ pub(crate) fn gpu_embedding_lookup(weight_ptr: i64, indices_ptr: i64, host_iota:
         &mut emb_val as *mut _ as *mut std::ffi::c_void,
     ];
 
-    // 2D grid: x=seq, y=embed — each block is 16x16 threads
-    let block_x = 16i64;
-    let block_y = 16i64;
-    let grid_x = ((seq_len as i64) + block_x - 1) / block_x;
-    let grid_y = ((embed_dim as i64) + block_y - 1) / block_y;
-
-    // Select kernel based on indices dtype: i32 indices use ld.global.s32,
-    // f32 indices use ld.global.f32 + cvt.rzi.u64.f32
-    let (ptx, kernel_name): (&str, &[u8]) = if indices_dtype == crate::tensor::DTYPE_I32 {
-        (fused_kernels::embedding_i32idx_ptx(), b"nsl_embedding_i32idx\0")
+    let use_v4 = embed_dim.is_multiple_of(4)
+        && w_data.is_multiple_of(16)
+        && o_data.is_multiple_of(16)
+        && seq_len <= u32::MAX as u64;
+    let (ptx, kernel_name, grid, block): (&str, &[u8], [i64; 3], [i64; 3]) = if use_v4 {
+        let idx = if indices_dtype == crate::tensor::DTYPE_I32 {
+            nsl_kir::kernels::lookup::IndexDtype::I32
+        } else {
+            nsl_kir::kernels::lookup::IndexDtype::F32
+        };
+        let kname: &[u8] = if indices_dtype == crate::tensor::DTYPE_I32 {
+            b"nsl_embedding_i32idx_v4\0"
+        } else {
+            b"nsl_embedding_f32_v4\0"
+        };
+        let grid_y = (embed_dim / 4).div_ceil(256) as i64;
+        (
+            fused_kernels::embedding_v4_ptx(idx),
+            kname,
+            [seq_len as i64, grid_y, 1],
+            [1, 256, 1],
+        )
     } else {
-        (fused_kernels::embedding_f32_ptx(), b"nsl_embedding_f32\0")
+        // 2D grid: x=seq, y=embed — each block is 16x16 threads
+        let block_x = 16i64;
+        let block_y = 16i64;
+        let grid_x = ((seq_len as i64) + block_x - 1) / block_x;
+        let grid_y = ((embed_dim as i64) + block_y - 1) / block_y;
+
+        // Select kernel based on indices dtype: i32 indices use ld.global.s32,
+        // f32 indices use ld.global.f32 + cvt.rzi.u64.f32
+        let (ptx, kernel_name): (&str, &[u8]) = if indices_dtype == crate::tensor::DTYPE_I32 {
+            (fused_kernels::embedding_i32idx_ptx(), b"nsl_embedding_i32idx\0")
+        } else {
+            (fused_kernels::embedding_f32_ptx(), b"nsl_embedding_f32\0")
+        };
+        (ptx, kernel_name, [grid_x, grid_y, 1], [block_x, block_y, 1])
     };
 
     let result = inner::kernel_launch(
         ptx.as_ptr(), kernel_name.as_ptr(),
-        [grid_x, grid_y, 1], [block_x, block_y, 1], &args, 0,
+        grid, block, &args, 0,
     );
     assert_eq!(result as u32, 0, "GPU embedding kernel failed: {:?}", result);
     inner::sync_after_kernel();
@@ -7214,11 +7381,11 @@ pub(crate) fn gpu_embedding_backward_accum(
     assert_gpu_f32(grad, "embedding_backward_accum", "grad");
     assert_gpu_f32(acc, "embedding_backward_accum", "accumulator");
     let (idx, name): (IndexDtype, &[u8]) = match indices.dtype {
-        crate::tensor::DTYPE_I32 => (IndexDtype::I32, b"nsl_embedding_bwd_acc_i32idx\0"),
-        1 => (IndexDtype::F32, b"nsl_embedding_bwd_acc_f32\0"),
+        crate::tensor::DTYPE_I32 => (IndexDtype::I32, b"nsl_embedding_bwd_acc_i32idx_coal\0"),
+        1 => (IndexDtype::F32, b"nsl_embedding_bwd_acc_f32_coal\0"),
         _ => return false,
     };
-    let ptx = fused_kernels::embedding_bwd_acc_ptx(idx);
+    let ptx = fused_kernels::embedding_bwd_acc_coal_ptx(idx);
     let mut g_data = grad.data as u64;
     let mut i_data = indices.data as u64;
     let mut o_data = acc.data as u64;
@@ -7235,10 +7402,10 @@ pub(crate) fn gpu_embedding_backward_accum(
         &mut vocab_val as *mut _ as *mut std::ffi::c_void,
         &mut scale_val as *mut _ as *mut std::ffi::c_void,
     ];
-    // One thread per INPUT element (seq x embed), as the atomic scatter.
-    let (block_x, block_y) = (16i64, 16i64);
-    let grid_x = (seq_len as i64 + block_x - 1) / block_x;
-    let grid_y = (embed_dim as i64 + block_y - 1) / block_y;
+    // Coalesced scatter: X along embed_dim (32 threads -> 128B coalesced), Y along seq_len.
+    let (block_x, block_y) = (32i64, 8i64);
+    let grid_x = (embed_dim as i64 + block_x - 1) / block_x;
+    let grid_y = (seq_len as i64 + block_y - 1) / block_y;
     let result = inner::kernel_launch(
         ptx.as_ptr(),
         name.as_ptr(),
@@ -8794,7 +8961,11 @@ pub(crate) fn gpu_rmsnorm_backward_fused_f32(
         &mut eps_val as *mut f32 as *mut std::ffi::c_void,
         arg(&mut chunk_rows_val),
     ]);
-    let (ptx, name) = fused_kernels::rmsnorm_bwd_fused_module(res_ptr.is_some(), slots);
+    let (ptx, name) = if crate::storage_dt::bf16_activations_active() {
+        fused_kernels::rmsnorm_bwd_fused_fast_module(res_ptr.is_some(), slots)
+    } else {
+        fused_kernels::rmsnorm_bwd_fused_module(res_ptr.is_some(), slots)
+    };
     let result = inner::kernel_launch(
         ptx.as_ptr(),
         name.as_ptr() as *const u8,

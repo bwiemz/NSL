@@ -7,7 +7,7 @@
 # The E2E runs this with and without --source-ad and asserts they agree.
 
 model Net:
-    w: Tensor = ones([2, 2])
+    param w: Tensor = ones([2, 2])
 
     fn forward(self, x: Tensor) -> Tensor:
         let h = x @ self.w

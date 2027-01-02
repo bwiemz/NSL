@@ -1,0 +1,461 @@
+{
+  "vocab_size": 32000,
+  "d_model": 768,
+  "n_layers": 12,
+  "n_heads": 12,
+  "n_kv_heads": 4,
+  "head_dim": 64,
+  "d_ff": 2048,
+  "max_seq_len": 1024,
+  "rope_theta": 10000.0,
+  "norm_eps": 1e-05,
+  "dropout": 0.0,
+  "tied_head": false,
+  "micro_batch": 8,
+  "seq_len": 1024,
+  "grad_accum": 1,
+  "steps": 200,
+  "warmup_steps": 20,
+  "lr": 0.0001,
+  "min_lr": 1e-05,
+  "beta1": 0.9,
+  "beta2": 0.95,
+  "eps": 1e-08,
+  "weight_decay": 0.1,
+  "grad_clip": 1.0,
+  "seed": 42,
+  "exact_param_count": 124668672,
+  "matmul_params": 100073472,
+  "flops_per_token": 657063936.0,
+  "tokens_per_step": 8192,
+  "token_dtype": "uint16",
+  "soak_tokens_count": 4194368,
+  "weight_layout": "[in, out] (row-major x @ W)",
+  "tensor_shapes": {
+    "embed.weight": [
+      32000,
+      768
+    ],
+    "blocks.0.attn_norm.weight": [
+      768
+    ],
+    "blocks.0.attn.wq": [
+      768,
+      768
+    ],
+    "blocks.0.attn.wk": [
+      768,
+      256
+    ],
+    "blocks.0.attn.wv": [
+      768,
+      256
+    ],
+    "blocks.0.attn.wo": [
+      768,
+      768
+    ],
+    "blocks.0.ffn_norm.weight": [
+      768
+    ],
+    "blocks.0.ffn.w_gate": [
+      768,
+      2048
+    ],
+    "blocks.0.ffn.w_up": [
+      768,
+      2048
+    ],
+    "blocks.0.ffn.w_down": [
+      2048,
+      768
+    ],
+    "blocks.1.attn_norm.weight": [
+      768
+    ],
+    "blocks.1.attn.wq": [
+      768,
+      768
+    ],
+    "blocks.1.attn.wk": [
+      768,
+      256
+    ],
+    "blocks.1.attn.wv": [
+      768,
+      256
+    ],
+    "blocks.1.attn.wo": [
+      768,
+      768
+    ],
+    "blocks.1.ffn_norm.weight": [
+      768
+    ],
+    "blocks.1.ffn.w_gate": [
+      768,
+      2048
+    ],
+    "blocks.1.ffn.w_up": [
+      768,
+      2048
+    ],
+    "blocks.1.ffn.w_down": [
+      2048,
+      768
+    ],
+    "blocks.2.attn_norm.weight": [
+      768
+    ],
+    "blocks.2.attn.wq": [
+      768,
+      768
+    ],
+    "blocks.2.attn.wk": [
+      768,
+      256
+    ],
+    "blocks.2.attn.wv": [
+      768,
+      256
+    ],
+    "blocks.2.attn.wo": [
+      768,
+      768
+    ],
+    "blocks.2.ffn_norm.weight": [
+      768
+    ],
+    "blocks.2.ffn.w_gate": [
+      768,
+      2048
+    ],
+    "blocks.2.ffn.w_up": [
+      768,
+      2048
+    ],
+    "blocks.2.ffn.w_down": [
+      2048,
+      768
+    ],
+    "blocks.3.attn_norm.weight": [
+      768
+    ],
+    "blocks.3.attn.wq": [
+      768,
+      768
+    ],
+    "blocks.3.attn.wk": [
+      768,
+      256
+    ],
+    "blocks.3.attn.wv": [
+      768,
+      256
+    ],
+    "blocks.3.attn.wo": [
+      768,
+      768
+    ],
+    "blocks.3.ffn_norm.weight": [
+      768
+    ],
+    "blocks.3.ffn.w_gate": [
+      768,
+      2048
+    ],
+    "blocks.3.ffn.w_up": [
+      768,
+      2048
+    ],
+    "blocks.3.ffn.w_down": [
+      2048,
+      768
+    ],
+    "blocks.4.attn_norm.weight": [
+      768
+    ],
+    "blocks.4.attn.wq": [
+      768,
+      768
+    ],
+    "blocks.4.attn.wk": [
+      768,
+      256
+    ],
+    "blocks.4.attn.wv": [
+      768,
+      256
+    ],
+    "blocks.4.attn.wo": [
+      768,
+      768
+    ],
+    "blocks.4.ffn_norm.weight": [
+      768
+    ],
+    "blocks.4.ffn.w_gate": [
+      768,
+      2048
+    ],
+    "blocks.4.ffn.w_up": [
+      768,
+      2048
+    ],
+    "blocks.4.ffn.w_down": [
+      2048,
+      768
+    ],
+    "blocks.5.attn_norm.weight": [
+      768
+    ],
+    "blocks.5.attn.wq": [
+      768,
+      768
+    ],
+    "blocks.5.attn.wk": [
+      768,
+      256
+    ],
+    "blocks.5.attn.wv": [
+      768,
+      256
+    ],
+    "blocks.5.attn.wo": [
+      768,
+      768
+    ],
+    "blocks.5.ffn_norm.weight": [
+      768
+    ],
+    "blocks.5.ffn.w_gate": [
+      768,
+      2048
+    ],
+    "blocks.5.ffn.w_up": [
+      768,
+      2048
+    ],
+    "blocks.5.ffn.w_down": [
+      2048,
+      768
+    ],
+    "blocks.6.attn_norm.weight": [
+      768
+    ],
+    "blocks.6.attn.wq": [
+      768,
+      768
+    ],
+    "blocks.6.attn.wk": [
+      768,
+      256
+    ],
+    "blocks.6.attn.wv": [
+      768,
+      256
+    ],
+    "blocks.6.attn.wo": [
+      768,
+      768
+    ],
+    "blocks.6.ffn_norm.weight": [
+      768
+    ],
+    "blocks.6.ffn.w_gate": [
+      768,
+      2048
+    ],
+    "blocks.6.ffn.w_up": [
+      768,
+      2048
+    ],
+    "blocks.6.ffn.w_down": [
+      2048,
+      768
+    ],
+    "blocks.7.attn_norm.weight": [
+      768
+    ],
+    "blocks.7.attn.wq": [
+      768,
+      768
+    ],
+    "blocks.7.attn.wk": [
+      768,
+      256
+    ],
+    "blocks.7.attn.wv": [
+      768,
+      256
+    ],
+    "blocks.7.attn.wo": [
+      768,
+      768
+    ],
+    "blocks.7.ffn_norm.weight": [
+      768
+    ],
+    "blocks.7.ffn.w_gate": [
+      768,
+      2048
+    ],
+    "blocks.7.ffn.w_up": [
+      768,
+      2048
+    ],
+    "blocks.7.ffn.w_down": [
+      2048,
+      768
+    ],
+    "blocks.8.attn_norm.weight": [
+      768
+    ],
+    "blocks.8.attn.wq": [
+      768,
+      768
+    ],
+    "blocks.8.attn.wk": [
+      768,
+      256
+    ],
+    "blocks.8.attn.wv": [
+      768,
+      256
+    ],
+    "blocks.8.attn.wo": [
+      768,
+      768
+    ],
+    "blocks.8.ffn_norm.weight": [
+      768
+    ],
+    "blocks.8.ffn.w_gate": [
+      768,
+      2048
+    ],
+    "blocks.8.ffn.w_up": [
+      768,
+      2048
+    ],
+    "blocks.8.ffn.w_down": [
+      2048,
+      768
+    ],
+    "blocks.9.attn_norm.weight": [
+      768
+    ],
+    "blocks.9.attn.wq": [
+      768,
+      768
+    ],
+    "blocks.9.attn.wk": [
+      768,
+      256
+    ],
+    "blocks.9.attn.wv": [
+      768,
+      256
+    ],
+    "blocks.9.attn.wo": [
+      768,
+      768
+    ],
+    "blocks.9.ffn_norm.weight": [
+      768
+    ],
+    "blocks.9.ffn.w_gate": [
+      768,
+      2048
+    ],
+    "blocks.9.ffn.w_up": [
+      768,
+      2048
+    ],
+    "blocks.9.ffn.w_down": [
+      2048,
+      768
+    ],
+    "blocks.10.attn_norm.weight": [
+      768
+    ],
+    "blocks.10.attn.wq": [
+      768,
+      768
+    ],
+    "blocks.10.attn.wk": [
+      768,
+      256
+    ],
+    "blocks.10.attn.wv": [
+      768,
+      256
+    ],
+    "blocks.10.attn.wo": [
+      768,
+      768
+    ],
+    "blocks.10.ffn_norm.weight": [
+      768
+    ],
+    "blocks.10.ffn.w_gate": [
+      768,
+      2048
+    ],
+    "blocks.10.ffn.w_up": [
+      768,
+      2048
+    ],
+    "blocks.10.ffn.w_down": [
+      2048,
+      768
+    ],
+    "blocks.11.attn_norm.weight": [
+      768
+    ],
+    "blocks.11.attn.wq": [
+      768,
+      768
+    ],
+    "blocks.11.attn.wk": [
+      768,
+      256
+    ],
+    "blocks.11.attn.wv": [
+      768,
+      256
+    ],
+    "blocks.11.attn.wo": [
+      768,
+      768
+    ],
+    "blocks.11.ffn_norm.weight": [
+      768
+    ],
+    "blocks.11.ffn.w_gate": [
+      768,
+      2048
+    ],
+    "blocks.11.ffn.w_up": [
+      768,
+      2048
+    ],
+    "blocks.11.ffn.w_down": [
+      2048,
+      768
+    ],
+    "norm.weight": [
+      768
+    ],
+    "lm_head.weight": [
+      32000,
+      768
+    ]
+  },
+  "fixtures": {
+    "init_safetensors": "benchmarks/fixtures/llama125m_init.safetensors",
+    "init_safetensors_sha256": "bd5851cf427949e7e912f876eed4731745cc7f916c89878e777bc00215a53ab8",
+    "tokens_bin": "benchmarks/fixtures/tokens_seq1024.bin",
+    "tokens_bin_sha256": "97db467ff7dca17f85b485e0e962ce9f0bc1c7f3f1aab94d3358ff59ecea36f3"
+  }
+}

@@ -2,10 +2,10 @@
 # Demonstrates the quant static block for weight quantization
 
 model TinyModel(dim: int):
-    w1: Tensor = randn([dim, 64])
-    b1: Tensor = zeros([64])
-    w2: Tensor = randn([64, dim])
-    b2: Tensor = zeros([dim])
+    param w1: Tensor = randn([dim, 64])
+    param b1: Tensor = zeros([64])
+    param w2: Tensor = randn([64, dim])
+    param b2: Tensor = zeros([dim])
 
     fn forward(self, x: Tensor) -> Tensor:
         let h = gelu(bias_add(x @ self.w1, self.b1))

@@ -5,8 +5,8 @@
 from nsl.nn.losses import mse_loss
 
 model Two:
-    w1: Tensor = randn([4, 4]) * 0.3
-    w2: Tensor = randn([4, 4]) * 0.3
+    param w1: Tensor = randn([4, 4]) * 0.3
+    param w2: Tensor = randn([4, 4]) * 0.3
 
     fn forward(self, x: Tensor) -> Tensor:
         return (x @ self.w1) @ self.w2

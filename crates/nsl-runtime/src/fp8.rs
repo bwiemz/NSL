@@ -609,7 +609,7 @@ pub extern "C" fn nsl_fp8_matmul_training(
     let is_recording = autodiff::is_recording();
 
     if is_recording {
-        autodiff::TAPE.with(|t| t.borrow_mut().pause_depth += 1);
+        crate::context::with_tape_mut(|t| t.pause_depth += 1);
     }
 
     #[cfg(feature = "cuda")]
@@ -619,7 +619,7 @@ pub extern "C" fn nsl_fp8_matmul_training(
     let result = crate::tensor::nsl_tensor_matmul(a_ptr, b_ptr, 0);
 
     if is_recording {
-        autodiff::TAPE.with(|t| t.borrow_mut().pause_depth -= 1);
+        crate::context::with_tape_mut(|t| t.pause_depth -= 1);
 
         let a_t = NslTensor::from_ptr(a_ptr);
         let b_t = NslTensor::from_ptr(b_ptr);

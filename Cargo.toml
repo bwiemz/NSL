@@ -43,7 +43,7 @@ serde = { version = "1", features = ["derive"] }
 serde_json = "1"
 string-interner = "0.20"
 
-cranelift-codegen = "0.135"
+cranelift-codegen = { version = "0.135", default-features = false, features = ["std", "host-arch", "unwind"] }
 cranelift-frontend = "0.135"
 cranelift-module = "0.135"
 cranelift-object = "0.135"
@@ -125,10 +125,31 @@ dead_code = "deny"
 # production to release a partial device allocation, and the runtime's C-ABI
 # entry points are not audited for unwind-across-FFI (roadmap C1).
 
+[profile.release]
+opt-level = "z"
+lto = false
+codegen-units = 16
+strip = "symbols"
+panic = "abort"
+
+[profile.release.package]
+nsl-runtime = { opt-level = "s", codegen-units = 16 }
+matrixmultiply = { opt-level = 3 }
+
 # Shipped artifacts (release.yml): built once, run everywhere.
 [profile.dist]
 inherits = "release"
 codegen-units = 1
+strip = "symbols"
+
+[profile.dev]
+debug = 0
+incremental = true
+panic = "unwind"
+
+[profile.test]
+debug = 0
+incremental = true
 
 # `release` with line tables, for perf/gdb on a binary that is otherwise the
 # release configuration.

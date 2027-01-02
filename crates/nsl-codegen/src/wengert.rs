@@ -1,6 +1,4 @@
-//! M40: Wengert list (straight-line SSA) for source-to-source AD.
-
-use std::collections::HashMap;
+//! M40: Wengert tape (flat SoA straight-line SSA) for source-to-source AD.
 
 pub type OpId = u32;
 pub type VarId = u32;
@@ -9,7 +7,7 @@ pub type VarId = u32;
 ///
 /// # Why the two tapes may not share an id space
 ///
-/// The primal and the adjoint are separate [`WengertList`]s, and until this
+/// The primal and the adjoint are separate [`WengertTape`]s, and until this
 /// split they both numbered from 0 — the adjoint rewriters renumber their
 /// list to `id == index` after every splice, so adjoint id `k` and primal id
 /// `k` were the same `u32`. That is only safe while no id-keyed table built
@@ -83,14 +81,34 @@ pub fn adjoint_op_id(index: usize) -> OpId {
 ///
 /// Ids stay positional WITHIN the adjoint (the property `ccr.rs`'s splice
 /// renumbering relies on) — only the base moves.
+pub fn renumber_adjoint_ids(ids: &mut [OpId]) {
+    for (i, id) in ids.iter_mut().enumerate() {
+        *id = adjoint_op_id(i);
+    }
+}
+
 pub fn renumber_adjoint_ops(ops: &mut [WengertOp]) {
     for (i, op) in ops.iter_mut().enumerate() {
         op.id = adjoint_op_id(i);
     }
 }
 
-/// Slice form of [`WengertList::assert_ids_in_space`], for the rewriters
-/// that hold a bare `Vec<WengertOp>` rather than a whole list.
+/// Slice form of [`WengertTape::assert_ids_in_space`], for slices of [`OpId`].
+pub fn assert_op_ids_in_space(ids: &[OpId], space: IdSpace, context: &str) {
+    for &id in ids {
+        let actual = id_space(id);
+        assert!(
+            actual == space,
+            "Wengert op id {id} is in the {actual:?} id space after \
+             {context}, expected {space:?} — an id-keyed table built from \
+             the other tape (CSHA claims, CCR's exemption set) can alias \
+             this op the moment the two halves overlap",
+        );
+    }
+}
+
+/// Slice form of [`WengertTape::assert_ids_in_space`], for the rewriters
+/// that hold a bare `Vec<WengertOp>` rather than a whole tape.
 pub fn assert_ids_in_space(ops: &[WengertOp], space: IdSpace, context: &str) {
     for op in ops {
         let actual = id_space(op.id);
@@ -170,16 +188,23 @@ pub fn type_for_op(op: &PrimalOp) -> WengertType {
 /// The type of `op`'s result, given the types of what it reads. Arithmetic on
 /// whole numbers makes a number, not a tensor: a whole one, except that `/`
 /// is true division, as everywhere in the language.
-pub fn result_type(op: &WengertOp, var_types: &HashMap<VarId, WengertType>) -> WengertType {
-    let stamped = var_types.get(&op.result).copied();
-    match &op.op {
+pub fn result_type(
+    op: &PrimalOp,
+    result: VarId,
+    inputs: &[VarId],
+    var_types: &VarTypeTable,
+) -> WengertType {
+    let stamped = var_types.get(result);
+    match op {
         PrimalOp::Add | PrimalOp::Sub | PrimalOp::Mul | PrimalOp::Div
-            if op.inputs.iter().all(|v| var_types.get(v) == Some(&WengertType::Integer)) =>
+            if inputs
+                .iter()
+                .all(|&v| var_types.get(v) == Some(WengertType::Integer)) =>
         {
-            if matches!(op.op, PrimalOp::Div) { WengertType::Scalar } else { WengertType::Integer }
+            if matches!(op, PrimalOp::Div) { WengertType::Scalar } else { WengertType::Integer }
         }
         // The extractor says what a literal is.
-        PrimalOp::Constant(_) => stamped.unwrap_or(type_for_op(&op.op)),
+        PrimalOp::Constant(_) => stamped.unwrap_or(type_for_op(op)),
         // A leaf that holds a number or a list of numbers (a captured
         // `float`/`int`, a numeric model field, a shape): as a tensor, its
         // bits would be read as a pointer.
@@ -191,7 +216,7 @@ pub fn result_type(op: &WengertOp, var_types: &HashMap<VarId, WengertType>) -> W
         {
             stamped.unwrap_or(WengertType::Tensor)
         }
-        _ => type_for_op(&op.op),
+        _ => type_for_op(op),
     }
 }
 
@@ -787,7 +812,7 @@ pub enum CompareKind {
 /// * **`OpId`** — stable across DELETION (the in-place mutators delete
 ///   without renumbering, precisely so id-space references survive), and
 ///   unique as long as fresh ids are minted ABOVE the maximum
-///   ([`WengertList::fresh_op_id`] — minting from `ops.len()` after a
+///   ([`WengertTape::fresh_op_id`] — minting from `ops.len()` after a
 ///   deletion collides with surviving ids, which is how a claim table can
 ///   silently route an appended op through a fused backward).
 /// * **Positional index** — valid only at capture time. Extraction pushes
@@ -800,11 +825,11 @@ pub enum CompareKind {
 /// The passes that mutate a tape and the reference kinds each pass's plan
 /// captures are DECLARED per pass in `pass_registry.rs` (`tape:` field) and
 /// drift-checked; every in-place structural mutator re-asserts id
-/// uniqueness at its commit point — see [`WengertList::assert_unique_op_ids`].
+/// uniqueness at its commit point — see [`WengertTape::assert_unique_op_ids`].
 ///
 /// ## Ids carry their tape: the primal and adjoint halves are DISJOINT
 ///
-/// The primal and the adjoint are separate `WengertList` instances, and
+/// The primal and the adjoint are separate `WengertTape` instances, and
 /// their ids no longer overlap: primal ids number from 0, adjoint ids from
 /// [`ADJOINT_ID_BASE`] (see that constant for why). The adjoint rewriters
 /// still renumber their list positionally after every splice — through
@@ -821,77 +846,586 @@ pub enum CompareKind {
 /// the only thing preventing that was a `clear_csha_backward_claims()`
 /// call placed between the two lowerings; the split replaces that timing
 /// argument with a structural one. Enforced by
-/// [`WengertList::assert_ids_in_space`] at the mutators' commit points and
+/// [`WengertTape::assert_ids_in_space`] at the mutators' commit points and
 /// by `tests/adjoint_id_space_gate.rs`.
-#[derive(Debug, Clone)]
-pub struct WengertList {
-    pub ops: Vec<WengertOp>,
-    pub output: VarId,
-    pub var_names: HashMap<VarId, String>,
-    /// Cranelift-level type for each VarId (Tensor / Scalar / Integer / List).
-    pub var_types: HashMap<VarId, WengertType>,
+/// Read-only borrowed view of one op in [`WengertTape`].
+#[derive(Debug, Clone, Copy)]
+pub struct WengertOpRef<'a> {
+    pub idx: usize,
+    pub id: OpId,
+    pub result: VarId,
+    pub op: &'a PrimalOp,
+    pub inputs: &'a [VarId],
+    pub saved_for_backward: bool,
+    pub checkpointed: bool,
 }
 
-impl WengertList {
-    /// A fresh `OpId` strictly above every id currently in the list.
-    ///
-    /// NOT `ops.len()`: after any deletion the list is shorter than its
-    /// maximum id, so len-minted ids collide with surviving ops — and the
-    /// id-keyed claim tables (`csha_backward_claims`, CCR's exemption set)
-    /// would silently match the new op.
-    pub fn fresh_op_id(&self) -> OpId {
-        self.ops.iter().map(|o| o.id).max().map_or(0, |m| m + 1)
+/// Maximum dense `VarId` stored in flat `Vec` lookup tables (`var_op`,
+/// `var_types`, `var_names`). Sentinel / sparse IDs at or above this limit
+/// (such as `u32::MAX - 1 - i` used for dummy `FreeTensor` markers in CCR)
+/// spill into compact sparse maps so they never trigger multi-GiB `Vec::resize`
+/// allocations.
+pub const DENSE_VAR_LIMIT: usize = 1 << 20;
+
+/// Dense-plus-sparse lookup table mapping `VarId` -> `WengertType`.
+/// Any `VarId >= DENSE_VAR_LIMIT` (e.g. CCR synthetic `FreeTensor` sentinels
+/// descending from `u32::MAX - 1`) spills to a compact `HashMap` so it never
+/// triggers multi-GiB `Vec::resize` allocations.
+#[derive(Debug, Clone, Default)]
+pub struct VarTypeTable {
+    dense: Vec<Option<WengertType>>,
+    sparse: std::collections::HashMap<VarId, WengertType>,
+}
+
+impl VarTypeTable {
+    pub fn new() -> Self {
+        Self::default()
     }
 
-    /// Assert every `op.id` is unique — the property that makes id-space
-    /// references sound across deletions. `context` names the mutation
-    /// site for the panic message. A real `assert!`, not `debug_assert!`
-    /// (CI ships release builds), and O(n) with a seen-set — trivial next
-    /// to codegen itself.
-    pub fn assert_unique_op_ids(&self, context: &str) {
-        let mut seen = std::collections::HashSet::with_capacity(self.ops.len());
-        for op in &self.ops {
-            assert!(
-                seen.insert(op.id),
-                "duplicate Wengert OpId {} after {context} — id-space \
-                 references (CSHA claims, CCR's exemption set) are unsound \
-                 the moment two ops share an id",
-                op.id
-            );
+    pub fn with_capacity(cap: usize) -> Self {
+        Self {
+            dense: Vec::with_capacity(cap),
+            sparse: std::collections::HashMap::new(),
         }
     }
-    /// Assert every op id lies in `space` — the property that makes an
-    /// id-keyed table built from one tape safe to consult against the
-    /// other. `context` names the mutation site for the panic message.
-    ///
-    /// A real `assert!`, not `debug_assert!` (CI ships release builds), and
-    /// O(n) with no allocation.
-    pub fn assert_ids_in_space(&self, space: IdSpace, context: &str) {
-        assert_ids_in_space(&self.ops, space, context);
+
+    #[inline]
+    pub fn get(&self, var: VarId) -> Option<WengertType> {
+        let v = var as usize;
+        if v < DENSE_VAR_LIMIT {
+            self.dense.get(v).and_then(|t| *t)
+        } else {
+            self.sparse.get(&var).copied()
+        }
     }
 
-    pub fn defines(&self, var: VarId) -> bool {
-        self.ops.iter().any(|op| op.result == var)
+    #[inline]
+    pub fn set(&mut self, var: VarId, ty: WengertType) {
+        let v = var as usize;
+        if v >= DENSE_VAR_LIMIT {
+            self.sparse.insert(var, ty);
+            return;
+        }
+        if v >= self.dense.len() {
+            self.dense.resize(v + 1, None);
+        }
+        self.dense[v] = Some(ty);
     }
 
-    pub fn find_producer(&self, var: VarId) -> Option<&WengertOp> {
-        self.ops.iter().find(|op| op.result == var)
+    pub fn retain_vars(&mut self, mut keep: impl FnMut(VarId) -> bool) {
+        for (v, slot) in self.dense.iter_mut().enumerate() {
+            if slot.is_some() && !keep(v as VarId) {
+                *slot = None;
+            }
+        }
+        self.sparse.retain(|&vid, _| keep(vid));
     }
 
-    pub fn is_checkpointed(&self, var: VarId) -> bool {
-        self.find_producer(var)
-            .map(|op| op.checkpointed)
-            .unwrap_or(false)
+    pub fn clear(&mut self) {
+        self.dense.clear();
+        self.sparse.clear();
+    }
+
+    pub fn iter(&self) -> impl Iterator<Item = (VarId, WengertType)> + '_ {
+        self.dense
+            .iter()
+            .enumerate()
+            .filter_map(|(i, t)| t.map(|ty| (i as VarId, ty)))
+            .chain(self.sparse.iter().map(|(&k, &v)| (k, v)))
+    }
+}
+
+/// Flat Structure-of-Arrays (SoA) Wengert computation tape for source-to-source AD.
+#[derive(Debug, Clone, Default)]
+pub struct WengertTape {
+    pub ids: Vec<OpId>,
+    pub ops: Vec<PrimalOp>,
+    pub results: Vec<VarId>,
+    pub input_ranges: Vec<(u32, u32)>,
+    pub saved_for_backward: Vec<bool>,
+    pub checkpointed: Vec<bool>,
+    pub inputs_pool: Vec<VarId>,
+    pub output: VarId,
+    pub var_names: Vec<Option<String>>,
+    /// Cranelift-level type per VarId (Tensor / Scalar / Integer / List).
+    pub var_types: VarTypeTable,
+    /// Dense O(1) lookup from VarId to producing op index in `ops`.
+    pub var_op: Vec<Option<u32>>,
+    sparse_var_names: std::collections::HashMap<VarId, String>,
+    sparse_var_op: std::collections::HashMap<VarId, u32>,
+}
+
+impl WengertTape {
+    pub fn new() -> Self {
+        Self::default()
+    }
+
+    pub fn with_capacity(ops_cap: usize) -> Self {
+        Self {
+            ids: Vec::with_capacity(ops_cap),
+            ops: Vec::with_capacity(ops_cap),
+            results: Vec::with_capacity(ops_cap),
+            input_ranges: Vec::with_capacity(ops_cap),
+            saved_for_backward: Vec::with_capacity(ops_cap),
+            checkpointed: Vec::with_capacity(ops_cap),
+            inputs_pool: Vec::with_capacity(ops_cap * 2),
+            output: 0,
+            var_names: Vec::with_capacity(ops_cap),
+            var_types: VarTypeTable::with_capacity(ops_cap),
+            var_op: Vec::with_capacity(ops_cap),
+            sparse_var_names: std::collections::HashMap::new(),
+            sparse_var_op: std::collections::HashMap::new(),
+        }
+    }
+
+    pub fn from_ops(ops: Vec<WengertOp>, output: VarId) -> Self {
+        let mut tape = Self::with_capacity(ops.len());
+        tape.output = output;
+        for op in ops {
+            tape.push_op(op);
+        }
+        tape
+    }
+
+    pub fn push(
+        &mut self,
+        id: OpId,
+        result: VarId,
+        op: PrimalOp,
+        inputs: &[VarId],
+        saved_for_backward: bool,
+        checkpointed: bool,
+    ) -> usize {
+        let idx = self.ops.len();
+        let start = self.inputs_pool.len() as u32;
+        self.inputs_pool.extend_from_slice(inputs);
+        let len = inputs.len() as u32;
+        self.ids.push(id);
+        self.ops.push(op);
+        self.results.push(result);
+        self.input_ranges.push((start, len));
+        self.saved_for_backward.push(saved_for_backward);
+        self.checkpointed.push(checkpointed);
+        self.set_var_op(result, Some(idx as u32));
+        idx
+    }
+
+    pub fn push_op(&mut self, op: WengertOp) -> usize {
+        self.push(
+            op.id,
+            op.result,
+            op.op,
+            &op.inputs,
+            op.saved_for_backward,
+            op.checkpointed,
+        )
     }
 
     pub fn len(&self) -> usize {
         self.ops.len()
+    }
+
+    pub fn is_empty(&self) -> bool {
+        self.ops.is_empty()
+    }
+
+    #[inline]
+    pub fn inputs(&self, idx: usize) -> &[VarId] {
+        let (start, len) = self.input_ranges[idx];
+        let s = start as usize;
+        &self.inputs_pool[s..s + len as usize]
+    }
+
+    #[inline]
+    pub fn inputs_mut(&mut self, idx: usize) -> &mut [VarId] {
+        let (start, len) = self.input_ranges[idx];
+        let s = start as usize;
+        &mut self.inputs_pool[s..s + len as usize]
+    }
+
+    pub fn set_inputs(&mut self, idx: usize, inputs: &[VarId]) {
+        let (_, old_len) = self.input_ranges[idx];
+        if inputs.len() <= old_len as usize {
+            let start = self.input_ranges[idx].0 as usize;
+            self.inputs_pool[start..start + inputs.len()].copy_from_slice(inputs);
+            self.input_ranges[idx].1 = inputs.len() as u32;
+        } else {
+            let start = self.inputs_pool.len() as u32;
+            self.inputs_pool.extend_from_slice(inputs);
+            self.input_ranges[idx] = (start, inputs.len() as u32);
+        }
+    }
+
+    pub fn push_input(&mut self, idx: usize, var: VarId) {
+        let (start, len) = self.input_ranges[idx];
+        let s = start as usize;
+        let l = len as usize;
+        let mut new_inputs = Vec::with_capacity(l + 1);
+        new_inputs.extend_from_slice(&self.inputs_pool[s..s + l]);
+        new_inputs.push(var);
+        self.set_inputs(idx, &new_inputs);
+    }
+
+    #[inline]
+    pub fn op_view(&self, idx: usize) -> WengertOpRef<'_> {
+        WengertOpRef {
+            idx,
+            id: self.ids[idx],
+            result: self.results[idx],
+            op: &self.ops[idx],
+            inputs: self.inputs(idx),
+            saved_for_backward: self.saved_for_backward[idx],
+            checkpointed: self.checkpointed[idx],
+        }
+    }
+
+    #[inline]
+    pub fn get_op(&self, idx: usize) -> Option<WengertOpRef<'_>> {
+        if idx < self.ops.len() {
+            Some(self.op_view(idx))
+        } else {
+            None
+        }
+    }
+
+    pub fn to_wengert_op(&self, idx: usize) -> WengertOp {
+        WengertOp {
+            id: self.ids[idx],
+            result: self.results[idx],
+            op: self.ops[idx].clone(),
+            inputs: self.inputs(idx).to_vec(),
+            saved_for_backward: self.saved_for_backward[idx],
+            checkpointed: self.checkpointed[idx],
+        }
+    }
+
+    pub fn to_ops(&self) -> Vec<WengertOp> {
+        (0..self.ops.len()).map(|i| self.to_wengert_op(i)).collect()
+    }
+
+    pub fn slice(&self, range: std::ops::Range<usize>) -> Self {
+        let mut out = Self::from_ops(
+            range.map(|i| self.to_wengert_op(i)).collect(),
+            self.output,
+        );
+        out.var_names = self.var_names.clone();
+        out.var_types = self.var_types.clone();
+        out.sparse_var_names = self.sparse_var_names.clone();
+        out
+    }
+
+    pub fn iter(
+        &self,
+    ) -> impl ExactSizeIterator<Item = WengertOpRef<'_>> + DoubleEndedIterator + '_ {
+        (0..self.ops.len()).map(move |i| self.op_view(i))
+    }
+
+    #[inline]
+    fn set_var_op(&mut self, var: VarId, idx: Option<u32>) {
+        let v = var as usize;
+        if v >= DENSE_VAR_LIMIT {
+            match idx {
+                Some(i) => {
+                    self.sparse_var_op.insert(var, i);
+                }
+                None => {
+                    self.sparse_var_op.remove(&var);
+                }
+            }
+            return;
+        }
+        if v >= self.var_op.len() {
+            if idx.is_none() {
+                return;
+            }
+            self.var_op.resize(v + 1, None);
+        }
+        self.var_op[v] = idx;
+    }
+
+    pub fn rebuild_var_op(&mut self) {
+        self.var_op.fill(None);
+        self.sparse_var_op.clear();
+        let max_dense = self
+            .results
+            .iter()
+            .copied()
+            .filter(|&v| (v as usize) < DENSE_VAR_LIMIT)
+            .max();
+        if let Some(m) = max_dense {
+            let m = m as usize;
+            if self.var_op.len() <= m {
+                self.var_op.resize(m + 1, None);
+            }
+        }
+        for (i, &res) in self.results.iter().enumerate() {
+            if (res as usize) < DENSE_VAR_LIMIT {
+                if self.var_op[res as usize].is_none() {
+                    self.var_op[res as usize] = Some(i as u32);
+                }
+            } else {
+                self.sparse_var_op.entry(res).or_insert(i as u32);
+            }
+        }
+    }
+
+    #[inline]
+    pub fn find_producer_idx(&self, var: VarId) -> Option<usize> {
+        let v = var as usize;
+        if v < DENSE_VAR_LIMIT {
+            self.var_op.get(v).and_then(|o| *o).map(|i| i as usize)
+        } else {
+            self.sparse_var_op.get(&var).copied().map(|i| i as usize)
+        }
+    }
+
+    #[inline]
+    pub fn find_producer(&self, var: VarId) -> Option<WengertOpRef<'_>> {
+        self.find_producer_idx(var).map(|i| self.op_view(i))
+    }
+
+    #[inline]
+    pub fn defines(&self, var: VarId) -> bool {
+        self.find_producer_idx(var).is_some()
+    }
+
+    #[inline]
+    pub fn is_checkpointed(&self, var: VarId) -> bool {
+        self.find_producer_idx(var)
+            .map(|i| self.checkpointed[i])
+            .unwrap_or(false)
+    }
+
+    #[inline]
+    pub fn var_type(&self, var: VarId) -> Option<WengertType> {
+        self.var_types.get(var)
+    }
+
+    #[inline]
+    pub fn set_var_type(&mut self, var: VarId, ty: WengertType) {
+        self.var_types.set(var, ty);
+    }
+
+    pub fn retain_var_metadata(&mut self, mut keep: impl FnMut(VarId) -> bool) {
+        for (v, slot) in self.var_names.iter_mut().enumerate() {
+            if slot.is_some() && !keep(v as VarId) {
+                *slot = None;
+            }
+        }
+        self.sparse_var_names.retain(|&vid, _| keep(vid));
+        self.var_types.retain_vars(keep);
+    }
+
+    #[inline]
+    pub fn var_name(&self, var: VarId) -> Option<&str> {
+        let v = var as usize;
+        if v < DENSE_VAR_LIMIT {
+            self.var_names.get(v).and_then(|n| n.as_deref())
+        } else {
+            self.sparse_var_names.get(&var).map(String::as_str)
+        }
+    }
+
+    #[inline]
+    pub fn set_var_name(&mut self, var: VarId, name: String) {
+        let v = var as usize;
+        if v >= DENSE_VAR_LIMIT {
+            self.sparse_var_names.insert(var, name);
+            return;
+        }
+        if v >= self.var_names.len() {
+            self.var_names.resize(v + 1, None);
+        }
+        self.var_names[v] = Some(name);
+    }
+
+    #[inline]
+    pub fn set_var_name_if_absent(&mut self, var: VarId, name: String) {
+        if self.var_name(var).is_none() {
+            self.set_var_name(var, name);
+        }
+    }
+
+    pub fn iter_var_names(&self) -> impl Iterator<Item = (VarId, &str)> + '_ {
+        self.var_names
+            .iter()
+            .enumerate()
+            .filter_map(|(i, n)| n.as_deref().map(|s| (i as VarId, s)))
+            .chain(
+                self.sparse_var_names
+                    .iter()
+                    .map(|(&v, s)| (v, s.as_str())),
+            )
+    }
+
+    pub fn fresh_op_id(&self) -> OpId {
+        self.ids.iter().copied().max().map_or(0, |m| m + 1)
+    }
+
+    pub fn assert_unique_op_ids(&self, context: &str) {
+        let mut seen = std::collections::HashSet::with_capacity(self.ops.len());
+        for &id in &self.ids {
+            assert!(
+                seen.insert(id),
+                "duplicate Wengert OpId {id} after {context} — id-space \
+                 references (CSHA claims, CCR's exemption set) are unsound \
+                 the moment two ops share an id",
+            );
+        }
+    }
+
+    pub fn assert_ids_in_space(&self, space: IdSpace, context: &str) {
+        assert_op_ids_in_space(&self.ids, space, context);
+    }
+
+    pub fn renumber_adjoint(&mut self) {
+        renumber_adjoint_ids(&mut self.ids);
+    }
+
+    pub fn retain(&mut self, mut keep: impl FnMut(usize) -> bool) {
+        let n = self.ops.len();
+        let mut new_ids = Vec::with_capacity(n);
+        let mut new_ops = Vec::with_capacity(n);
+        let mut new_results = Vec::with_capacity(n);
+        let mut new_ranges = Vec::with_capacity(n);
+        let mut new_saved = Vec::with_capacity(n);
+        let mut new_cp = Vec::with_capacity(n);
+        let mut new_pool = Vec::with_capacity(self.inputs_pool.len());
+
+        let old_ops = std::mem::take(&mut self.ops);
+        for (i, op) in old_ops.into_iter().enumerate() {
+            if keep(i) {
+                let (s, l) = self.input_ranges[i];
+                let start = new_pool.len() as u32;
+                new_pool.extend_from_slice(&self.inputs_pool[s as usize..(s + l) as usize]);
+                new_ids.push(self.ids[i]);
+                new_ops.push(op);
+                new_results.push(self.results[i]);
+                new_ranges.push((start, l));
+                new_saved.push(self.saved_for_backward[i]);
+                new_cp.push(self.checkpointed[i]);
+            }
+        }
+        self.ids = new_ids;
+        self.ops = new_ops;
+        self.results = new_results;
+        self.input_ranges = new_ranges;
+        self.saved_for_backward = new_saved;
+        self.checkpointed = new_cp;
+        self.inputs_pool = new_pool;
+        self.rebuild_var_op();
+    }
+
+    pub fn insert(&mut self, idx: usize, op: WengertOp) {
+        let start = self.inputs_pool.len() as u32;
+        let len = op.inputs.len() as u32;
+        self.inputs_pool.extend_from_slice(&op.inputs);
+        self.ids.insert(idx, op.id);
+        self.ops.insert(idx, op.op);
+        self.results.insert(idx, op.result);
+        self.input_ranges.insert(idx, (start, len));
+        self.saved_for_backward.insert(idx, op.saved_for_backward);
+        self.checkpointed.insert(idx, op.checkpointed);
+        self.rebuild_var_op();
+    }
+
+    pub fn remove(&mut self, idx: usize) -> WengertOp {
+        let op = self.to_wengert_op(idx);
+        self.ids.remove(idx);
+        self.ops.remove(idx);
+        self.results.remove(idx);
+        self.input_ranges.remove(idx);
+        self.saved_for_backward.remove(idx);
+        self.checkpointed.remove(idx);
+        self.rebuild_var_op();
+        op
+    }
+
+    pub fn splice_ops(
+        &mut self,
+        start: usize,
+        delete_len: usize,
+        new_ops: impl IntoIterator<Item = WengertOp>,
+    ) {
+        let mut ins_ids = Vec::new();
+        let mut ins_ops = Vec::new();
+        let mut ins_res = Vec::new();
+        let mut ins_ranges = Vec::new();
+        let mut ins_saved = Vec::new();
+        let mut ins_cp = Vec::new();
+        for op in new_ops {
+            let s = self.inputs_pool.len() as u32;
+            let l = op.inputs.len() as u32;
+            self.inputs_pool.extend_from_slice(&op.inputs);
+            ins_ids.push(op.id);
+            ins_ops.push(op.op);
+            ins_res.push(op.result);
+            ins_ranges.push((s, l));
+            ins_saved.push(op.saved_for_backward);
+            ins_cp.push(op.checkpointed);
+        }
+        let end = start + delete_len;
+        self.ids.splice(start..end, ins_ids);
+        self.ops.splice(start..end, ins_ops);
+        self.results.splice(start..end, ins_res);
+        self.input_ranges.splice(start..end, ins_ranges);
+        self.saved_for_backward.splice(start..end, ins_saved);
+        self.checkpointed.splice(start..end, ins_cp);
+        self.rebuild_var_op();
+    }
+
+    pub fn truncate(&mut self, new_len: usize) {
+        if new_len < self.ops.len() {
+            self.ids.truncate(new_len);
+            self.ops.truncate(new_len);
+            self.results.truncate(new_len);
+            self.input_ranges.truncate(new_len);
+            self.saved_for_backward.truncate(new_len);
+            self.checkpointed.truncate(new_len);
+            self.rebuild_var_op();
+        }
+    }
+
+    pub fn pop(&mut self) -> Option<WengertOp> {
+        if self.ops.is_empty() {
+            return None;
+        }
+        let idx = self.ops.len() - 1;
+        Some(self.remove(idx))
+    }
+
+    pub fn replace_ops(&mut self, ops: Vec<WengertOp>) {
+        let output = self.output;
+        let var_names = std::mem::take(&mut self.var_names);
+        let var_types = std::mem::take(&mut self.var_types);
+        let sparse_var_names = std::mem::take(&mut self.sparse_var_names);
+        *self = Self::from_ops(ops, output);
+        self.var_names = var_names;
+        self.var_types = var_types;
+        self.sparse_var_names = sparse_var_names;
     }
 }
 
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn sparse_sentinel_var_ids_do_not_oom() {
+        let mut tape = WengertTape::from_ops(
+            vec![
+                make_op(0, 0, PrimalOp::Input("x".into()), vec![]),
+                make_op(1, u32::MAX - 1, PrimalOp::FreeTensor, vec![0]),
+            ],
+            0,
+        );
+        tape.set_var_type(u32::MAX - 1, WengertType::Tensor);
+        tape.set_var_name(u32::MAX - 1, "sentinel".to_string());
+        assert!(tape.var_op.len() < 16);
+        assert_eq!(tape.find_producer_idx(u32::MAX - 1), Some(1));
+        assert_eq!(tape.var_type(u32::MAX - 1), Some(WengertType::Tensor));
+        assert_eq!(tape.var_name(u32::MAX - 1), Some("sentinel"));
+    }
 
     fn make_op(id: OpId, result: VarId, op: PrimalOp, inputs: Vec<VarId>) -> WengertOp {
         WengertOp {
@@ -936,15 +1470,13 @@ mod tests {
 
     #[test]
     fn test_wengert_list_defines() {
-        let list = WengertList {
-            ops: vec![
+        let list = WengertTape::from_ops(
+            vec![
                 make_op(0, 0, PrimalOp::Input("x".into()), vec![]),
                 make_op(1, 1, PrimalOp::Relu, vec![0]),
             ],
-            output: 1,
-            var_names: HashMap::new(),
-            var_types: HashMap::new(),
-        };
+            1,
+        );
         assert!(list.defines(0));
         assert!(list.defines(1));
         assert!(!list.defines(99));
@@ -952,23 +1484,21 @@ mod tests {
 
     #[test]
     fn test_find_producer() {
-        let list = WengertList {
-            ops: vec![
+        let list = WengertTape::from_ops(
+            vec![
                 make_op(0, 0, PrimalOp::Input("x".into()), vec![]),
                 make_op(1, 1, PrimalOp::Relu, vec![0]),
             ],
-            output: 1,
-            var_names: HashMap::new(),
-            var_types: HashMap::new(),
-        };
-        assert_eq!(list.find_producer(1).unwrap().op, PrimalOp::Relu);
+            1,
+        );
+        assert_eq!(list.find_producer(1).unwrap().op, &PrimalOp::Relu);
         assert!(list.find_producer(99).is_none());
     }
 
     #[test]
     fn test_checkpoint_detection() {
-        let list = WengertList {
-            ops: vec![
+        let list = WengertTape::from_ops(
+            vec![
                 make_op(0, 0, PrimalOp::Input("x".into()), vec![]),
                 WengertOp {
                     id: 1,
@@ -979,10 +1509,8 @@ mod tests {
                     checkpointed: true,
                 },
             ],
-            output: 1,
-            var_names: HashMap::new(),
-            var_types: HashMap::new(),
-        };
+            1,
+        );
         assert!(!list.is_checkpointed(0));
         assert!(list.is_checkpointed(1));
     }
@@ -1060,12 +1588,7 @@ mod tests {
                 checkpointed: false,
             });
         }
-        let list = WengertList {
-            ops,
-            output: 107,
-            var_names: HashMap::new(),
-            var_types: HashMap::new(),
-        };
+        let list = WengertTape::from_ops(ops, 107);
         // All eight extract ops are distinct VarIds.
         let mut seen = std::collections::HashSet::new();
         for c in 0u8..=7 {
@@ -1075,11 +1598,11 @@ mod tests {
             let producer = list.find_producer(vid).unwrap();
             assert_eq!(
                 producer.op,
-                PrimalOp::CshaFusedBackwardExtract { component: c }
+                &PrimalOp::CshaFusedBackwardExtract { component: c }
             );
             assert_eq!(
                 producer.inputs,
-                vec![launch_result_var, chain_key_var],
+                &[launch_result_var, chain_key_var],
                 "all extracts share [launch_result, chain_key]"
             );
         }
@@ -1088,12 +1611,10 @@ mod tests {
 
     #[test]
     fn test_len_and_empty() {
-        let list = WengertList {
-            ops: vec![make_op(0, 0, PrimalOp::Constant(1.0), vec![])],
-            output: 0,
-            var_names: HashMap::new(),
-            var_types: HashMap::new(),
-        };
+        let list = WengertTape::from_ops(
+            vec![make_op(0, 0, PrimalOp::Constant(1.0), vec![])],
+            0,
+        );
         assert_eq!(list.len(), 1);
     }
 

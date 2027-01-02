@@ -20,9 +20,12 @@ use cranelift_frontend::FunctionBuilder;
 use cranelift_module::Module;
 
 use nsl_ast::expr::{ExprKind, SubscriptKind};
+use nsl_ast::ExprId;
 use nsl_ast::operator::AssignOp;
 use nsl_ast::pattern::PatternKind;
-use nsl_ast::stmt::{Stmt, StmtKind};
+use nsl_ast::PatternId;
+use nsl_ast::stmt::{Block, StmtKind};
+use nsl_ast::StmtId;
 use nsl_semantic::types::Type;
 use crate::compiler::Compiler;
 use crate::context::FuncState;
@@ -32,23 +35,23 @@ use cranelift_codegen::ir::Value;
 impl Compiler<'_> {
     pub(crate) fn collect_pattern_bound_symbols(
         &self,
-        pattern: &nsl_ast::pattern::Pattern,
+        pattern: PatternId,
         targets: &mut std::collections::HashSet<nsl_ast::Symbol>,
     ) {
-        match &pattern.kind {
+        match *self.arena.pattern_kind(pattern) {
             PatternKind::Ident(sym) => {
-                targets.insert(*sym);
+                targets.insert(sym);
             }
             PatternKind::Tuple(items)
             | PatternKind::List(items)
             | PatternKind::Or(items)
             | PatternKind::Constructor { args: items, .. } => {
-                for item in items {
+                for &item in self.arena.patterns(items) {
                     self.collect_pattern_bound_symbols(item, targets);
                 }
             }
             PatternKind::Rest(Some(sym)) => {
-                targets.insert(*sym);
+                targets.insert(sym);
             }
             PatternKind::Wildcard
             | PatternKind::Literal(_)
@@ -58,26 +61,26 @@ impl Compiler<'_> {
 
     pub(crate) fn collect_assignment_targets_from_block(
         &self,
-        block: &nsl_ast::stmt::Block,
+        block: &Block,
         targets: &mut std::collections::HashSet<nsl_ast::Symbol>,
     ) {
-        for stmt in &block.stmts {
+        for &stmt in self.arena.stmts(block.stmts) {
             self.collect_assignment_targets_from_stmt(stmt, targets);
         }
     }
 
     pub(crate) fn collect_assignment_targets_from_stmt(
         &self,
-        stmt: &Stmt,
+        stmt: StmtId,
         targets: &mut std::collections::HashSet<nsl_ast::Symbol>,
     ) {
-        match &stmt.kind {
+        match *self.arena.stmt_kind(stmt) {
             StmtKind::VarDecl { pattern, .. } => {
                 self.collect_pattern_bound_symbols(pattern, targets);
             }
             StmtKind::Assign { target, .. } => {
-                if let ExprKind::Ident(sym) = &target.kind {
-                    targets.insert(*sym);
+                if let ExprKind::Ident(sym) = *self.arena.expr_kind(target) {
+                    targets.insert(sym);
                 }
             }
             StmtKind::If {
@@ -86,27 +89,27 @@ impl Compiler<'_> {
                 else_block,
                 ..
             } => {
-                self.collect_assignment_targets_from_block(then_block, targets);
-                for (_, block) in elif_clauses {
-                    self.collect_assignment_targets_from_block(block, targets);
+                self.collect_assignment_targets_from_block(&then_block, targets);
+                for &(_, elif_body) in self.arena.elifs(elif_clauses) {
+                    self.collect_assignment_targets_from_block(&elif_body, targets);
                 }
-                if let Some(block) = else_block {
+                if let Some(block) = &else_block {
                     self.collect_assignment_targets_from_block(block, targets);
                 }
             }
             StmtKind::For { pattern, body, .. } => {
                 self.collect_pattern_bound_symbols(pattern, targets);
-                self.collect_assignment_targets_from_block(body, targets);
+                self.collect_assignment_targets_from_block(&body, targets);
             }
             StmtKind::While { body, .. } => {
-                self.collect_assignment_targets_from_block(body, targets);
+                self.collect_assignment_targets_from_block(&body, targets);
             }
             StmtKind::WhileLet { pattern, body, .. } => {
                 self.collect_pattern_bound_symbols(pattern, targets);
-                self.collect_assignment_targets_from_block(body, targets);
+                self.collect_assignment_targets_from_block(&body, targets);
             }
             StmtKind::Match { arms, .. } => {
-                for arm in arms {
+                for arm in self.arena.match_arms(arms) {
                     self.collect_assignment_targets_from_block(&arm.body, targets);
                 }
             }
@@ -114,7 +117,7 @@ impl Compiler<'_> {
                 self.collect_assignment_targets_from_stmt(stmt, targets);
             }
             StmtKind::GradBlock(grad) => {
-                if let Some(pattern) = &grad.outputs {
+                if let Some(pattern) = grad.outputs {
                     self.collect_pattern_bound_symbols(pattern, targets);
                 }
                 self.collect_assignment_targets_from_block(&grad.body, targets);
@@ -127,7 +130,7 @@ impl Compiler<'_> {
         &self,
         state: &mut FuncState,
         target_sym: nsl_ast::Symbol,
-        value: Option<&nsl_ast::expr::Expr>,
+        value: Option<ExprId>,
     ) {
         // An owning name was given a reference of its own for a borrow.
         if value.is_some_and(|expr| {
@@ -142,38 +145,40 @@ impl Compiler<'_> {
 
     /// Whether `expr` is a call that may hand back an argument of unknown
     /// type: see [`crate::lent_results`], and `min` and `max` of values.
-    pub(crate) fn may_hand_back_unknown(&self, expr: &nsl_ast::expr::Expr) -> bool {
-        match &crate::tuple_ownership::unparen(expr).kind {
+    pub(crate) fn may_hand_back_unknown(&self, expr: ExprId) -> bool {
+        match *self.arena.expr_kind(unparen(&self.arena, expr)) {
             ExprKind::Call { callee, args } => {
-                self.lent_calls.lends(callee.id)
-                    || matches!(&callee.kind, ExprKind::Ident(name)
-                        if !self.registry.functions.contains_key(self.resolve_sym(*name))
-                            && self.extremum_hands_back(self.resolve_sym(*name), args))
+                self.lent_calls.lends(self.arena.expr_id(callee))
+                    || matches!(*self.arena.expr_kind(callee), ExprKind::Ident(name)
+                        if !self.registry.functions.contains_key(self.resolve_sym(name))
+                            && self.extremum_hands_back(self.resolve_sym(name), self.arena.args(args)))
             }
-            ExprKind::Pipe { right, .. } => self.lent_calls.lends(match &right.kind {
-                ExprKind::Call { callee, .. } => callee.id,
-                _ => right.id,
-            }),
+            ExprKind::Pipe { right, .. } => {
+                let target = match *self.arena.expr_kind(right) {
+                    ExprKind::Call { callee, .. } => callee,
+                    _ => right,
+                };
+                self.lent_calls.lends(self.arena.expr_id(target))
+            }
             _ => false,
         }
     }
 
     /// Whether `expr` hands out a tensor somebody else owns, with no reference
     /// for the name bound to it.
-    pub(crate) fn binding_borrows(&self, state: &FuncState, expr: &nsl_ast::expr::Expr) -> bool {
+    pub(crate) fn binding_borrows(&self, state: &FuncState, expr: ExprId) -> bool {
         // Recorded where the `if` was compiled, see `compile_if_expr`.
-        let mut bare = expr;
-        while let ExprKind::Paren(inner) = &bare.kind {
-            bare = inner;
-        }
-        if state.borrowed_ifs.contains(&bare.id) || self.may_hand_back_unknown(bare) {
+        let bare = unparen(&self.arena, expr);
+        if state.borrowed_ifs.contains(&self.arena.expr_id(bare))
+            || self.may_hand_back_unknown(bare)
+        {
             return true;
         }
 
-        if let ExprKind::Ident(source_sym) = &expr.kind
-            && (state.param_symbols.contains(source_sym)
-                || state.non_owning_symbols.contains(source_sym)
-                || state.borrowed_batch_symbols.contains(source_sym))
+        if let ExprKind::Ident(source_sym) = *self.arena.expr_kind(expr)
+            && (state.param_symbols.contains(&source_sym)
+                || state.non_owning_symbols.contains(&source_sym)
+                || state.borrowed_batch_symbols.contains(&source_sym))
         {
             return true;
         }
@@ -185,17 +190,17 @@ impl Compiler<'_> {
         // return sweep free a live element. Dict reads are the exception the
         // rest of this file already carves out (`loop_binding_rhs_is_owning`
         // encodes exactly this rule for the loop-rebind free).
-        if let ExprKind::Subscript { object, .. } = &expr.kind
+        if let ExprKind::Subscript { object, .. } = *self.arena.expr_kind(expr)
             && !self.is_tensor_copy_subscript(expr)
         {
             let is_dict = matches!(
-                self.node_type(object.id),
+                self.node_type(self.arena.expr_id(object)),
                 nsl_semantic::types::Type::Dict(_, _)
             );
             // So does a tensor read out of a tuple, which takes a
             // reference.
             if !is_dict
-                && !self.reads_tuple_tensor(expr)
+                && !self.reads_tuple_tensor(&self.arena, expr)
                 && !self.reads_list_tensor_for_a_name(state, expr)
             {
                 return true;
@@ -212,8 +217,8 @@ impl Compiler<'_> {
         // borrow: freeing it would free the weight itself. Marking it
         // non-owning makes the step-end cleanup skip it, makes ELTLS rebind
         // skip the old-value free, and leaves the weight its one holder.
-        matches!(&expr.kind, ExprKind::MemberAccess { object, .. }
-            if matches!(self.node_type(object.id), nsl_semantic::types::Type::Model { .. }))
+        matches!(*self.arena.expr_kind(expr), ExprKind::MemberAccess { object, .. }
+            if matches!(self.node_type(self.arena.expr_id(object)), nsl_semantic::types::Type::Model { .. }))
     }
 
     /// Whether a name bound to `expr`, a read of a tensor field, takes its own
@@ -222,15 +227,15 @@ impl Compiler<'_> {
     /// store releases what the field held, while `let old = self.h` may still
     /// be in use. Any other model field stays a borrow (see
     /// `update_non_owning_binding`).
-    pub(crate) fn field_read_takes_reference(&self, expr: &nsl_ast::expr::Expr) -> bool {
-        match &expr.kind {
+    pub(crate) fn field_read_takes_reference(&self, expr: ExprId) -> bool {
+        match *self.arena.expr_kind(expr) {
             ExprKind::Paren(inner) => self.field_read_takes_reference(inner),
             ExprKind::MemberAccess { object, member } => {
-                self.node_type(expr.id).is_tensor()
-                    && match self.node_type(object.id).strip_borrow() {
+                self.node_type(self.arena.expr_id(expr)).is_tensor()
+                    && match self.node_type(self.arena.expr_id(object)).strip_borrow() {
                         Type::Struct { .. } => true,
                         Type::Model { .. } => {
-                            self.stored_refs.field_reassigned(self.resolve_sym(*member))
+                            self.stored_refs.field_reassigned(self.resolve_sym(member))
                         }
                         _ => false,
                     }
@@ -247,7 +252,7 @@ impl Compiler<'_> {
         builder: &mut FunctionBuilder,
         state: &mut FuncState,
         sym: &nsl_ast::Symbol,
-        expr: &nsl_ast::expr::Expr,
+        expr: ExprId,
     ) -> Result<Option<Value>, CodegenError> {
         // Check if slab is active and this variable is planned
         let slab_var = match state.slab_ptr_var {
@@ -264,8 +269,8 @@ impl Compiler<'_> {
         };
 
         // Check if the RHS is a tensor creation call (zeros, ones, rand, zeros_on)
-        let is_tensor_creation = match &expr.kind {
-            ExprKind::Call { callee, .. } => match &callee.kind {
+        let is_tensor_creation = match *self.arena.expr_kind(expr) {
+            ExprKind::Call { callee, .. } => match *self.arena.expr_kind(callee) {
                 ExprKind::Ident(func_sym) => {
                     let func_name = self.interner.resolve(func_sym.0).unwrap_or("");
                     matches!(
@@ -284,11 +289,13 @@ impl Compiler<'_> {
         }
 
         // Extract the shape argument from the call
-        let shape_val = if let ExprKind::Call { args, .. } = &expr.kind {
+        let shape_val = if let ExprKind::Call { args, .. } = *self.arena.expr_kind(expr) {
+            let args = self.arena.args(args);
             if args.is_empty() {
                 return Ok(None);
             }
-            self.compile_expr(builder, state, &args[0].value)?
+            let first_arg = args[0].value;
+            self.compile_expr(builder, state, first_arg)?
         } else {
             return Ok(None);
         };
@@ -300,7 +307,7 @@ impl Compiler<'_> {
             self.compile_call_by_name(builder, "nsl_slab_offset", &[slab_ptr, offset_val])?;
 
         // Determine device and dtype from the expression type
-        let (device, dtype) = if let Some(ty) = self.type_map.get(&expr.id) {
+        let (device, dtype) = if let Some(ty) = self.type_map.get(&self.arena.expr_id(expr)) {
             if let Some((_shape, dt, dev)) = ty.as_tensor_parts() {
                 let dev_val = match dev {
                     nsl_semantic::types::Device::Cuda(_) => 1i64,
@@ -413,7 +420,7 @@ impl Compiler<'_> {
         &mut self,
         builder: &mut FunctionBuilder,
         state: &mut FuncState,
-        patterns: &[nsl_ast::pattern::Pattern],
+        patterns: &[PatternId],
         container_val: cranelift_codegen::ir::Value,
         container_ty: Option<&Type>,
         owning: bool,
@@ -429,7 +436,7 @@ impl Compiler<'_> {
         let rest_positions: Vec<usize> = patterns
             .iter()
             .enumerate()
-            .filter_map(|(i, pat)| matches!(pat.kind, PatternKind::Rest(_)).then_some(i))
+            .filter_map(|(i, &pat)| matches!(*self.arena.pattern_kind(pat), PatternKind::Rest(_)).then_some(i))
             .collect();
         if rest_positions.len() > 1 {
             return Err(CodegenError::new(
@@ -443,7 +450,7 @@ impl Compiler<'_> {
             None
         };
 
-        for (i, sub_pat) in patterns.iter().enumerate() {
+        for (i, &sub_pat) in patterns.iter().enumerate() {
             let idx = match rest_index {
                 Some(rest_pos) if i > rest_pos => {
                     let tail_count = builder
@@ -453,15 +460,15 @@ impl Compiler<'_> {
                 }
                 _ => builder.ins().iconst(cl_types::I64, i as i64),
             };
-            match &sub_pat.kind {
+            match *self.arena.pattern_kind(sub_pat) {
                 PatternKind::Ident(sym) => {
                     let call = builder.ins().call(get_ref, &[container_val, idx]);
                     let elem = builder.inst_results(call)[0];
                     let ty = self.destructure_element_type(container_ty, i, rest_index, patterns.len());
                     if owning {
-                        self.bind_element(builder, state, *sym, sub_pat.id, elem, ty)?;
+                        self.bind_element(builder, state, sym, self.arena.pattern_id(sub_pat), elem, ty)?;
                     } else {
-                        self.bind_slot(builder, state, *sym, elem, ty, false);
+                        self.bind_slot(builder, state, sym, elem, ty, false);
                     }
                 }
                 PatternKind::Wildcard => {}
@@ -471,10 +478,11 @@ impl Compiler<'_> {
                     let nested_val = builder.inst_results(call)[0];
                     let nested_ty =
                         self.destructure_element_type(container_ty, i, rest_index, patterns.len());
+                    let nested_pats = self.arena.patterns(nested).to_vec();
                     self.compile_destructure_patterns(
                         builder,
                         state,
-                        nested,
+                        &nested_pats,
                         nested_val,
                         nested_ty.as_ref(),
                         owning,
@@ -500,9 +508,9 @@ impl Compiler<'_> {
                     if let Some(sym) = rest_sym {
                         let ty = self.destructure_rest_type(container_ty, i, patterns.len());
                         if owning {
-                            self.bind_rest(builder, state, *sym, sub_pat.id, rest_val, ty)?;
+                            self.bind_rest(builder, state, sym, self.arena.pattern_id(sub_pat), rest_val, ty)?;
                         } else {
-                            self.bind_slot(builder, state, *sym, rest_val, ty, false);
+                            self.bind_slot(builder, state, sym, rest_val, ty, false);
                         }
                     } else {
                         // With the references the slice took.
@@ -569,14 +577,17 @@ impl Compiler<'_> {
         builder: &mut FunctionBuilder,
         state: &mut FuncState,
         obj_val: Value,
-        idx_exprs: &[&nsl_ast::expr::Expr],
+        idx_exprs: &[ExprId],
         op: AssignOp,
         new_val: Value,
     ) -> Result<(), CodegenError> {
         let indices_list = self.compile_call_by_name(builder, "nsl_list_new", &[])?;
-        for idx_expr in idx_exprs {
+        for &idx_expr in idx_exprs {
             let idx_raw = self.compile_expr(builder, state, idx_expr)?;
-            let idx_val = if matches!(self.node_type(idx_expr.id), nsl_semantic::types::Type::Float) {
+            let idx_val = if matches!(
+                self.node_type(self.arena.expr_id(idx_expr)),
+                nsl_semantic::types::Type::Float
+            ) {
                 builder.ins().fcvt_to_sint(cl_types::I64, idx_raw)
             } else {
                 idx_raw
@@ -631,9 +642,9 @@ impl Compiler<'_> {
         op: nsl_ast::operator::BinOp,
         new: Value,
         ty: &Type,
-        value: &nsl_ast::expr::Expr,
+        value: ExprId,
     ) -> Result<Value, CodegenError> {
-        let value_is_tensor = self.node_type(value.id).is_tensor();
+        let value_is_tensor = self.node_type(self.arena.expr_id(value)).is_tensor();
         if ty.is_tensor() || value_is_tensor {
             let flags = builder.ins().iconst(cl_types::I8, 0);
             return self.compile_tensor_binary_op(
@@ -660,25 +671,26 @@ impl Compiler<'_> {
         (object, offset, cl_type): (Value, i32, cranelift_codegen::ir::Type),
         op: AssignOp,
         new_val: Value,
-        target: &nsl_ast::expr::Expr,
-        value: &nsl_ast::expr::Expr,
+        target: ExprId,
+        value: ExprId,
     ) -> Result<(), CodegenError> {
         let trusted = cranelift_codegen::ir::MemFlagsData::trusted();
+        let target_node_id = self.arena.expr_id(target);
         let val = match op.binary() {
             None => new_val,
             Some(op) => {
                 let old = builder.ins().load(cl_type, trusted, object, offset);
-                let ty = self.node_type(target.id).clone();
+                let ty = self.node_type(target_node_id).clone();
                 self.compile_update(builder, state, old, op, new_val, &ty, value)?
             }
         };
         let val = self.coerce(builder, val, cl_type);
-        if self.node_type(target.id).is_tensor() && cl_type == cl_types::I64 {
+        if self.node_type(target_node_id).is_tensor() && cl_type == cl_types::I64 {
             self.hold_in_field(builder, state, (object, offset), value, val, op)?;
         }
         builder.ins().store(trusted, val, object, offset);
         self.assign_container_store_tail(builder, state, val);
-        if self.node_type(target.id).is_tensor()
+        if self.node_type(target_node_id).is_tensor()
             && cl_type == cl_types::I64
             && self.stored_into_model(target)
         {
@@ -690,9 +702,9 @@ impl Compiler<'_> {
     }
 
     /// Whether `target` is a field of a model.
-    fn stored_into_model(&self, target: &nsl_ast::expr::Expr) -> bool {
-        matches!(&target.kind, ExprKind::MemberAccess { object, .. }
-            if matches!(self.node_type(object.id).strip_borrow(), Type::Model { .. }))
+    fn stored_into_model(&self, target: ExprId) -> bool {
+        matches!(*self.arena.expr_kind(target), ExprKind::MemberAccess { object, .. }
+            if matches!(self.node_type(self.arena.expr_id(object)).strip_borrow(), Type::Model { .. }))
     }
 
     /// Whether `val`, compiled from `value`, is a tensor no name holds, so
@@ -700,7 +712,7 @@ impl Compiler<'_> {
     fn stores_computed_tensor(
         &mut self,
         state: &mut FuncState,
-        value: &nsl_ast::expr::Expr,
+        value: ExprId,
         val: Value,
     ) -> bool {
         matches!(self.get_ownership(state, val), crate::ownership_expr::Ownership::Owned)
@@ -718,7 +730,7 @@ impl Compiler<'_> {
         builder: &mut FunctionBuilder,
         state: &mut FuncState,
         (object, offset): (Value, i32),
-        value: &nsl_ast::expr::Expr,
+        value: ExprId,
         val: Value,
         op: AssignOp,
     ) -> Result<(), CodegenError> {
@@ -747,9 +759,9 @@ impl Compiler<'_> {
         &mut self,
         builder: &mut FunctionBuilder,
         state: &mut FuncState,
-        target: &nsl_ast::expr::Expr,
+        target: ExprId,
         op: AssignOp,
-        value: &nsl_ast::expr::Expr,
+        value: ExprId,
     ) -> Result<(), CodegenError> {
         if self.expr_is_borrowed_batch_handle(state, value) {
             return Err(CodegenError::new(
@@ -760,34 +772,37 @@ impl Compiler<'_> {
         // other binary operator takes: conversion between int and float,
         // string concatenation, and for a tensor broadcasting, the tape
         // record and ownership of the result.
-        if let (Some(op), ExprKind::Ident(_)) = (op.binary(), &target.kind) {
+        let target_kind = *self.arena.expr_kind(target);
+        if let (Some(op), ExprKind::Ident(_)) = (op.binary(), target_kind) {
             // The node id is the target's: the checker typed the target as
             // the type this expression produces.
-            let desugared = nsl_ast::expr::Expr {
-                kind: ExprKind::BinaryOp {
-                    left: Box::new(target.clone()),
+            let target_id = self.arena.expr_id(target);
+            let target_span = self.arena.expr_span(target);
+            let desugared = self.arena.to_mut().alloc_expr_with_id(
+                target_id,
+                ExprKind::BinaryOp {
+                    left: target,
                     op,
-                    right: Box::new(value.clone()),
+                    right: value,
                 },
-                span: target.span,
-                id: target.id,
-            };
-            return self.compile_assign(builder, state, target, AssignOp::Assign, &desugared);
+                target_span,
+            );
+            return self.compile_assign(builder, state, target, AssignOp::Assign, desugared);
         }
         let new_val = self.compile_loader_handle(builder, state, value)?;
-        match &target.kind {
+        match target_kind {
             nsl_ast::expr::ExprKind::Ident(sym) => {
-                let (var, cl_type) = *state.variables.get(sym).ok_or_else(|| {
+                let (var, cl_type) = *state.variables.get(&sym).ok_or_else(|| {
                     CodegenError::new(format!(
                         "undefined variable '{}' in assignment",
-                        self.resolve_sym(*sym)
+                        self.resolve_sym(sym)
                     ))
                 })?;
 
-                if state.dataloader_symbols.contains(sym) {
+                if state.dataloader_symbols.contains(&sym) {
                     return Err(CodegenError::new(format!(
                         "reassigning DataLoader handle '{}' is unsupported; create a new loader symbol instead",
-                        self.resolve_sym(*sym)
+                        self.resolve_sym(sym)
                     )));
                 }
 
@@ -802,8 +817,9 @@ impl Compiler<'_> {
                 // Require the Cranelift value to be I64 AND semantic type to
                 // be a real tensor (NOT indeterminate). Also skip inside
                 // dtype methods where slot contents may be scalars.
+                let value_node_id = self.arena.expr_id(value);
                 if matches!(op, AssignOp::Assign) {
-                    let rhs_ty = self.node_type(value.id).clone();
+                    let rhs_ty = self.node_type(value_node_id).clone();
                     let val_is_ptr = builder.func.dfg.value_type(final_val) == cl_types::I64;
                     if val_is_ptr && rhs_ty.is_tensor() && !state.flags.in_dtype_method {
                         use crate::ownership_expr::Ownership;
@@ -855,8 +871,8 @@ impl Compiler<'_> {
                 // what they hold.
                 if matches!(op, AssignOp::Assign)
                     && builder.func.dfg.value_type(final_val) == cl_types::I64
-                    && self.node_type(value.id).is_indeterminate()
-                    && Self::names_releasing_local(state, value)
+                    && self.node_type(value_node_id).is_indeterminate()
+                    && Self::names_releasing_local(&self.arena, state, value)
                 {
                     self.retain_unknown(builder, final_val)?;
                     took_reference = true;
@@ -870,23 +886,27 @@ impl Compiler<'_> {
                 if took_reference || !same_value {
                     let incoming = (!took_reference && self.may_hand_back_unknown(value))
                         .then_some(final_val);
-                    self.eltls_clear_old_slot_unless(builder, state, *sym, incoming);
+                    self.eltls_clear_old_slot_unless(builder, state, sym, incoming);
                 }
                 builder.def_var(var, final_val);
                 if matches!(op, AssignOp::Assign) {
                     if self.expr_is_dataloader_handle(state, value) {
-                        state.dataloader_symbols.insert(*sym);
+                        state.dataloader_symbols.insert(sym);
                     } else {
-                        state.dataloader_symbols.remove(sym);
+                        state.dataloader_symbols.remove(&sym);
                     }
                     // `q = (p)` borrows as `q = p` does, unless a reference
                     // was taken above: that one is the name's to release.
-                    let source = if took_reference { value } else { unparen(value) };
-                    self.update_non_owning_binding(state, *sym, Some(source));
+                    let source = if took_reference {
+                        value
+                    } else {
+                        unparen(&self.arena, value)
+                    };
+                    self.update_non_owning_binding(state, sym, Some(source));
                 }
                 // `+=` and its kin always make a new value.
                 let assigned = matches!(op, AssignOp::Assign).then_some(value);
-                self.note_binding(builder, state, *sym, assigned, took_reference);
+                self.note_binding(builder, state, sym, assigned, took_reference);
                 // Free intermediate tensor temporaries (keep final_val which is now owned by the variable)
                 self.free_tensor_temporaries(builder, state, Some(final_val));
                 // M38b: Free linear tensors consumed during this assignment's RHS
@@ -899,8 +919,9 @@ impl Compiler<'_> {
                     ));
                 }
                 let obj_val = self.compile_expr(builder, state, object)?;
-                let obj_type = self.node_type(object.id).clone();
-                match index.as_ref() {
+                let obj_type = self.node_type(self.arena.expr_id(object)).clone();
+                let sub_kind = *self.arena.subscript(index);
+                match sub_kind {
                     // `t[i] = v` on a tensor is the one-index element write.
                     // It fell through to `nsl_list_set` below, whose value
                     // operand is an integer: a float value failed Cranelift's
@@ -931,8 +952,8 @@ impl Compiler<'_> {
                                 "a model array element cannot be updated with an operator; assign a model to it",
                             ));
                         }
-                        if let ExprKind::IntLiteral(i) = &idx_expr.kind
-                            && !(0..size).contains(i)
+                        if let ExprKind::IntLiteral(i) = *self.arena.expr_kind(idx_expr)
+                            && !(0..size).contains(&i)
                         {
                             return Err(CodegenError::new(format!(
                                 "index {i} is out of range for a model array of {size} element(s)"
@@ -989,7 +1010,7 @@ impl Compiler<'_> {
                         };
                         // A list freed with its tensors holds a reference
                         // to each, and gives up the one it replaces.
-                        let holds = state.owned.holds_tensors(object);
+                        let holds = state.owned.holds_tensors(&self.arena, object);
                         // Another list of tensors may give up the reference it
                         // has to a slot's, see `list_may_release`.
                         let releasing_list = !holds
@@ -1039,10 +1060,13 @@ impl Compiler<'_> {
                             (false, false) => set,
                         };
                         // As for `append`, see `compile_list_method_call`.
-                        let set = if state.owned.counts_store(value.id) {
+                        let set = if state.owned.counts_store(self.arena.expr_id(value)) {
                             "nsl_list_set_shared"
                         } else {
-                            debug_assert!(!state.owned.frees_list(value), "a freed list was lent");
+                            debug_assert!(
+                                !state.owned.frees_list(&self.arena, value),
+                                "a freed list was lent"
+                            );
                             set
                         };
                         self.compile_call_by_name(builder, set, &[obj_val, idx_val, slot])?;
@@ -1064,9 +1088,10 @@ impl Compiler<'_> {
                                 "multi-dim subscript assignment requires a tensor, got {obj_type:?}"
                             )));
                         }
-                        let mut idx_exprs = Vec::with_capacity(dims.len());
-                        for dim in dims {
-                            let SubscriptKind::Index(idx_expr) = dim else {
+                        let dim_ids = self.arena.subscript_slice(dims).to_vec();
+                        let mut idx_exprs = Vec::with_capacity(dim_ids.len());
+                        for dim_id in dim_ids {
+                            let SubscriptKind::Index(idx_expr) = *self.arena.subscript(dim_id) else {
                                 return Err(CodegenError::new(
                                     "mixed index/slice in multi-dim tensor subscript \
                                      assignment is not supported",
@@ -1085,27 +1110,28 @@ impl Compiler<'_> {
                 // The slot is the first of the array's element pointers, not a
                 // pointer to an array: a store here would replace element 0
                 // with the address of the other array.
+                let target_node_id = self.arena.expr_id(target);
                 if matches!(
-                    self.node_type(target.id).strip_borrow(),
+                    self.node_type(target_node_id).strip_borrow(),
                     Type::FixedModelArray { .. }
                 ) {
                     return Err(CodegenError::new(format!(
                         "a whole model array cannot be assigned; assign its elements (`{}[i] = ...`)",
-                        self.resolve_sym(*member)
+                        self.resolve_sym(member)
                     )));
                 }
                 if matches!(
-                    self.node_type(target.id).strip_borrow(),
+                    self.node_type(target_node_id).strip_borrow(),
                     Type::FixedTensorArray { .. }
                 ) {
                     return Err(CodegenError::new(format!(
                         "`{}` is a `[Tensor; N]` field and cannot be assigned",
-                        self.resolve_sym(*member)
+                        self.resolve_sym(member)
                     )));
                 }
                 let obj_val = self.compile_expr(builder, state, object)?;
-                let member_name = self.resolve_sym(*member).to_string();
-                let obj_type = self.node_type(object.id).clone();
+                let member_name = self.resolve_sym(member).to_string();
+                let obj_type = self.node_type(self.arena.expr_id(object)).clone();
                 if let nsl_semantic::types::Type::Struct { name, .. } = &obj_type {
                     let struct_name = self.resolve_sym(*name).to_string();
                     if let Some(layout) = self.types.struct_layouts.get(&struct_name).cloned() {
@@ -1227,16 +1253,16 @@ impl Compiler<'_> {
     pub(crate) fn sym_bindings_all_owning_in_block(
         &self,
         state: &FuncState,
-        block: &nsl_ast::stmt::Block,
+        block: &Block,
         sym: nsl_ast::Symbol,
     ) -> bool {
-        block
-            .stmts
+        self.arena
+            .stmts(block.stmts)
             .iter()
-            .all(|s| self.sym_bindings_all_owning_in_stmt(state, s, sym))
+            .all(|&s| self.sym_bindings_all_owning_in_stmt(state, s, sym))
     }
 
-    pub(crate) fn pattern_binds_sym(&self, pattern: &nsl_ast::pattern::Pattern, sym: nsl_ast::Symbol) -> bool {
+    pub(crate) fn pattern_binds_sym(&self, pattern: PatternId, sym: nsl_ast::Symbol) -> bool {
         let mut bound = std::collections::HashSet::new();
         self.collect_pattern_bound_symbols(pattern, &mut bound);
         bound.contains(&sym)
@@ -1245,21 +1271,20 @@ impl Compiler<'_> {
     pub(crate) fn sym_bindings_all_owning_in_stmt(
         &self,
         state: &FuncState,
-        stmt: &nsl_ast::stmt::Stmt,
+        stmt: StmtId,
         sym: nsl_ast::Symbol,
     ) -> bool {
-        use nsl_ast::stmt::StmtKind;
-        match &stmt.kind {
+        match *self.arena.stmt_kind(stmt) {
             StmtKind::VarDecl { pattern, value, .. } => {
-                if let nsl_ast::pattern::PatternKind::Ident(s) = &pattern.kind {
-                    if *s == sym {
+                if let nsl_ast::pattern::PatternKind::Ident(s) = *self.arena.pattern_kind(pattern) {
+                    if s == sym {
                         // The RHS must be owning AND tensor-typed: an armed
                         // clear on an INT slot hands the integer to
                         // free_if_valid, whose magic probe dereferences any
                         // 8-aligned value >= 0x10000.
-                        return value.as_ref().is_none_or(|e| {
+                        return value.is_none_or(|e| {
                             self.loop_binding_rhs_is_owning(Some(state), e)
-                                && matches!(self.node_type(e.id),
+                                && matches!(self.node_type(self.arena.expr_id(e)),
                                             ty if ty.is_tensor() || ty.is_indeterminate())
                         });
                     }
@@ -1271,13 +1296,14 @@ impl Compiler<'_> {
                     return true;
                 }
                 let (nsl_ast::pattern::PatternKind::Tuple(patterns)
-                | nsl_ast::pattern::PatternKind::List(patterns)) = &pattern.kind
+                | nsl_ast::pattern::PatternKind::List(patterns)) = *self.arena.pattern_kind(pattern)
                 else {
                     return false;
                 };
-                let ty = value.as_ref().map(|e| self.node_type(e.id));
+                let ty = value.map(|e| self.node_type(self.arena.expr_id(e)));
+                let patterns_vec = self.arena.patterns(patterns).to_vec();
                 let mut leaves = Vec::new();
-                crate::tuple_ownership::pattern_leaves(self, patterns, ty, &mut leaves);
+                crate::tuple_ownership::pattern_leaves(self, &patterns_vec, ty, &mut leaves);
                 let mut named = leaves.iter().filter(|(s, ..)| *s == sym).peekable();
                 // Not a leaf: a `*rest` name, which takes a list.
                 named.peek().is_some()
@@ -1287,11 +1313,11 @@ impl Compiler<'_> {
                     })
             }
             StmtKind::Assign { target, value, .. } => {
-                if let ExprKind::Ident(s) = &target.kind
-                    && *s == sym
+                if let ExprKind::Ident(s) = *self.arena.expr_kind(target)
+                    && s == sym
                 {
                     return self.loop_binding_rhs_is_owning(Some(state), value)
-                        && matches!(self.node_type(value.id),
+                        && matches!(self.node_type(self.arena.expr_id(value)),
                                     ty if ty.is_tensor() || ty.is_indeterminate());
                 }
                 true
@@ -1302,10 +1328,12 @@ impl Compiler<'_> {
                 else_block,
                 ..
             } => {
-                self.sym_bindings_all_owning_in_block(state, then_block, sym)
-                    && elif_clauses
+                self.sym_bindings_all_owning_in_block(state, &then_block, sym)
+                    && self
+                        .arena
+                        .elifs(elif_clauses)
                         .iter()
-                        .all(|(_, b)| self.sym_bindings_all_owning_in_block(state, b, sym))
+                        .all(|elif| self.sym_bindings_all_owning_in_block(state, &elif.1, sym))
                     && else_block
                         .as_ref()
                         .is_none_or(|b| self.sym_bindings_all_owning_in_block(state, b, sym))
@@ -1316,25 +1344,32 @@ impl Compiler<'_> {
             // binding of `sym`.
             StmtKind::For { pattern, body, .. } | StmtKind::WhileLet { pattern, body, .. } => {
                 !self.pattern_binds_sym(pattern, sym)
-                    && self.sym_bindings_all_owning_in_block(state, body, sym)
+                    && self.sym_bindings_all_owning_in_block(state, &body, sym)
             }
-            StmtKind::While { body, .. } => self.sym_bindings_all_owning_in_block(state, body, sym),
-            StmtKind::Match { arms, .. } => arms.iter().all(|arm| {
-                !self.pattern_binds_sym(&arm.pattern, sym)
+            StmtKind::While { body, .. } => self.sym_bindings_all_owning_in_block(state, &body, sym),
+            StmtKind::Match { arms, .. } => self.arena.match_arms(arms).iter().all(|arm| {
+                !self.pattern_binds_sym(arm.pattern, sym)
                     && self.sym_bindings_all_owning_in_block(state, &arm.body, sym)
             }),
             StmtKind::Decorated { stmt, .. } => self.sym_bindings_all_owning_in_stmt(state, stmt, sym),
             // A grad block binds its outputs, each a reference of its own,
             // and whatever its body's statements bind.
             StmtKind::GradBlock(grad) => {
-                let outputs = match &grad.outputs {
-                    Some(pattern) if self.pattern_binds_sym(pattern, sym) => match &pattern.kind {
-                        nsl_ast::pattern::PatternKind::Tuple(parts) => parts
-                            .iter()
-                            .filter(|p| self.pattern_binds_sym(p, sym))
-                            .all(|p| self.stored_refs.releases_on_rebind(p.id)),
-                        _ => false,
-                    },
+                let outputs = match grad.outputs {
+                    Some(pattern) if self.pattern_binds_sym(pattern, sym) => {
+                        match *self.arena.pattern_kind(pattern) {
+                            nsl_ast::pattern::PatternKind::Tuple(parts) => self
+                                .arena
+                                .patterns(parts)
+                                .iter()
+                                .filter(|&&p| self.pattern_binds_sym(p, sym))
+                                .all(|&p| {
+                                    self.stored_refs
+                                        .releases_on_rebind(self.arena.pattern_id(p))
+                                }),
+                            _ => false,
+                        }
+                    }
                     _ => true,
                 };
                 outputs && self.sym_bindings_all_owning_in_block(state, &grad.body, sym)
@@ -1363,17 +1398,19 @@ impl Compiler<'_> {
     pub(crate) fn loop_binding_rhs_is_owning(
         &self,
         state: Option<&FuncState>,
-        expr: &nsl_ast::expr::Expr,
+        expr: ExprId,
     ) -> bool {
-        match &expr.kind {
+        match *self.arena.expr_kind(expr) {
             ExprKind::Ident(_) => false,
             // `x.T` hands back a view of its own, and `batch.x` on a dict clones
             // the entry, as `batch["x"]` does.
             ExprKind::MemberAccess { object, .. } => {
                 self.is_tensor_transpose_property(expr)
                     || self.field_read_takes_reference(expr)
-                    || (matches!(self.node_type(object.id), nsl_semantic::types::Type::Dict(_, _))
-                        && self.node_type(expr.id).is_tensor())
+                    || (matches!(
+                        self.node_type(self.arena.expr_id(object)),
+                        nsl_semantic::types::Type::Dict(_, _)
+                    ) && self.node_type(self.arena.expr_id(expr)).is_tensor())
             }
             ExprKind::BlockExpr(_) => false,
             ExprKind::Call { .. } | ExprKind::Pipe { .. } => !self.may_hand_back_unknown(expr),
@@ -1388,9 +1425,11 @@ impl Compiler<'_> {
                         && self.loop_binding_rhs_is_owning(state, else_expr))
             }
             ExprKind::Subscript { object, .. } => {
-                matches!(self.node_type(object.id), nsl_semantic::types::Type::Dict(_, _))
-                    || self.is_tensor_copy_subscript(expr)
-                    || self.reads_tuple_tensor(expr)
+                matches!(
+                    self.node_type(self.arena.expr_id(object)),
+                    nsl_semantic::types::Type::Dict(_, _)
+                ) || self.is_tensor_copy_subscript(expr)
+                    || self.reads_tuple_tensor(&self.arena, expr)
                     || state.is_some_and(|s| self.reads_list_tensor_for_a_name(s, expr))
             }
             _ => true,

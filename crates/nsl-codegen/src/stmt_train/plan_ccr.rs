@@ -44,7 +44,7 @@ pub(crate) struct PreForwardPlanInputs<'a> {
 pub(crate) struct PreForwardPlans {
     /// The forward tape every later phase reads: the extractor's list
     /// forked onto the WRGA plan, or the list itself.
-    pub(crate) effective_primal: crate::wengert::WengertList,
+    pub(crate) effective_primal: crate::wengert::WengertTape,
     /// The CCR plan (`None` when checkpointing is off or declined).
     pub(crate) ccr_plan: Option<crate::ccr::CcrPlan>,
     /// The next fresh VarId, advanced past the CCR clones.
@@ -104,7 +104,7 @@ impl Compiler<'_> {
                 .assert_tape_unchanged_since("WRGA", extractor.wengert_list())
                 .map_err(CodegenError::new)?;
         }
-        let mut effective_primal: crate::wengert::WengertList = match wrga_plan {
+        let mut effective_primal: crate::wengert::WengertTape = match wrga_plan {
             Some(plan) => plan.prune.pruned.clone(),
             None => extractor.wengert_list().clone(),
         };
@@ -202,7 +202,15 @@ impl Compiler<'_> {
                     claims.op_to_chain.keys().copied().collect()
                 });
             let policy = if self.compile_options.checkpoint.selective {
-                crate::ccr::CcrPolicy::Selective
+                if self.activation_bf16
+                    && !self.compile_options.determinism.enabled
+                    && self.cuda_sm().is_some()
+                    && std::env::var("NSL_CCR_SAVE_NORMS").ok().as_deref() != Some("0")
+                {
+                    crate::ccr::CcrPolicy::SelectiveWithNorms
+                } else {
+                    crate::ccr::CcrPolicy::Selective
+                }
             } else {
                 crate::ccr::CcrPolicy::Block
             };
@@ -555,7 +563,7 @@ impl Compiler<'_> {
     pub(crate) fn ccr_static_sizes(
         &self,
         extractor: &crate::source_ad::WengertExtractor<'_>,
-        primal: &crate::wengert::WengertList,
+        primal: &crate::wengert::WengertTape,
     ) -> StaticSizes {
         let mut bytes = crate::profiling::captures::size_hints_from_var_nodes(
             extractor.var_nodes(),
@@ -584,13 +592,12 @@ impl Compiler<'_> {
         // step's own batch (an Input leaf).
         if let Some(facts) = self.lm_head_loader_scan.facts() {
             let input_leaves: std::collections::HashSet<crate::wengert::VarId> = primal
-                .ops
                 .iter()
                 .filter(|o| matches!(o.op, crate::wengert::PrimalOp::Input(_)))
                 .map(|o| o.result)
                 .collect();
-            for op in &primal.ops {
-                let crate::wengert::PrimalOp::Passthrough(name) = &op.op else {
+            for op in primal.iter() {
+                let crate::wengert::PrimalOp::Passthrough(name) = op.op else {
                     continue;
                 };
                 let Some(field) = name.strip_prefix("dict_get:") else {
@@ -607,12 +614,7 @@ impl Compiler<'_> {
             }
         }
         let scalar_seeds = extractor.known_param_scalar_values();
-        let no_adjoint = crate::wengert::WengertList {
-            ops: Vec::new(),
-            output: 0,
-            var_names: Default::default(),
-            var_types: Default::default(),
-        };
+        let no_adjoint = crate::wengert::WengertTape::new();
         let derived = crate::transient_arena::propagate_size_info(
             primal,
             &no_adjoint,
@@ -634,7 +636,7 @@ impl Compiler<'_> {
         // output's shape, so the annotation-derived size above bills it the
         // size of the mask it replaced.
         if crate::source_ad::dropout_regen_enabled() {
-            for op in &primal.ops {
+            for op in primal.iter() {
                 if matches!(op.op, crate::wengert::PrimalOp::DropoutMask { .. }) {
                     let key = (nsl_kir::kernels::dropout::DROPOUT_KEY_WORDS * 4) as u64;
                     bytes.insert(op.result, key);
@@ -660,7 +662,7 @@ impl Compiler<'_> {
     fn stride_search_blocker(
         &self,
         mode: &str,
-        primal: &crate::wengert::WengertList,
+        primal: &crate::wengert::WengertTape,
         claimed_ids: Option<&std::collections::HashSet<u32>>,
         policy: crate::ccr::CcrPolicy,
         planned_primal_keys: &std::collections::HashSet<crate::wengert::VarId>,
@@ -681,9 +683,9 @@ impl Compiler<'_> {
         let examples: Vec<String> = missing
             .iter()
             .take(4)
-            .map(|v| match primal.var_names.get(v) {
+            .map(|&v| match primal.var_name(v) {
                 Some(name) => format!("`{name}`"),
-                None => match primal.find_producer(*v) {
+                None => match primal.find_producer(v) {
                     Some(op) => format!("the result of {:?}", op.op),
                     None => format!("v{v}"),
                 },
@@ -716,13 +718,12 @@ impl Compiler<'_> {
     /// in the backward (read for value under full block recompute).
     pub(crate) fn report_dropout_storage(
         &self,
-        primal: &crate::wengert::WengertList,
-        adjoint: &crate::wengert::WengertList,
+        primal: &crate::wengert::WengertTape,
+        adjoint: &crate::wengert::WengertTape,
         ccr_plan: &Option<crate::ccr::CcrPlan>,
     ) -> Result<(), CodegenError> {
         use crate::wengert::PrimalOp;
         let outputs: std::collections::HashSet<crate::wengert::VarId> = primal
-            .ops
             .iter()
             .filter(|o| matches!(o.op, PrimalOp::Dropout { .. }))
             .map(|o| o.result)

@@ -6,7 +6,8 @@ use cranelift_module::Module;
 
 use nsl_ast::operator::BinOp;
 use nsl_ast::stmt::StmtKind;
-use nsl_ast::expr::{Expr, ExprKind};
+use nsl_ast::expr::ExprKind;
+use nsl_ast::ExprId;
 use nsl_semantic::types::Type;
 
 use super::array_ops::is_none_literal;
@@ -82,21 +83,21 @@ impl Compiler<'_> {
         &mut self,
         builder: &mut FunctionBuilder,
         state: &mut FuncState,
-        callee: &Expr,
+        callee: ExprId,
         args: &[nsl_ast::expr::Arg],
-        call_expr: &Expr,
+        call_expr: ExprId,
     ) -> Result<Value, CodegenError> {
         // Intercept method calls (e.g., s.upper()) before extracting func_name
-        if let ExprKind::MemberAccess { object, member } = &callee.kind {
-            let member_name = self.resolve_sym(*member).to_string();
-            let obj_type = self.node_type(object.id).clone();
+        if let ExprKind::MemberAccess { object, member } = *self.arena.expr_kind(callee) {
+            let member_name = self.resolve_sym(member).to_string();
+            let obj_type = self.node_type(self.arena.expr_id(object)).clone();
             // Module alias call: math.clamp(...) -> call "clamp"
             if matches!(obj_type, Type::Module { .. }) {
                 let mut arg_vals = Vec::new();
                 for (i, arg) in args.iter().enumerate() {
-                    let v = self.compile_expr(builder, state, &arg.value)?;
-                    self.hold_if_kept(builder, state, &member_name, i, &arg.value, v)?;
-                    arg_vals.push(self.narrow_int_param(builder, &member_name, i, &arg.value, v));
+                    let v = self.compile_expr(builder, state, arg.value)?;
+                    self.hold_if_kept(builder, state, &member_name, i, arg.value, v)?;
+                    arg_vals.push(self.narrow_int_param(builder, &member_name, i, arg.value, v));
                 }
                 let result = self.compile_call_by_name(builder, &member_name, &arg_vals)?;
                 self.register_ffi_result_ownership(
@@ -127,7 +128,7 @@ impl Compiler<'_> {
                 // m.to(device): transfer all tensor fields, recurse into sub-models
                 if member_name == "to" && args.len() == 1 {
                     let model_val = self.compile_expr(builder, state, object)?;
-                    let device_val = self.compile_nested_expr(builder, state, &args[0].value)?;
+                    let device_val = self.compile_nested_expr(builder, state, args[0].value)?;
                     // A1: model weights are allocated on the device here, OUTSIDE
                     // the train block's surface brackets, so without this they
                     // land in `other`. Tag the whole (recursive) transfer as
@@ -162,8 +163,8 @@ impl Compiler<'_> {
             // Fallback for model array loop variables (type is Unknown but var was bound from model array).
             // An Error-typed receiver takes the same path, without the warning below.
             if matches!(obj_type, Type::Unknown | Type::Error) {
-                if let ExprKind::Ident(obj_sym) = &object.kind
-                    && let Some(model_name) = self.models.model_var_types.get(obj_sym).cloned()
+                if let ExprKind::Ident(obj_sym) = *self.arena.expr_kind(object)
+                    && let Some(model_name) = self.models.model_var_types.get(&obj_sym).cloned()
                 {
                     return self.compile_model_method_call(
                         builder,
@@ -242,10 +243,10 @@ impl Compiler<'_> {
         // longer gets here: the front end writes its call `(f)(x)`, whatever
         // bound it (`Rewrite::CallValue`), which also covers loop, match and
         // tuple names, and values that are not functions.
-        if let ExprKind::Ident(sym) = &callee.kind
-            && state.live_fn_bindings.contains_key(sym)
-            && state.variables.contains_key(sym)
-            && matches!(self.node_type(callee.id), Type::Function { .. })
+        if let ExprKind::Ident(sym) = *self.arena.expr_kind(callee)
+            && state.live_fn_bindings.contains_key(&sym)
+            && state.variables.contains_key(&sym)
+            && matches!(self.node_type(self.arena.expr_id(callee)), Type::Function { .. })
         {
             return self.compile_indirect_call(builder, state, callee, args);
         }
@@ -256,7 +257,8 @@ impl Compiler<'_> {
         // "batched_matmul_right" are logical names; both currently lower to
         // nsl_tensor_matmul which handles broadcast/batched shapes natively.
         // Future milestones (M39c+) will wire specialised batched kernels here.
-        if let Some(rewrite_target) = self.vmap.matmul_rewrites.get(&call_expr.id).cloned() {
+        let call_node_id = self.arena.expr_id(call_expr);
+        if let Some(rewrite_target) = self.vmap.matmul_rewrites.get(&call_node_id).cloned() {
             let rt_name = match rewrite_target.as_str() {
                 "batched_matmul" | "batched_matmul_right" => "nsl_tensor_matmul",
                 other => other, // forward any future named variants unchanged
@@ -266,8 +268,8 @@ impl Compiler<'_> {
                     "matmul rewrite: expected at least 2 arguments",
                 ));
             }
-            let lhs = self.compile_nested_expr(builder, state, &args[0].value)?;
-            let rhs = self.compile_nested_expr(builder, state, &args[1].value)?;
+            let lhs = self.compile_nested_expr(builder, state, args[0].value)?;
+            let rhs = self.compile_nested_expr(builder, state, args[1].value)?;
             // ELTLS (FBIP-3): nsl_tensor_matmul takes a flags byte.
             let flags_zero = builder.ins().iconst(cl_types::I8, 0);
             return self.compile_traced_call(builder, rt_name, &[lhs, rhs, flags_zero]);
@@ -284,8 +286,8 @@ impl Compiler<'_> {
                 args,
                 ptx_data_id,
                 name_data_id,
-                call_expr.id,
-                call_expr.span,
+                call_node_id,
+                self.arena.expr_span(call_expr),
             );
         }
 
@@ -298,7 +300,7 @@ impl Compiler<'_> {
                 // Compile input arguments
                 let mut compiled_args = Vec::new();
                 for arg in args {
-                    compiled_args.push(self.compile_expr(builder, state, &arg.value)?);
+                    compiled_args.push(self.compile_expr(builder, state, arg.value)?);
                 }
 
                 // Build op-codes list for nsl_fused_elementwise_N
@@ -431,27 +433,27 @@ impl Compiler<'_> {
         // fixtures assert the fused kernel actually fired instead of the
         // decomposed path.
         if func_name == "sdpa_fused_launch_count" && args.len() == 1 {
-            let variant = self.compile_nested_expr(builder, state, &args[0].value)?;
+            let variant = self.compile_nested_expr(builder, state, args[0].value)?;
             return self.compile_call_by_name(builder, "nsl_sdpa_fused_launch_count", &[variant]);
         }
         // Fused-CE tape-carry twin: kind 0 = forward, 1 = forward_large,
         // 2 = backward.
         if func_name == "fused_lce_launch_count" && args.len() == 1 {
-            let kind = self.compile_nested_expr(builder, state, &args[0].value)?;
+            let kind = self.compile_nested_expr(builder, state, args[0].value)?;
             return self.compile_call_by_name(builder, "nsl_fused_lce_launch_count", &[kind]);
         }
         // Milestone B: weight-stream stat surface — kinds documented on the
         // runtime `nsl_weight_stream_stat`. Lets a training program assert
         // its own residency posture and weight-traffic bill in-process.
         if func_name == "weight_stream_stat" && args.len() == 1 {
-            let kind = self.compile_nested_expr(builder, state, &args[0].value)?;
+            let kind = self.compile_nested_expr(builder, state, args[0].value)?;
             return self.compile_call_by_name(builder, "nsl_weight_stream_stat", &[kind]);
         }
         if matches!(func_name.as_str(), "gpu_surface_peak_bytes" | "gpu_surface_at_peak_bytes")
             && args.len() == 1
         {
             // NSL Int arg (i64) → FFI u8 surface tag.
-            let tag = self.compile_nested_expr(builder, state, &args[0].value)?;
+            let tag = self.compile_nested_expr(builder, state, args[0].value)?;
             let tag_i8 = builder.ins().ireduce(cl_types::I8, tag);
             let ffi = if func_name == "gpu_surface_peak_bytes" {
                 "nsl_gpu_surface_peak_bytes"
@@ -465,7 +467,13 @@ impl Compiler<'_> {
         }
         // Higher-order functions: map(fn, list), filter(fn, list)
         if matches!(func_name.as_str(), "map" | "filter") {
-            return self.compile_higher_order_call(builder, state, callee.id, &func_name, args);
+            return self.compile_higher_order_call(
+                builder,
+                state,
+                self.arena.expr_id(callee),
+                &func_name,
+                args,
+            );
         }
         // Paged KV cache builtins (M25) -- dispatch nsl_kv_cache_* and nsl_profiler_*
         if matches!(
@@ -490,7 +498,7 @@ impl Compiler<'_> {
         ) {
             let mut arg_vals = Vec::new();
             for arg in args {
-                arg_vals.push(self.compile_expr(builder, state, &arg.value)?);
+                arg_vals.push(self.compile_expr(builder, state, arg.value)?);
             }
             let rt_name = format!("nsl_{func_name}");
             return self.compile_call_by_name(builder, &rt_name, &arg_vals);
@@ -501,14 +509,14 @@ impl Compiler<'_> {
             "enumerate" | "zip" | "sorted" | "reversed"
         ) {
             for arg in args {
-                self.refuse_loader_value(state, &arg.value, &format!("given to `{func_name}`"))?;
+                self.refuse_loader_value(state, arg.value, &format!("given to `{func_name}`"))?;
             }
             if func_name == "sorted" {
                 return self.compile_sorted(builder, state, args);
             }
             let mut arg_vals = Vec::new();
             for arg in args {
-                arg_vals.push(self.compile_expr(builder, state, &arg.value)?);
+                arg_vals.push(self.compile_expr(builder, state, arg.value)?);
             }
             let rt_name = format!("nsl_{func_name}");
             return self.compile_call_by_name(builder, &rt_name, &arg_vals);
@@ -519,9 +527,9 @@ impl Compiler<'_> {
             if args.is_empty() {
                 return Err(CodegenError::new("assert() requires at least 1 argument"));
             }
-            let cond_i8 = self.compile_condition(builder, state, &args[0].value)?;
+            let cond_i8 = self.compile_condition(builder, state, args[0].value)?;
             let msg = if args.len() > 1 {
-                self.compile_nested_expr(builder, state, &args[1].value)?
+                self.compile_nested_expr(builder, state, args[1].value)?
             } else {
                 self.intern_string("assertion failed")?;
                 self.compile_string_literal(builder, "assertion failed")?
@@ -536,10 +544,10 @@ impl Compiler<'_> {
             if args.len() != 2 {
                 return Err(CodegenError::new("assert_eq() takes exactly 2 arguments"));
             }
-            let a = self.compile_nested_expr(builder, state, &args[0].value)?;
-            let b = self.compile_nested_expr(builder, state, &args[1].value)?;
-            let a_type = self.node_type(args[0].value.id).clone();
-            let b_type = self.node_type(args[1].value.id).clone();
+            let a = self.compile_nested_expr(builder, state, args[0].value)?;
+            let b = self.compile_nested_expr(builder, state, args[1].value)?;
+            let a_type = self.node_type(self.arena.expr_id(args[0].value)).clone();
+            let b_type = self.node_type(self.arena.expr_id(args[1].value)).clone();
             if !(is_float_type(&a_type) || is_int_type(&a_type))
                 || !(is_float_type(&b_type) || is_int_type(&b_type))
             {
@@ -560,18 +568,34 @@ impl Compiler<'_> {
             let rt_name = if is_float { "nsl_assert_eq_float" } else { "nsl_assert_eq_int" };
             return self.compile_call_by_name(builder, rt_name, &[a, b, msg_ptr, msg_len]);
         }
-        // assert_close(a, b, rtol, atol)
+        // assert_close(a, b[, tol]) or assert_close(a, b, rtol, atol)
         if func_name == "assert_close" {
-            if args.len() != 4 {
+            if !(2..=4).contains(&args.len()) {
                 return Err(CodegenError::new(
-                    "assert_close() takes exactly 4 arguments (tensor, tensor, rtol, atol)",
+                    "assert_close() takes 2 to 4 arguments (tensor, tensor[, tol] or rtol, atol)",
                 ));
             }
-            let a = self.compile_nested_expr(builder, state, &args[0].value)?;
-            let b = self.compile_nested_expr(builder, state, &args[1].value)?;
-            let rtol = self.compile_nested_expr(builder, state, &args[2].value)?;
-            let atol = self.compile_nested_expr(builder, state, &args[3].value)?;
-
+            let a = self.compile_nested_expr(builder, state, args[0].value)?;
+            let b = self.compile_nested_expr(builder, state, args[1].value)?;
+            let (rtol, atol) = match args.len() {
+                2 => (
+                    builder.ins().f64const(1e-5),
+                    builder.ins().f64const(1e-5),
+                ),
+                3 => {
+                    let raw = self.compile_nested_expr(builder, state, args[2].value)?;
+                    let tol = self.coerce_arg(builder, raw, cl_types::F64);
+                    (tol, tol)
+                }
+                _ => {
+                    let raw_r = self.compile_nested_expr(builder, state, args[2].value)?;
+                    let raw_a = self.compile_nested_expr(builder, state, args[3].value)?;
+                    (
+                        self.coerce_arg(builder, raw_r, cl_types::F64),
+                        self.coerce_arg(builder, raw_a, cl_types::F64),
+                    )
+                }
+            };
 
             let msg_str = "assert_close";
             self.intern_string(msg_str)?;
@@ -589,7 +613,7 @@ impl Compiler<'_> {
             if args.len() != 1 {
                 return Err(CodegenError::new("exit() takes exactly 1 argument"));
             }
-            let code_val = self.compile_nested_expr(builder, state, &args[0].value)?;
+            let code_val = self.compile_nested_expr(builder, state, args[0].value)?;
             return self.compile_call_by_name(builder, "nsl_exit", &[code_val]);
         }
         // Stdin I/O
@@ -606,14 +630,14 @@ impl Compiler<'_> {
         ) {
             let mut arg_vals = Vec::new();
             for arg in args {
-                arg_vals.push(self.compile_expr(builder, state, &arg.value)?);
+                arg_vals.push(self.compile_expr(builder, state, arg.value)?);
             }
             let rt_name = format!("nsl_{func_name}");
             // `write_file` and `append_file` return nothing.
             let result = self.compile_call_by_name(builder, &rt_name, &arg_vals)?;
             // None of the four keeps a str it is given.
             for (arg, value) in args.iter().zip(arg_vals) {
-                self.free_consumed_str(builder, state, &arg.value, value)?;
+                self.free_consumed_str(builder, state, arg.value, value)?;
             }
             return Ok(result);
         }
@@ -631,7 +655,7 @@ impl Compiler<'_> {
                     "set_training_mode() takes exactly 1 argument (bool)",
                 ));
             }
-            let mode_val = self.compile_nested_expr(builder, state, &args[0].value)?;
+            let mode_val = self.compile_nested_expr(builder, state, args[0].value)?;
             return self.compile_call_by_name(builder, "nsl_set_training_mode", &[mode_val]);
         }
         // Tensor creation builtins
@@ -641,7 +665,7 @@ impl Compiler<'_> {
                     "{func_name}() takes exactly 1 argument (shape list)"
                 )));
             }
-            let shape_val = self.compile_nested_expr(builder, state, &args[0].value)?;
+            let shape_val = self.compile_nested_expr(builder, state, args[0].value)?;
             // `empty`'s values are unspecified, so zeros will do.
             let fill = if func_name == "empty" { "zeros" } else { func_name.as_str() };
             let result = if self.creation_is_f64(call_expr) {
@@ -652,7 +676,7 @@ impl Compiler<'_> {
                 let rt_name = format!("nsl_tensor_{fill}");
                 self.compile_call_by_name(builder, &rt_name, &[shape_val])?
             };
-            self.free_shape_literal(builder, &args[0].value, shape_val)?;
+            self.free_shape_literal(builder, args[0].value, shape_val)?;
             return Ok(result);
         }
         if func_name == "full" {
@@ -661,8 +685,8 @@ impl Compiler<'_> {
                     "full() takes exactly 2 arguments (shape, value)",
                 ));
             }
-            let shape_val = self.compile_nested_expr(builder, state, &args[0].value)?;
-            let fill_val = self.compile_nested_expr(builder, state, &args[1].value)?;
+            let shape_val = self.compile_nested_expr(builder, state, args[0].value)?;
+            let fill_val = self.compile_nested_expr(builder, state, args[1].value)?;
             let result = if self.creation_is_f64(call_expr) {
                 let f64_tag = builder.ins().iconst(cl_types::I64, 0);
                 self.compile_call_by_name(
@@ -673,7 +697,7 @@ impl Compiler<'_> {
             } else {
                 self.compile_call_by_name(builder, "nsl_tensor_full", &[shape_val, fill_val])?
             };
-            self.free_shape_literal(builder, &args[0].value, shape_val)?;
+            self.free_shape_literal(builder, args[0].value, shape_val)?;
             return Ok(result);
         }
         if func_name == "arange" {
@@ -684,21 +708,21 @@ impl Compiler<'_> {
             }
             let (start, stop, step) = match args.len() {
                 1 => {
-                    let stop_val = self.compile_nested_expr(builder, state, &args[0].value)?;
+                    let stop_val = self.compile_nested_expr(builder, state, args[0].value)?;
                     let zero = builder.ins().f64const(0.0);
                     let one = builder.ins().f64const(1.0);
                     (zero, stop_val, one)
                 }
                 2 => {
-                    let start_val = self.compile_nested_expr(builder, state, &args[0].value)?;
-                    let stop_val = self.compile_nested_expr(builder, state, &args[1].value)?;
+                    let start_val = self.compile_nested_expr(builder, state, args[0].value)?;
+                    let stop_val = self.compile_nested_expr(builder, state, args[1].value)?;
                     let one = builder.ins().f64const(1.0);
                     (start_val, stop_val, one)
                 }
                 3 => {
-                    let start_val = self.compile_nested_expr(builder, state, &args[0].value)?;
-                    let stop_val = self.compile_nested_expr(builder, state, &args[1].value)?;
-                    let step_val = self.compile_nested_expr(builder, state, &args[2].value)?;
+                    let start_val = self.compile_nested_expr(builder, state, args[0].value)?;
+                    let stop_val = self.compile_nested_expr(builder, state, args[1].value)?;
+                    let step_val = self.compile_nested_expr(builder, state, args[2].value)?;
                     (start_val, stop_val, step_val)
                 }
                 _ => unreachable!(),
@@ -726,7 +750,7 @@ impl Compiler<'_> {
                     "{func_name}() takes exactly 1 argument"
                 )));
             }
-            let val = self.compile_nested_expr(builder, state, &args[0].value)?;
+            let val = self.compile_nested_expr(builder, state, args[0].value)?;
             // A float the checker could not type is still a number.
             if builder.func.dfg.value_type(val) == cl_types::F64 {
                 match func_name.as_str() {
@@ -740,7 +764,7 @@ impl Compiler<'_> {
                 }
             }
             // FBIP Phase 2: emit inplace variant when arg is single-use
-            let rt_name = self.fbip_select_variant(state, &args[0].value, &func_name);
+            let rt_name = self.fbip_select_variant(state, args[0].value, &func_name);
             return self.compile_traced_call(builder, &rt_name, &[val]);
         }
         // Activation functions (M15): relu, gelu, silu, sigmoid -- single tensor arg
@@ -752,9 +776,9 @@ impl Compiler<'_> {
                     "{func_name}() takes exactly 1 argument"
                 )));
             }
-            let val = self.compile_nested_expr(builder, state, &args[0].value)?;
+            let val = self.compile_nested_expr(builder, state, args[0].value)?;
             // FBIP Phase 2: emit inplace variant when arg is single-use
-            let rt_name = self.fbip_select_variant(state, &args[0].value, &func_name);
+            let rt_name = self.fbip_select_variant(state, args[0].value, &func_name);
             return self.compile_traced_call(builder, &rt_name, &[val]);
         }
         // Tensor trig: tensor_sin, tensor_cos (RoPE support)
@@ -766,7 +790,7 @@ impl Compiler<'_> {
                     "{func_name}() takes exactly 1 argument"
                 )));
             }
-            let val = self.compile_nested_expr(builder, state, &args[0].value)?;
+            let val = self.compile_nested_expr(builder, state, args[0].value)?;
             let rt_name = format!("nsl_{func_name}");
             return self.compile_traced_call(builder, &rt_name, &[val]);
         }
@@ -775,9 +799,9 @@ impl Compiler<'_> {
             if args.len() != 3 {
                 return Err(CodegenError::new("rope() takes exactly 3 arguments: x, cos, sin"));
             }
-            let x = self.compile_nested_expr(builder, state, &args[0].value)?;
-            let c = self.compile_nested_expr(builder, state, &args[1].value)?;
-            let s = self.compile_nested_expr(builder, state, &args[2].value)?;
+            let x = self.compile_nested_expr(builder, state, args[0].value)?;
+            let c = self.compile_nested_expr(builder, state, args[1].value)?;
+            let s = self.compile_nested_expr(builder, state, args[2].value)?;
             return self.compile_traced_call(builder, "nsl_tensor_rope", &[x, c, s]);
         }
 
@@ -786,7 +810,7 @@ impl Compiler<'_> {
             if args.len() != 1 {
                 return Err(CodegenError::new("rotate_half() takes exactly 1 argument"));
             }
-            let val = self.compile_nested_expr(builder, state, &args[0].value)?;
+            let val = self.compile_nested_expr(builder, state, args[0].value)?;
             return self.compile_traced_call(builder, "nsl_tensor_rotate_half", &[val]);
         }
         // tanh activation: maps NSL name "tanh" to runtime "nsl_tensor_tanh_act"
@@ -794,7 +818,7 @@ impl Compiler<'_> {
             if args.len() != 1 {
                 return Err(CodegenError::new("tanh() takes exactly 1 argument"));
             }
-            let val = self.compile_nested_expr(builder, state, &args[0].value)?;
+            let val = self.compile_nested_expr(builder, state, args[0].value)?;
             return self.compile_call_by_name(builder, "nsl_tensor_tanh_act", &[val]);
         }
         // softmax(tensor, dim) -- two args
@@ -804,8 +828,8 @@ impl Compiler<'_> {
                     "softmax() takes exactly 2 arguments (tensor, dim)",
                 ));
             }
-            let tensor_val = self.compile_nested_expr(builder, state, &args[0].value)?;
-            let dim_val = self.compile_nested_expr(builder, state, &args[1].value)?;
+            let tensor_val = self.compile_nested_expr(builder, state, args[0].value)?;
+            let dim_val = self.compile_nested_expr(builder, state, args[1].value)?;
             return self.compile_traced_call(builder, "nsl_tensor_softmax", &[tensor_val, dim_val]);
         }
         // log_softmax(tensor, dim) -- two args
@@ -815,8 +839,8 @@ impl Compiler<'_> {
                     "log_softmax() takes exactly 2 arguments (tensor, dim)",
                 ));
             }
-            let tensor_val = self.compile_nested_expr(builder, state, &args[0].value)?;
-            let dim_val = self.compile_nested_expr(builder, state, &args[1].value)?;
+            let tensor_val = self.compile_nested_expr(builder, state, args[0].value)?;
+            let dim_val = self.compile_nested_expr(builder, state, args[1].value)?;
             return self.compile_traced_call(
                 builder,
                 "nsl_tensor_logsoftmax",
@@ -829,9 +853,9 @@ impl Compiler<'_> {
                     "clamp() takes exactly 3 arguments (tensor, min, max)",
                 ));
             }
-            let tensor_val = self.compile_nested_expr(builder, state, &args[0].value)?;
-            let min_val = self.compile_nested_expr(builder, state, &args[1].value)?;
-            let max_val = self.compile_nested_expr(builder, state, &args[2].value)?;
+            let tensor_val = self.compile_nested_expr(builder, state, args[0].value)?;
+            let min_val = self.compile_nested_expr(builder, state, args[1].value)?;
+            let max_val = self.compile_nested_expr(builder, state, args[2].value)?;
             return self.compile_call_by_name(
                 builder,
                 "nsl_tensor_clamp",
@@ -844,8 +868,8 @@ impl Compiler<'_> {
                     "copy_data() takes exactly 2 arguments (dest, src)",
                 ));
             }
-            let dest = self.compile_nested_expr(builder, state, &args[0].value)?;
-            let src = self.compile_nested_expr(builder, state, &args[1].value)?;
+            let dest = self.compile_nested_expr(builder, state, args[0].value)?;
+            let src = self.compile_nested_expr(builder, state, args[1].value)?;
             self.compile_call_by_name(builder, "nsl_tensor_copy_data", &[dest, src])?;
             return Ok(dest);
         }
@@ -855,8 +879,8 @@ impl Compiler<'_> {
                     "add_inplace() takes exactly 2 arguments (dest, src)",
                 ));
             }
-            let dest = self.compile_nested_expr(builder, state, &args[0].value)?;
-            let src = self.compile_nested_expr(builder, state, &args[1].value)?;
+            let dest = self.compile_nested_expr(builder, state, args[0].value)?;
+            let src = self.compile_nested_expr(builder, state, args[1].value)?;
             self.compile_call_by_name(builder, "nsl_tensor_add_inplace", &[dest, src])?;
             return Ok(dest);
         }
@@ -864,7 +888,7 @@ impl Compiler<'_> {
             if args.len() != 1 {
                 return Err(CodegenError::new("zero_inplace() takes exactly 1 argument"));
             }
-            let val = self.compile_nested_expr(builder, state, &args[0].value)?;
+            let val = self.compile_nested_expr(builder, state, args[0].value)?;
             self.compile_call_by_name(builder, "nsl_tensor_zero_inplace", &[val])?;
             return Ok(val);
         }
@@ -872,7 +896,7 @@ impl Compiler<'_> {
             if args.len() != 1 {
                 return Err(CodegenError::new("zeros_like() takes exactly 1 argument"));
             }
-            let val = self.compile_nested_expr(builder, state, &args[0].value)?;
+            let val = self.compile_nested_expr(builder, state, args[0].value)?;
             return self.compile_call_by_name(builder, "nsl_tensor_zeros_like", &[val]);
         }
         if func_name == "reduce_max" {
@@ -881,10 +905,10 @@ impl Compiler<'_> {
                     "reduce_max() takes exactly 3 arguments (tensor, dim, keepdim)",
                 ));
             }
-            let t = self.compile_nested_expr(builder, state, &args[0].value)?;
-            let listed = self.listed_dims(state, Some(&args[1].value));
-            let dim = self.compile_nested_expr(builder, state, &args[1].value)?;
-            let keepdim = self.compile_nested_expr(builder, state, &args[2].value)?;
+            let t = self.compile_nested_expr(builder, state, args[0].value)?;
+            let listed = self.listed_dims(state, Some(args[1].value));
+            let dim = self.compile_nested_expr(builder, state, args[1].value)?;
+            let keepdim = self.compile_nested_expr(builder, state, args[2].value)?;
             if let Some(written) = listed {
                 return self.compile_reduction_over(
                     builder,
@@ -895,7 +919,7 @@ impl Compiler<'_> {
                 );
             }
             // `dim=none` is no dim at all, not dim 0.
-            if is_none_literal(&args[1].value) {
+            if is_none_literal(&self.arena, args[1].value) {
                 return self.compile_reduction(
                     builder,
                     &func_name,
@@ -914,9 +938,9 @@ impl Compiler<'_> {
                     "gather() takes exactly 3 arguments (tensor, dim, indices)",
                 ));
             }
-            let t = self.compile_nested_expr(builder, state, &args[0].value)?;
-            let dim = self.compile_nested_expr(builder, state, &args[1].value)?;
-            let indices = self.compile_nested_expr(builder, state, &args[2].value)?;
+            let t = self.compile_nested_expr(builder, state, args[0].value)?;
+            let dim = self.compile_nested_expr(builder, state, args[1].value)?;
+            let indices = self.compile_nested_expr(builder, state, args[2].value)?;
             return self.compile_call_by_name(builder, "nsl_tensor_gather", &[t, dim, indices]);
         }
         // layernorm(input, weight, bias, eps) -> tensor
@@ -926,10 +950,10 @@ impl Compiler<'_> {
                     "layernorm() takes exactly 4 arguments (input, weight, bias, eps)",
                 ));
             }
-            let input_val = self.compile_nested_expr(builder, state, &args[0].value)?;
-            let weight_val = self.compile_nested_expr(builder, state, &args[1].value)?;
-            let bias_val = self.compile_nested_expr(builder, state, &args[2].value)?;
-            let eps_val = self.compile_nested_expr(builder, state, &args[3].value)?;
+            let input_val = self.compile_nested_expr(builder, state, args[0].value)?;
+            let weight_val = self.compile_nested_expr(builder, state, args[1].value)?;
+            let bias_val = self.compile_nested_expr(builder, state, args[2].value)?;
+            let eps_val = self.compile_nested_expr(builder, state, args[3].value)?;
             return self.compile_call_by_name(
                 builder,
                 "nsl_tensor_layernorm",
@@ -943,9 +967,9 @@ impl Compiler<'_> {
                     "rmsnorm() takes exactly 3 arguments (input, weight, eps)",
                 ));
             }
-            let input_val = self.compile_nested_expr(builder, state, &args[0].value)?;
-            let weight_val = self.compile_nested_expr(builder, state, &args[1].value)?;
-            let eps_val = self.compile_nested_expr(builder, state, &args[2].value)?;
+            let input_val = self.compile_nested_expr(builder, state, args[0].value)?;
+            let weight_val = self.compile_nested_expr(builder, state, args[1].value)?;
+            let eps_val = self.compile_nested_expr(builder, state, args[2].value)?;
             return self.compile_call_by_name(
                 builder,
                 "nsl_tensor_rmsnorm",
@@ -959,9 +983,9 @@ impl Compiler<'_> {
                     "dropout() takes exactly 3 arguments (tensor, p, training)",
                 ));
             }
-            let tensor_val = self.compile_nested_expr(builder, state, &args[0].value)?;
-            let p_val = self.compile_nested_expr(builder, state, &args[1].value)?;
-            let training_val = self.compile_nested_expr(builder, state, &args[2].value)?;
+            let tensor_val = self.compile_nested_expr(builder, state, args[0].value)?;
+            let p_val = self.compile_nested_expr(builder, state, args[1].value)?;
+            let training_val = self.compile_nested_expr(builder, state, args[2].value)?;
             let training_i8 = {
                 let vt = builder.func.dfg.value_type(training_val);
                 if vt == cl_types::I8 {
@@ -981,13 +1005,13 @@ impl Compiler<'_> {
             if args.len() != 7 {
                 return Err(CodegenError::new("conv2d() takes exactly 7 arguments (input, weight, bias, stride_h, stride_w, pad_h, pad_w)"));
             }
-            let input_val = self.compile_nested_expr(builder, state, &args[0].value)?;
-            let weight_val = self.compile_nested_expr(builder, state, &args[1].value)?;
-            let bias_val = self.compile_nested_expr(builder, state, &args[2].value)?;
-            let stride_h = self.compile_nested_expr(builder, state, &args[3].value)?;
-            let stride_w = self.compile_nested_expr(builder, state, &args[4].value)?;
-            let pad_h = self.compile_nested_expr(builder, state, &args[5].value)?;
-            let pad_w = self.compile_nested_expr(builder, state, &args[6].value)?;
+            let input_val = self.compile_nested_expr(builder, state, args[0].value)?;
+            let weight_val = self.compile_nested_expr(builder, state, args[1].value)?;
+            let bias_val = self.compile_nested_expr(builder, state, args[2].value)?;
+            let stride_h = self.compile_nested_expr(builder, state, args[3].value)?;
+            let stride_w = self.compile_nested_expr(builder, state, args[4].value)?;
+            let pad_h = self.compile_nested_expr(builder, state, args[5].value)?;
+            let pad_w = self.compile_nested_expr(builder, state, args[6].value)?;
             return self.compile_call_by_name(
                 builder,
                 "nsl_tensor_conv2d",
@@ -1001,11 +1025,11 @@ impl Compiler<'_> {
             if args.len() != 5 {
                 return Err(CodegenError::new("maxpool2d() takes exactly 5 arguments (input, kernel_h, kernel_w, stride, padding)"));
             }
-            let input_val = self.compile_nested_expr(builder, state, &args[0].value)?;
-            let kernel_h = self.compile_nested_expr(builder, state, &args[1].value)?;
-            let kernel_w = self.compile_nested_expr(builder, state, &args[2].value)?;
-            let stride_val = self.compile_nested_expr(builder, state, &args[3].value)?;
-            let padding_val = self.compile_nested_expr(builder, state, &args[4].value)?;
+            let input_val = self.compile_nested_expr(builder, state, args[0].value)?;
+            let kernel_h = self.compile_nested_expr(builder, state, args[1].value)?;
+            let kernel_w = self.compile_nested_expr(builder, state, args[2].value)?;
+            let stride_val = self.compile_nested_expr(builder, state, args[3].value)?;
+            let padding_val = self.compile_nested_expr(builder, state, args[4].value)?;
             return self.compile_call_by_name(
                 builder,
                 "nsl_tensor_maxpool2d",
@@ -1024,8 +1048,8 @@ impl Compiler<'_> {
                     "muon_orthogonalize_fast() takes exactly 2 arguments (g, ns_steps)",
                 ));
             }
-            let g_val = self.compile_nested_expr(builder, state, &args[0].value)?;
-            let steps_val = self.compile_nested_expr(builder, state, &args[1].value)?;
+            let g_val = self.compile_nested_expr(builder, state, args[0].value)?;
+            let steps_val = self.compile_nested_expr(builder, state, args[1].value)?;
             return self.compile_call_by_name(
                 builder,
                 "nsl_tensor_muon_orthogonalize",
@@ -1041,8 +1065,8 @@ impl Compiler<'_> {
             }
             // The weight is only read: a dict's is lent, not copied.
             let weight_val =
-                self.compile_operand(builder, state, &args[0].value, &[&args[1].value])?;
-            let indices_val = self.compile_nested_expr(builder, state, &args[1].value)?;
+                self.compile_operand(builder, state, args[0].value, &[args[1].value])?;
+            let indices_val = self.compile_nested_expr(builder, state, args[1].value)?;
             return self.compile_call_by_name(
                 builder,
                 "nsl_tensor_embedding_lookup",
@@ -1056,39 +1080,108 @@ impl Compiler<'_> {
                     "bias_add() takes exactly 2 arguments (tensor, bias)",
                 ));
             }
-            let tensor_val = self.compile_nested_expr(builder, state, &args[0].value)?;
-            let bias_val = self.compile_nested_expr(builder, state, &args[1].value)?;
+            let tensor_val = self.compile_nested_expr(builder, state, args[0].value)?;
+            let bias_val = self.compile_nested_expr(builder, state, args[1].value)?;
             return self.compile_call_by_name(
                 builder,
                 "nsl_tensor_bias_add",
                 &[tensor_val, bias_val],
             );
         }
-        // tensor_slice(tensor, dim, start, end) -> tensor
-        if func_name == "tensor_slice" {
+        // tensor_slice(tensor, dim, start, end) -> tensor (alias `slice`)
+        if func_name == "tensor_slice"
+            || (func_name == "slice" && !self.registry.functions.contains_key(&func_name))
+        {
             if args.len() != 4 {
-                return Err(CodegenError::new(
-                    "tensor_slice() takes exactly 4 arguments (tensor, dim, start, end)",
-                ));
+                return Err(CodegenError::new(format!(
+                    "{func_name}() takes exactly 4 arguments (tensor, dim, start, end)"
+                )));
             }
-            let t = self.compile_nested_expr(builder, state, &args[0].value)?;
-            let dim = self.compile_nested_expr(builder, state, &args[1].value)?;
-            let start = self.compile_nested_expr(builder, state, &args[2].value)?;
-            let end = self.compile_nested_expr(builder, state, &args[3].value)?;
+            let t = self.compile_nested_expr(builder, state, args[0].value)?;
+            let dim = self.compile_nested_expr(builder, state, args[1].value)?;
+            let start = self.compile_nested_expr(builder, state, args[2].value)?;
+            let end = self.compile_nested_expr(builder, state, args[3].value)?;
             return self.compile_call_by_name(builder, "nsl_tensor_slice", &[t, dim, start, end]);
         }
-        // tensor_cat(list_of_tensors, dim) -> tensor
-        if func_name == "tensor_cat" {
+        // matmul(a, b) -> identical to a @ b (free-function form)
+        if func_name == "matmul" && !self.registry.functions.contains_key(&func_name) {
             if args.len() != 2 {
                 return Err(CodegenError::new(
-                    "tensor_cat() takes exactly 2 arguments (tensor_list, dim)",
+                    "matmul() takes exactly 2 arguments (a, b)",
                 ));
             }
-            let list = self.compile_read_only_list(builder, state, &args[0].value)?;
-            let dim = self.compile_nested_expr(builder, state, &args[1].value)?;
+            return self.compile_binary_op(
+                builder,
+                state,
+                args[0].value,
+                BinOp::MatMul,
+                args[1].value,
+                call_expr,
+            );
+        }
+        // tensor_cat(list_of_tensors, dim) -> tensor (alias `cat`)
+        if func_name == "tensor_cat"
+            || (func_name == "cat" && !self.registry.functions.contains_key(&func_name))
+        {
+            if args.len() != 2 {
+                return Err(CodegenError::new(format!(
+                    "{func_name}() takes exactly 2 arguments (tensor_list, dim)"
+                )));
+            }
+            let list = self.compile_read_only_list(builder, state, args[0].value)?;
+            let dim = self.compile_nested_expr(builder, state, args[1].value)?;
             let result = self.compile_call_by_name(builder, "nsl_tensor_cat", &[list, dim])?;
-            self.free_read_only_list(builder, state, &args[0].value, list)?;
+            self.free_read_only_list(builder, state, args[0].value, list)?;
             return Ok(result);
+        }
+        // reshape(tensor, shape) -- free function form
+        if func_name == "reshape" && !self.registry.functions.contains_key(&func_name) {
+            if args.len() != 2 {
+                return Err(CodegenError::new(
+                    "reshape() takes exactly 2 arguments (tensor, shape)",
+                ));
+            }
+            let tensor_val = self.compile_nested_expr(builder, state, args[0].value)?;
+            let shape_val = self.compile_expr(builder, state, args[1].value)?;
+            let result =
+                self.compile_call_by_name(builder, "nsl_tensor_reshape", &[tensor_val, shape_val])?;
+            self.free_shape_literal(builder, args[1].value, shape_val)?;
+            return Ok(result);
+        }
+        // transpose(tensor, dim0, dim1) -- free function form
+        if func_name == "transpose" && !self.registry.functions.contains_key(&func_name) {
+            if args.len() != 3 {
+                return Err(CodegenError::new(
+                    "transpose() takes exactly 3 arguments (tensor, dim0, dim1)",
+                ));
+            }
+            let tensor_val = self.compile_nested_expr(builder, state, args[0].value)?;
+            let d0 = self.compile_nested_expr(builder, state, args[1].value)?;
+            let d1 = self.compile_nested_expr(builder, state, args[2].value)?;
+            return self.compile_call_by_name(
+                builder,
+                "nsl_tensor_transpose",
+                &[tensor_val, d0, d1],
+            );
+        }
+        // squeeze(tensor[, dim]) -- free function form
+        if func_name == "squeeze" && !self.registry.functions.contains_key(&func_name) {
+            if args.is_empty() || args.len() > 2 {
+                return Err(CodegenError::new(
+                    "squeeze() takes 1 or 2 arguments (tensor[, dim])",
+                ));
+            }
+            let tensor_val = self.compile_nested_expr(builder, state, args[0].value)?;
+            let dim_val = if args.len() == 2 {
+                self.compile_nested_expr(builder, state, args[1].value)?
+            } else {
+                builder.ins().iconst(cl_types::I64, i64::MIN)
+            };
+            return self.compile_call_by_name(
+                builder,
+                "nsl_tensor_squeeze",
+                &[tensor_val, dim_val],
+            );
         }
         // M18a: unsqueeze(tensor, dim) -- free function form
         if func_name == "unsqueeze" && !self.registry.functions.contains_key(&func_name) {
@@ -1097,8 +1190,8 @@ impl Compiler<'_> {
                     "unsqueeze() takes exactly 2 arguments (tensor, dim)",
                 ));
             }
-            let tensor_val = self.compile_nested_expr(builder, state, &args[0].value)?;
-            let dim_val = self.compile_nested_expr(builder, state, &args[1].value)?;
+            let tensor_val = self.compile_nested_expr(builder, state, args[0].value)?;
+            let dim_val = self.compile_nested_expr(builder, state, args[1].value)?;
             return self.compile_call_by_name(
                 builder,
                 "nsl_tensor_unsqueeze",
@@ -1112,11 +1205,11 @@ impl Compiler<'_> {
                     "stack() takes exactly 2 arguments (tensor_list, dim)",
                 ));
             }
-            let list_val = self.compile_read_only_list(builder, state, &args[0].value)?;
-            let dim_val = self.compile_nested_expr(builder, state, &args[1].value)?;
+            let list_val = self.compile_read_only_list(builder, state, args[0].value)?;
+            let dim_val = self.compile_nested_expr(builder, state, args[1].value)?;
             let result =
                 self.compile_call_by_name(builder, "nsl_tensor_stack", &[list_val, dim_val])?;
-            self.free_read_only_list(builder, state, &args[0].value, list_val)?;
+            self.free_read_only_list(builder, state, args[0].value, list_val)?;
             return Ok(result);
         }
         // contiguous(tensor) -> tensor — materialize non-contiguous views
@@ -1126,7 +1219,7 @@ impl Compiler<'_> {
                     "contiguous() takes exactly 1 argument (tensor)",
                 ));
             }
-            let tensor_val = self.compile_nested_expr(builder, state, &args[0].value)?;
+            let tensor_val = self.compile_nested_expr(builder, state, args[0].value)?;
             return self.compile_call_by_name(builder, "nsl_tensor_contiguous", &[tensor_val]);
         }
         // M18a: causal_mask(seq_len) -> tensor
@@ -1136,7 +1229,7 @@ impl Compiler<'_> {
                     "causal_mask() takes exactly 1 argument (seq_len)",
                 ));
             }
-            let seq_len_val = self.compile_nested_expr(builder, state, &args[0].value)?;
+            let seq_len_val = self.compile_nested_expr(builder, state, args[0].value)?;
             return self.compile_call_by_name(builder, "nsl_tensor_causal_mask", &[seq_len_val]);
         }
         // PCA Stage B: scaled_dot_product_attention_masked(Q, K, V, scale, mask)
@@ -1163,11 +1256,11 @@ impl Compiler<'_> {
                      planned work)."
                 );
             }
-            let q_val = self.compile_nested_expr(builder, state, &args[0].value)?;
-            let k_val = self.compile_nested_expr(builder, state, &args[1].value)?;
-            let v_val = self.compile_nested_expr(builder, state, &args[2].value)?;
-            let scale_val = self.compile_nested_expr(builder, state, &args[3].value)?;
-            let mask_val = self.compile_nested_expr(builder, state, &args[4].value)?;
+            let q_val = self.compile_nested_expr(builder, state, args[0].value)?;
+            let k_val = self.compile_nested_expr(builder, state, args[1].value)?;
+            let v_val = self.compile_nested_expr(builder, state, args[2].value)?;
+            let scale_val = self.compile_nested_expr(builder, state, args[3].value)?;
+            let mask_val = self.compile_nested_expr(builder, state, args[4].value)?;
             // Grouped K/V is refused with a message (the naive chain reads K
             // and V with Q's head count).
             let which_masked = builder.ins().iconst(cl_types::I64, 1);
@@ -1231,11 +1324,11 @@ impl Compiler<'_> {
                      (Q, K, V, scale, segment_ids)",
                 ));
             }
-            let q_val = self.compile_nested_expr(builder, state, &args[0].value)?;
-            let k_val = self.compile_nested_expr(builder, state, &args[1].value)?;
-            let v_val = self.compile_nested_expr(builder, state, &args[2].value)?;
-            let scale_val = self.compile_nested_expr(builder, state, &args[3].value)?;
-            let seg_val = self.compile_nested_expr(builder, state, &args[4].value)?;
+            let q_val = self.compile_nested_expr(builder, state, args[0].value)?;
+            let k_val = self.compile_nested_expr(builder, state, args[1].value)?;
+            let v_val = self.compile_nested_expr(builder, state, args[2].value)?;
+            let scale_val = self.compile_nested_expr(builder, state, args[3].value)?;
+            let seg_val = self.compile_nested_expr(builder, state, args[4].value)?;
             // Grouped K/V is refused with a message, as on the source-AD path.
             let which_packed = builder.ins().iconst(cl_types::I64, 0);
             self.compile_call_by_name(
@@ -1304,10 +1397,10 @@ impl Compiler<'_> {
                 ));
             }
 
-            let q_val = self.compile_nested_expr(builder, state, &args[0].value)?;
-            let k_val = self.compile_nested_expr(builder, state, &args[1].value)?;
-            let v_val = self.compile_nested_expr(builder, state, &args[2].value)?;
-            let scale_val = self.compile_nested_expr(builder, state, &args[3].value)?;
+            let q_val = self.compile_nested_expr(builder, state, args[0].value)?;
+            let k_val = self.compile_nested_expr(builder, state, args[1].value)?;
+            let v_val = self.compile_nested_expr(builder, state, args[2].value)?;
+            let scale_val = self.compile_nested_expr(builder, state, args[3].value)?;
 
             // Causal flag: POSITIONAL arg 5 or named `causal=`, defaulting to
             // TRUE when absent — the same contract source AD reads
@@ -1364,7 +1457,7 @@ impl Compiler<'_> {
                         positional_seen = true;
                     }
                 }
-                match arg.value.kind {
+                match *self.arena.expr_kind(arg.value) {
                     ExprKind::BoolLiteral(b) => {
                         causal = b;
                         explicit_causal = Some(b);
@@ -1436,11 +1529,14 @@ impl Compiler<'_> {
             // There is no ring: a program runs on one device and this call
             // falls through to the naive attention path. `ring_size == 1` is
             // plain attention, so only a larger ring warns.
+            #[cfg(feature = "experimental-cpdt")]
             let cp_config = crate::moe::resolve_decorator_config_for_call_site(
                 self.current_method_model_name.as_deref(),
                 &self.features.context_parallel_configs,
             )
             .map(|(_, info)| info);
+            #[cfg(not(feature = "experimental-cpdt"))]
+            let cp_config: Option<&crate::context_parallel::ContextParallelInfo> = None;
 
             if let Some(cp_info) = cp_config
                 && cp_info.ring_size >= 2
@@ -1529,14 +1625,14 @@ impl Compiler<'_> {
             if args.len() == 1 {
                 // M46: Full reductions (no dim arg) don't have 1-arg deterministic variants;
                 // deterministic swap only applies to the 3-arg sum_dim/mean_dim below.
-                let val = self.compile_nested_expr(builder, state, &args[0].value)?;
+                let val = self.compile_nested_expr(builder, state, args[0].value)?;
                 let rt_name = format!("nsl_tensor_{func_name}");
                 return self.compile_traced_call(builder, &rt_name, &[val]);
             } else if args.len() == 3 {
-                let t = self.compile_nested_expr(builder, state, &args[0].value)?;
-                let listed = self.listed_dims(state, Some(&args[1].value));
-                let dim = self.compile_nested_expr(builder, state, &args[1].value)?;
-                let keepdim = self.compile_nested_expr(builder, state, &args[2].value)?;
+                let t = self.compile_nested_expr(builder, state, args[0].value)?;
+                let listed = self.listed_dims(state, Some(args[1].value));
+                let dim = self.compile_nested_expr(builder, state, args[1].value)?;
+                let keepdim = self.compile_nested_expr(builder, state, args[2].value)?;
                 if let Some(written) = listed {
                     return self.compile_reduction_over(
                         builder,
@@ -1546,7 +1642,7 @@ impl Compiler<'_> {
                         Some(keepdim),
                     );
                 }
-                if is_none_literal(&args[1].value) {
+                if is_none_literal(&self.arena, args[1].value) {
                     return self.compile_reduction(
                         builder,
                         &func_name,
@@ -1589,10 +1685,10 @@ impl Compiler<'_> {
             if args.len() != 4 {
                 return Err(CodegenError::new("bpe_train() takes exactly 4 arguments (corpus_path, vocab_size, min_freq, special_tokens)"));
             }
-            let path_val = self.compile_nested_expr(builder, state, &args[0].value)?;
-            let vocab_size = self.compile_nested_expr(builder, state, &args[1].value)?;
-            let min_freq = self.compile_nested_expr(builder, state, &args[2].value)?;
-            let special_tokens = self.compile_nested_expr(builder, state, &args[3].value)?;
+            let path_val = self.compile_nested_expr(builder, state, args[0].value)?;
+            let vocab_size = self.compile_nested_expr(builder, state, args[1].value)?;
+            let min_freq = self.compile_nested_expr(builder, state, args[2].value)?;
+            let special_tokens = self.compile_nested_expr(builder, state, args[3].value)?;
             return self.compile_call_by_name(
                 builder,
                 "nsl_bpe_train",
@@ -1605,7 +1701,7 @@ impl Compiler<'_> {
                     "tokenizer_load() takes exactly 1 argument (path)",
                 ));
             }
-            let path_val = self.compile_nested_expr(builder, state, &args[0].value)?;
+            let path_val = self.compile_nested_expr(builder, state, args[0].value)?;
             return self.compile_call_by_name(builder, "nsl_tokenizer_load", &[path_val]);
         }
         if func_name == "tokenizer_save" {
@@ -1614,8 +1710,8 @@ impl Compiler<'_> {
                     "tokenizer_save() takes exactly 2 arguments (handle, path)",
                 ));
             }
-            let handle = self.compile_nested_expr(builder, state, &args[0].value)?;
-            let path_val = self.compile_nested_expr(builder, state, &args[1].value)?;
+            let handle = self.compile_nested_expr(builder, state, args[0].value)?;
+            let path_val = self.compile_nested_expr(builder, state, args[1].value)?;
             return self.compile_call_by_name(builder, "nsl_tokenizer_save", &[handle, path_val]);
         }
         if func_name == "tokenizer_encode" {
@@ -1624,8 +1720,8 @@ impl Compiler<'_> {
                     "tokenizer_encode() takes exactly 2 arguments (handle, text)",
                 ));
             }
-            let handle = self.compile_nested_expr(builder, state, &args[0].value)?;
-            let text_val = self.compile_nested_expr(builder, state, &args[1].value)?;
+            let handle = self.compile_nested_expr(builder, state, args[0].value)?;
+            let text_val = self.compile_nested_expr(builder, state, args[1].value)?;
             return self.compile_call_by_name(builder, "nsl_tokenizer_encode", &[handle, text_val]);
         }
         if func_name == "tokenizer_decode" {
@@ -1634,8 +1730,8 @@ impl Compiler<'_> {
                     "tokenizer_decode() takes exactly 2 arguments (handle, tensor)",
                 ));
             }
-            let handle = self.compile_nested_expr(builder, state, &args[0].value)?;
-            let tensor_val = self.compile_nested_expr(builder, state, &args[1].value)?;
+            let handle = self.compile_nested_expr(builder, state, args[0].value)?;
+            let tensor_val = self.compile_nested_expr(builder, state, args[1].value)?;
             return self.compile_call_by_name(
                 builder,
                 "nsl_tokenizer_decode",
@@ -1648,28 +1744,28 @@ impl Compiler<'_> {
                     "tokenizer_vocab_size() takes exactly 1 argument (handle)",
                 ));
             }
-            let handle = self.compile_nested_expr(builder, state, &args[0].value)?;
+            let handle = self.compile_nested_expr(builder, state, args[0].value)?;
             return self.compile_call_by_name(builder, "nsl_tokenizer_vocab_size", &[handle]);
         }
         if func_name == "tokenizer_encode_batch" {
             if args.len() != 5 {
                 return Err(CodegenError::new("tokenizer_encode_batch() takes exactly 5 arguments (handle, texts, padding, truncation, max_len)"));
             }
-            let handle = self.compile_nested_expr(builder, state, &args[0].value)?;
-            let texts = self.compile_nested_expr(builder, state, &args[1].value)?;
-            let padding = self.compile_nested_expr(builder, state, &args[2].value)?;
+            let handle = self.compile_nested_expr(builder, state, args[0].value)?;
+            let texts = self.compile_nested_expr(builder, state, args[1].value)?;
+            let padding = self.compile_nested_expr(builder, state, args[2].value)?;
             let padding_i8 = if builder.func.dfg.value_type(padding) == cl_types::I8 {
                 padding
             } else {
                 builder.ins().ireduce(cl_types::I8, padding)
             };
-            let truncation = self.compile_nested_expr(builder, state, &args[3].value)?;
+            let truncation = self.compile_nested_expr(builder, state, args[3].value)?;
             let truncation_i8 = if builder.func.dfg.value_type(truncation) == cl_types::I8 {
                 truncation
             } else {
                 builder.ins().ireduce(cl_types::I8, truncation)
             };
-            let max_len = self.compile_nested_expr(builder, state, &args[4].value)?;
+            let max_len = self.compile_nested_expr(builder, state, args[4].value)?;
             return self.compile_call_by_name(
                 builder,
                 "nsl_tokenizer_encode_batch",
@@ -1683,11 +1779,11 @@ impl Compiler<'_> {
             if args.len() != 5 {
                 return Err(CodegenError::new("nsl_qtensor_quantize() takes exactly 5 arguments (tensor, dtype, granularity, axis, group_size)"));
             }
-            let tensor_val = self.compile_nested_expr(builder, state, &args[0].value)?;
-            let dtype_val = self.compile_nested_expr(builder, state, &args[1].value)?;
-            let gran_val = self.compile_nested_expr(builder, state, &args[2].value)?;
-            let axis_val = self.compile_nested_expr(builder, state, &args[3].value)?;
-            let group_val = self.compile_nested_expr(builder, state, &args[4].value)?;
+            let tensor_val = self.compile_nested_expr(builder, state, args[0].value)?;
+            let dtype_val = self.compile_nested_expr(builder, state, args[1].value)?;
+            let gran_val = self.compile_nested_expr(builder, state, args[2].value)?;
+            let axis_val = self.compile_nested_expr(builder, state, args[3].value)?;
+            let group_val = self.compile_nested_expr(builder, state, args[4].value)?;
             return self.compile_call_by_name(
                 builder,
                 "nsl_qtensor_quantize",
@@ -1702,7 +1798,7 @@ impl Compiler<'_> {
                     "nsl_qtensor_dequantize() takes exactly 1 argument (qtensor)",
                 ));
             }
-            let qt_val = self.compile_nested_expr(builder, state, &args[0].value)?;
+            let qt_val = self.compile_nested_expr(builder, state, args[0].value)?;
             return self.compile_call_by_name(builder, "nsl_qtensor_dequantize", &[qt_val]);
         }
         if func_name == "nsl_qtensor_matmul_mixed"
@@ -1713,8 +1809,8 @@ impl Compiler<'_> {
                     "nsl_qtensor_matmul_mixed() takes exactly 2 arguments (tensor, qtensor)",
                 ));
             }
-            let x_val = self.compile_nested_expr(builder, state, &args[0].value)?;
-            let qw_val = self.compile_nested_expr(builder, state, &args[1].value)?;
+            let x_val = self.compile_nested_expr(builder, state, args[0].value)?;
+            let qw_val = self.compile_nested_expr(builder, state, args[1].value)?;
             return self.compile_call_by_name(
                 builder,
                 "nsl_qtensor_matmul_mixed",
@@ -1727,7 +1823,7 @@ impl Compiler<'_> {
                     "nsl_qtensor_dtype() takes exactly 1 argument (qtensor)",
                 ));
             }
-            let qt_val = self.compile_nested_expr(builder, state, &args[0].value)?;
+            let qt_val = self.compile_nested_expr(builder, state, args[0].value)?;
             return self.compile_call_by_name(builder, "nsl_qtensor_dtype", &[qt_val]);
         }
         if func_name == "nsl_qtensor_shape" && !self.registry.functions.contains_key(&func_name) {
@@ -1736,7 +1832,7 @@ impl Compiler<'_> {
                     "nsl_qtensor_shape() takes exactly 1 argument (qtensor)",
                 ));
             }
-            let qt_val = self.compile_nested_expr(builder, state, &args[0].value)?;
+            let qt_val = self.compile_nested_expr(builder, state, args[0].value)?;
             return self.compile_call_by_name(builder, "nsl_qtensor_shape", &[qt_val]);
         }
 
@@ -1760,7 +1856,7 @@ impl Compiler<'_> {
             return self.compile_model_load(builder, state, args);
         }
 
-        // Safetensors load intrinsic: load_safetensors("path.safetensors")
+        // Safetensors load intrinsic: load_safetensors(path, device=0)
         // Optional second arg: device (0=CPU default, 1=CUDA)
         if func_name == "load_safetensors" {
             if args.is_empty() || args.len() > 2 {
@@ -1768,18 +1864,15 @@ impl Compiler<'_> {
                     "load_safetensors() takes 1-2 arguments (path, device=0)",
                 ));
             }
-            let path_val = self.compile_nested_expr(builder, state, &args[0].value)?;
-            let path_str = match &args[0].value.kind {
-                ExprKind::StringLiteral(s) => s.clone(),
-                _ => {
-                    return Err(CodegenError::new(
-                        "load_safetensors(): first argument must be a string literal (file path)",
-                    ));
+            let path_val = self.compile_nested_expr(builder, state, args[0].value)?;
+            let path_len = match *self.arena.expr_kind(args[0].value) {
+                ExprKind::StringLiteral(s) => {
+                    builder.ins().iconst(cl_types::I64, self.arena.str(s).len() as i64)
                 }
+                _ => self.compile_call_by_name(builder, "nsl_str_len", &[path_val])?,
             };
-            let path_len = builder.ins().iconst(cl_types::I64, path_str.len() as i64);
             let device_val = if args.len() > 1 {
-                self.compile_nested_expr(builder, state, &args[1].value)?
+                self.compile_nested_expr(builder, state, args[1].value)?
             } else {
                 builder.ins().iconst(cl_types::I64, 0)
             };
@@ -1790,24 +1883,21 @@ impl Compiler<'_> {
             );
         }
 
-        // Safetensors save intrinsic: save_safetensors(weights_dict, "path.safetensors")
+        // Safetensors save intrinsic: save_safetensors(weights_dict, path)
         if func_name == "save_safetensors" {
             if args.len() != 2 {
                 return Err(CodegenError::new(
                     "save_safetensors() takes exactly 2 arguments (weights_dict, path)",
                 ));
             }
-            let dict_val = self.compile_nested_expr(builder, state, &args[0].value)?;
-            let path_val = self.compile_nested_expr(builder, state, &args[1].value)?;
-            let path_str = match &args[1].value.kind {
-                ExprKind::StringLiteral(s) => s.clone(),
-                _ => {
-                    return Err(CodegenError::new(
-                        "save_safetensors(): second argument must be a string literal (file path)",
-                    ));
+            let dict_val = self.compile_nested_expr(builder, state, args[0].value)?;
+            let path_val = self.compile_nested_expr(builder, state, args[1].value)?;
+            let path_len = match *self.arena.expr_kind(args[1].value) {
+                ExprKind::StringLiteral(s) => {
+                    builder.ins().iconst(cl_types::I64, self.arena.str(s).len() as i64)
                 }
+                _ => self.compile_call_by_name(builder, "nsl_str_len", &[path_val])?,
             };
-            let path_len = builder.ins().iconst(cl_types::I64, path_str.len() as i64);
             return self.compile_call_by_name(
                 builder,
                 "nsl_safetensors_save",
@@ -1826,14 +1916,14 @@ impl Compiler<'_> {
         // explicitly want SwiGLU. Failure is loud, message lists the
         // expected WeightMap keys.
         if func_name == "moe_dispatch_swiglu" {
-            // CPDT Part III v2.14 — `moe_dispatch_swiglu` accepts the
-            // 5-arg form (no bias) for the Mixtral-without-bias case
-            // (the SwiGLU paper convention) OR the 8-arg form (...,
-            // experts_gate_bias, experts_up_bias, experts_down_bias)
-            // for the rare biased variant (e.g., NSL-converted GPT-2
-            // ported to SwiGLU). The v2.14 FFI (14 i64 args) accepts
-            // both forms via the nullable bias pointers. Mirrors v3's
-            // 4/6 arity pattern from v2.12.
+            #[cfg(not(feature = "experimental-cpdt"))]
+            {
+                return Err(crate::error::CodegenError::new(
+                    "moe_dispatch_swiglu() requires `--features experimental-cpdt`",
+                ));
+            }
+            #[cfg(feature = "experimental-cpdt")]
+            {
             if args.len() != 5 && args.len() != 8 {
                 // v2.14 fix F7 (IMPORTANT adversarial review): cite a
                 // concrete biased-v4 family. v3's F7 names GPT-2/OPT
@@ -1852,19 +1942,19 @@ impl Compiler<'_> {
                      for the Mixtral / DeepSeek convention which omits FFN bias.",
                 ));
             }
-            let tokens_val = self.compile_nested_expr(builder, state, &args[0].value)?;
-            let logits_val = self.compile_nested_expr(builder, state, &args[1].value)?;
-            let experts_gate_val = self.compile_nested_expr(builder, state, &args[2].value)?;
-            let experts_up_val = self.compile_nested_expr(builder, state, &args[3].value)?;
-            let experts_down_val = self.compile_nested_expr(builder, state, &args[4].value)?;
+            let tokens_val = self.compile_nested_expr(builder, state, args[0].value)?;
+            let logits_val = self.compile_nested_expr(builder, state, args[1].value)?;
+            let experts_gate_val = self.compile_nested_expr(builder, state, args[2].value)?;
+            let experts_up_val = self.compile_nested_expr(builder, state, args[3].value)?;
+            let experts_down_val = self.compile_nested_expr(builder, state, args[4].value)?;
             // v2.14: 8-arg form compiles 3 bias expressions; 5-arg
             // leaves bias_vals = None and emits iconst(0)/iconst(0)/
             // iconst(0) at the call site (preserves v2.5/v2.7 v4
             // emission byte-identical for bias-free MoE).
             let bias_vals: Option<(_, _, _)> = if args.len() == 8 {
-                let g = self.compile_nested_expr(builder, state, &args[5].value)?;
-                let u = self.compile_nested_expr(builder, state, &args[6].value)?;
-                let d = self.compile_nested_expr(builder, state, &args[7].value)?;
+                let g = self.compile_nested_expr(builder, state, args[5].value)?;
+                let u = self.compile_nested_expr(builder, state, args[6].value)?;
+                let d = self.compile_nested_expr(builder, state, args[7].value)?;
                 Some((g, u, d))
             } else {
                 None
@@ -1984,9 +2074,9 @@ impl Compiler<'_> {
                 self.refuse_bad_moe_weight_operands(
                     "moe_dispatch_swiglu",
                     &[
-                        (&args[2].value, "third (experts_gate)", block),
-                        (&args[3].value, "fourth (experts_up)", block),
-                        (&args[4].value, "fifth (experts_down)", block),
+                        (args[2].value, "third (experts_gate)", block),
+                        (args[3].value, "fourth (experts_up)", block),
+                        (args[4].value, "fifth (experts_down)", block),
                     ],
                 )?;
                 // CPDT Part III v2.14 source-activation gate. Mirrors
@@ -2112,6 +2202,7 @@ impl Compiler<'_> {
                     .map(|k| format!(" '{}'", k))
                     .unwrap_or_default(),
             )));
+            }
         }
 
         // CPDT Part III v2.3 paper-faithful MoE FFN lowering:
@@ -2134,15 +2225,14 @@ impl Compiler<'_> {
         // v2.4 deferral — when added it threads through the existing
         // `extract_moe_decorator` path in moe.rs.
         if func_name == "moe_dispatch_ffn" {
-            // CPDT Part III v2.12 — `moe_dispatch_ffn` accepts the 4-arg
-            // form (tokens, logits, experts_up, experts_down) for the
-            // bias-free case (Llama-1+, Mixtral SwiGLU pre-bias variant)
-            // OR the 6-arg form (..., experts_up_bias, experts_down_bias)
-            // for GPT-2 / OPT FFN-bias families. Source-level activation
-            // gate: when the WeightMap has bias entries but the 4-arg
-            // form is used, refuse loudly (see the detect_v3_biases call
-            // below). The v2.11 FFI signature (12 i64 args) accepts both
-            // forms via the nullable bias pointers.
+            #[cfg(not(feature = "experimental-cpdt"))]
+            {
+                return Err(crate::error::CodegenError::new(
+                    "moe_dispatch_ffn() requires `--features experimental-cpdt`",
+                ));
+            }
+            #[cfg(feature = "experimental-cpdt")]
+            {
             if args.len() != 4 && args.len() != 6 {
                 return Err(crate::error::CodegenError::new(
                     "moe_dispatch_ffn() takes 4 arguments (tokens, router_logits, \
@@ -2152,17 +2242,17 @@ impl Compiler<'_> {
                      form is required when it does not (Llama-1+ / Mixtral).",
                 ));
             }
-            let tokens_val = self.compile_nested_expr(builder, state, &args[0].value)?;
-            let logits_val = self.compile_nested_expr(builder, state, &args[1].value)?;
-            let experts_up_val = self.compile_nested_expr(builder, state, &args[2].value)?;
-            let experts_down_val = self.compile_nested_expr(builder, state, &args[3].value)?;
+            let tokens_val = self.compile_nested_expr(builder, state, args[0].value)?;
+            let logits_val = self.compile_nested_expr(builder, state, args[1].value)?;
+            let experts_up_val = self.compile_nested_expr(builder, state, args[2].value)?;
+            let experts_down_val = self.compile_nested_expr(builder, state, args[3].value)?;
             // v2.12: 6-arg form compiles the bias expressions. The
             // 4-arg form leaves these as None and emits `iconst(0)` at
             // the call site below (preserves v2.5/v2.7 byte-identical
             // emission for bias-free MoE).
             let bias_vals: Option<(_, _)> = if args.len() == 6 {
-                let bias_up_val = self.compile_nested_expr(builder, state, &args[4].value)?;
-                let bias_down_val = self.compile_nested_expr(builder, state, &args[5].value)?;
+                let bias_up_val = self.compile_nested_expr(builder, state, args[4].value)?;
+                let bias_down_val = self.compile_nested_expr(builder, state, args[5].value)?;
                 Some((bias_up_val, bias_down_val))
             } else {
                 None
@@ -2259,8 +2349,8 @@ impl Compiler<'_> {
                 self.refuse_bad_moe_weight_operands(
                     "moe_dispatch_ffn",
                     &[
-                        (&args[2].value, "third (experts_up)", block),
-                        (&args[3].value, "fourth (experts_down)", block),
+                        (args[2].value, "third (experts_up)", block),
+                        (args[3].value, "fourth (experts_down)", block),
                     ],
                 )?;
                 // CPDT Part III v2.12 source-activation gate. When the
@@ -2404,6 +2494,7 @@ impl Compiler<'_> {
                     .map(|k| format!(" '{}'", k))
                     .unwrap_or_default(),
             )));
+            }
         }
 
         // M32: MoE dispatch intrinsic
@@ -2418,14 +2509,22 @@ impl Compiler<'_> {
         // through to the v1 identity emission — silent-fallback to be
         // hard-erred in S4.
         if func_name == "moe_dispatch" {
+            #[cfg(not(feature = "experimental-cpdt"))]
+            {
+                return Err(crate::error::CodegenError::new(
+                    "moe_dispatch() requires `--features experimental-cpdt`",
+                ));
+            }
+            #[cfg(feature = "experimental-cpdt")]
+            {
             if args.len() != 3 {
                 return Err(crate::error::CodegenError::new(
                     "moe_dispatch() takes 3 arguments (tokens, router_logits, experts)",
                 ));
             }
-            let tokens_val = self.compile_nested_expr(builder, state, &args[0].value)?;
-            let logits_val = self.compile_nested_expr(builder, state, &args[1].value)?;
-            let experts_val = self.compile_nested_expr(builder, state, &args[2].value)?;
+            let tokens_val = self.compile_nested_expr(builder, state, args[0].value)?;
+            let logits_val = self.compile_nested_expr(builder, state, args[1].value)?;
+            let experts_val = self.compile_nested_expr(builder, state, args[2].value)?;
 
             // CPDT Part III v2.19 — multi-model `@moe` composition.
             // The helper picks the call site's MoE config under the
@@ -2480,7 +2579,7 @@ impl Compiler<'_> {
             if let Some((hidden_dim, intermediate_dim)) = v2_dims {
                 self.refuse_bad_moe_weight_operands(
                     "moe_dispatch",
-                    &[(&args[2].value, "third (experts)", num_experts * hidden_dim * intermediate_dim)],
+                    &[(args[2].value, "third (experts)", num_experts * hidden_dim * intermediate_dim)],
                 )?;
                 let hidden_val = builder.ins().iconst(
                     cranelift_codegen::ir::types::I64,
@@ -2551,21 +2650,28 @@ impl Compiler<'_> {
             )?;
 
             return Ok(result);
+            }
         }
 
         // M33: Speculative decode step intrinsic
         if func_name == "speculative_decode" {
-            // speculative_decode(draft_tokens, draft_logits, verifier_logits, vocab_size)
-            // Returns NslTensor of accepted token IDs.
+            #[cfg(not(feature = "experimental-cfie"))]
+            {
+                return Err(crate::error::CodegenError::new(
+                    "speculative_decode() requires `--features experimental-cfie`",
+                ));
+            }
+            #[cfg(feature = "experimental-cfie")]
+            {
             if args.len() != 4 {
                 return Err(crate::error::CodegenError::new(
                     "speculative_decode() takes 4 arguments (draft_tokens, draft_logits, verifier_logits, vocab_size)",
                 ));
             }
-            let draft_tokens = self.compile_nested_expr(builder, state, &args[0].value)?;
-            let draft_logits = self.compile_nested_expr(builder, state, &args[1].value)?;
-            let verifier_logits = self.compile_nested_expr(builder, state, &args[2].value)?;
-            let vocab_size = self.compile_nested_expr(builder, state, &args[3].value)?;
+            let draft_tokens = self.compile_nested_expr(builder, state, args[0].value)?;
+            let draft_logits = self.compile_nested_expr(builder, state, args[1].value)?;
+            let verifier_logits = self.compile_nested_expr(builder, state, args[2].value)?;
+            let vocab_size = self.compile_nested_expr(builder, state, args[3].value)?;
 
             // CPDT Part III v2.20 — multi-model `@speculative`
             // composition. Pre-v2.20 used the same broken
@@ -2635,22 +2741,23 @@ impl Compiler<'_> {
                 ],
             )?;
             return Ok(result);
+            }
         }
 
         // M19: Sampling intrinsics
 
         // manual_seed(seed)
         if func_name == "manual_seed" && !self.registry.functions.contains_key(&func_name) {
-            let seed_val = self.compile_nested_expr(builder, state, &args[0].value)?;
+            let seed_val = self.compile_nested_expr(builder, state, args[0].value)?;
             return self.compile_call_by_name(builder, "nsl_manual_seed", &[seed_val]);
         }
 
         // topk(tensor, k, dim=-1)
         if func_name == "topk" && !self.registry.functions.contains_key(&func_name) {
-            let tensor_val = self.compile_nested_expr(builder, state, &args[0].value)?;
-            let k_val = self.compile_nested_expr(builder, state, &args[1].value)?;
+            let tensor_val = self.compile_nested_expr(builder, state, args[0].value)?;
+            let k_val = self.compile_nested_expr(builder, state, args[1].value)?;
             let dim_val = if args.len() > 2 {
-                self.compile_nested_expr(builder, state, &args[2].value)?
+                self.compile_nested_expr(builder, state, args[2].value)?
             } else {
                 builder.ins().iconst(cl_types::I64, -1_i64)
             };
@@ -2663,8 +2770,8 @@ impl Compiler<'_> {
 
         // multinomial(tensor, num_samples)
         if func_name == "multinomial" && !self.registry.functions.contains_key(&func_name) {
-            let tensor_val = self.compile_nested_expr(builder, state, &args[0].value)?;
-            let n_val = self.compile_nested_expr(builder, state, &args[1].value)?;
+            let tensor_val = self.compile_nested_expr(builder, state, args[0].value)?;
+            let n_val = self.compile_nested_expr(builder, state, args[1].value)?;
             return self.compile_call_by_name(
                 builder,
                 "nsl_tensor_multinomial",
@@ -2708,6 +2815,14 @@ impl Compiler<'_> {
         // emission — the epilogue would need them re-plumbed through
         // FuncState for zero benefit (documented decision).
         if func_name == "generate" {
+            #[cfg(not(feature = "experimental-cfie"))]
+            {
+                return Err(CodegenError::new(
+                    "generate() requires `--features experimental-cfie`",
+                ));
+            }
+            #[cfg(feature = "experimental-cfie")]
+            {
             let Some(serve_gen) = self.bus.cfie_serve_gen() else {
                 // OUTSIDE a CFIE serve context there is no bound model to
                 // drive.  Refuse cleanly: the request queue it once fell
@@ -2750,10 +2865,10 @@ impl Compiler<'_> {
             // target_model (arg 0) is accepted for source compatibility;
             // compile it so any side effects hold, but the value is unused
             // (the served model is the serve-init-bound one).
-            let _model_val = self.compile_nested_expr(builder, state, &args[0].value)?;
+            let _model_val = self.compile_nested_expr(builder, state, args[0].value)?;
             // prompt (arg 1) resolves to the baked prompt host i64 array
             // pointer bound at serve init.
-            let prompt_ptr = self.compile_nested_expr(builder, state, &args[1].value)?;
+            let prompt_ptr = self.compile_nested_expr(builder, state, args[1].value)?;
 
             // Allocate the output host i64 buffer (capacity = max_new_tokens).
             let out_cap = builder.ins().iconst(cl_types::I64, max_new_tokens);
@@ -2863,13 +2978,14 @@ impl Compiler<'_> {
             // of it. It used to be left allocated, one buffer per call.
             self.compile_call_by_name(builder, "nsl_free", &[out_ptr])?;
             return Ok(rc);
+            }
         }
 
         // argmax(tensor, dim=-1)
         if func_name == "argmax" && !self.registry.functions.contains_key(&func_name) {
-            let tensor_val = self.compile_nested_expr(builder, state, &args[0].value)?;
+            let tensor_val = self.compile_nested_expr(builder, state, args[0].value)?;
             let dim_val = if args.len() > 1 {
-                self.compile_nested_expr(builder, state, &args[1].value)?
+                self.compile_nested_expr(builder, state, args[1].value)?
             } else {
                 builder.ins().iconst(cl_types::I64, -1_i64)
             };
@@ -2890,15 +3006,15 @@ impl Compiler<'_> {
                      from inside a function body",
                 ));
             }
-            let tensor_val = self.compile_nested_expr(builder, state, &args[0].value)?;
-            let dim_val = self.compile_nested_expr(builder, state, &args[1].value)?;
+            let tensor_val = self.compile_nested_expr(builder, state, args[0].value)?;
+            let dim_val = self.compile_nested_expr(builder, state, args[1].value)?;
             return self.compile_call_by_name(builder, "nsl_tensor_cumsum", &[tensor_val, dim_val]);
         }
 
         // lt_scalar(tensor, scalar)
         if func_name == "lt_scalar" && !self.registry.functions.contains_key(&func_name) {
-            let tensor_val = self.compile_nested_expr(builder, state, &args[0].value)?;
-            let scalar_val = self.compile_nested_expr(builder, state, &args[1].value)?;
+            let tensor_val = self.compile_nested_expr(builder, state, args[0].value)?;
+            let scalar_val = self.compile_nested_expr(builder, state, args[1].value)?;
             return self.compile_call_by_name(
                 builder,
                 "nsl_tensor_lt_scalar",
@@ -2910,15 +3026,15 @@ impl Compiler<'_> {
 
         // load_jsonl("path", "field")
         if func_name == "load_jsonl" {
-            let path_val = self.compile_nested_expr(builder, state, &args[0].value)?;
-            let path_len = if let ExprKind::StringLiteral(s) = &args[0].value.kind {
-                builder.ins().iconst(cl_types::I64, s.len() as i64)
+            let path_val = self.compile_nested_expr(builder, state, args[0].value)?;
+            let path_len = if let ExprKind::StringLiteral(s) = *self.arena.expr_kind(args[0].value) {
+                builder.ins().iconst(cl_types::I64, self.arena.str(s).len() as i64)
             } else {
                 self.compile_call_by_name(builder, "nsl_str_len", &[path_val])?
             };
-            let field_val = self.compile_nested_expr(builder, state, &args[1].value)?;
-            let field_len = if let ExprKind::StringLiteral(s) = &args[1].value.kind {
-                builder.ins().iconst(cl_types::I64, s.len() as i64)
+            let field_val = self.compile_nested_expr(builder, state, args[1].value)?;
+            let field_len = if let ExprKind::StringLiteral(s) = *self.arena.expr_kind(args[1].value) {
+                builder.ins().iconst(cl_types::I64, self.arena.str(s).len() as i64)
             } else {
                 self.compile_call_by_name(builder, "nsl_str_len", &[field_val])?
             };
@@ -2931,15 +3047,15 @@ impl Compiler<'_> {
 
         // load_csv("path", col_idx, has_header=1)
         if func_name == "load_csv" {
-            let path_val = self.compile_nested_expr(builder, state, &args[0].value)?;
-            let path_len = if let ExprKind::StringLiteral(s) = &args[0].value.kind {
-                builder.ins().iconst(cl_types::I64, s.len() as i64)
+            let path_val = self.compile_nested_expr(builder, state, args[0].value)?;
+            let path_len = if let ExprKind::StringLiteral(s) = *self.arena.expr_kind(args[0].value) {
+                builder.ins().iconst(cl_types::I64, self.arena.str(s).len() as i64)
             } else {
                 self.compile_call_by_name(builder, "nsl_str_len", &[path_val])?
             };
-            let col_val = self.compile_nested_expr(builder, state, &args[1].value)?;
+            let col_val = self.compile_nested_expr(builder, state, args[1].value)?;
             let header_val = if args.len() > 2 {
-                self.compile_nested_expr(builder, state, &args[2].value)?
+                self.compile_nested_expr(builder, state, args[2].value)?
             } else {
                 builder.ins().iconst(cl_types::I64, 1)
             };
@@ -2957,13 +3073,13 @@ impl Compiler<'_> {
 
         // load_mmap("path", dtype)
         if func_name == "load_mmap" {
-            let path_val = self.compile_nested_expr(builder, state, &args[0].value)?;
-            let path_len = if let ExprKind::StringLiteral(s) = &args[0].value.kind {
-                builder.ins().iconst(cl_types::I64, s.len() as i64)
+            let path_val = self.compile_nested_expr(builder, state, args[0].value)?;
+            let path_len = if let ExprKind::StringLiteral(s) = *self.arena.expr_kind(args[0].value) {
+                builder.ins().iconst(cl_types::I64, self.arena.str(s).len() as i64)
             } else {
                 self.compile_call_by_name(builder, "nsl_str_len", &[path_val])?
             };
-            let dtype_val = self.compile_nested_expr(builder, state, &args[1].value)?;
+            let dtype_val = self.compile_nested_expr(builder, state, args[1].value)?;
             return self.compile_call_by_name(
                 builder,
                 "nsl_load_mmap",
@@ -3000,8 +3116,8 @@ impl Compiler<'_> {
                     "DataLoader creation is only supported in straight-line function scope; move it out of conditionals, loops and train callbacks",
                 ));
             }
-            let data_expr = &args[0].value;
-            let data_ty = self.node_type(data_expr.id).clone();
+            let data_expr = args[0].value;
+            let data_ty = self.node_type(self.arena.expr_id(data_expr)).clone();
             if !data_ty.is_tensor() && !data_ty.is_indeterminate() {
                 return Err(CodegenError::new(format!(
                     "DataLoader(): data must be a tensor, got {}",
@@ -3010,7 +3126,7 @@ impl Compiler<'_> {
             }
 
             let data_val = self.compile_expr(builder, state, data_expr)?;
-            let mut labels_arg: Option<&nsl_ast::expr::Expr> = None;
+            let mut labels_arg: Option<ExprId> = None;
 
             // Build JSON config from keyword args at compile time
             let mut config = serde_json::Map::new();
@@ -3023,7 +3139,7 @@ impl Compiler<'_> {
                                 "DataLoader(): labels provided more than once",
                             ));
                         }
-                        labels_arg = Some(&arg.value);
+                        labels_arg = Some(arg.value);
                         continue;
                     }
                     // The key set is CLOSED and each key has one literal
@@ -3055,8 +3171,9 @@ impl Compiler<'_> {
                             BOOL_KEYS.join(", ")
                         )));
                     }
-                    let folded = self.folded_constant(&arg.value);
-                    match folded.as_ref().unwrap_or(&arg.value.kind) {
+                    let folded = self.folded_constant(arg.value);
+                    let arg_kind = self.arena.expr_kind(arg.value);
+                    match folded.as_ref().unwrap_or(arg_kind) {
                         ExprKind::IntLiteral(v) if wants_int => {
                             if *v < 0 {
                                 return Err(CodegenError::new(format!(
@@ -3086,7 +3203,7 @@ impl Compiler<'_> {
                         }
                     }
                 } else if labels_arg.is_none() {
-                    labels_arg = Some(&arg.value);
+                    labels_arg = Some(arg.value);
                 } else {
                     return Err(CodegenError::new(
                         "DataLoader(): only one optional labels tensor is allowed after data",
@@ -3126,7 +3243,7 @@ impl Compiler<'_> {
             // `labels` tensor would be read by nothing. An explicit `None`
             // is not a tensor and is dropped further down.
             let labels_is_none = labels_arg.is_some_and(|e| {
-                matches!(self.node_type(e.id).strip_borrow(), Type::NoneType)
+                matches!(self.node_type(self.arena.expr_id(e)).strip_borrow(), Type::NoneType)
             });
             if packing_on && labels_arg.is_some() && !labels_is_none {
                 return Err(CodegenError::new(
@@ -3171,7 +3288,7 @@ impl Compiler<'_> {
             // attention path keys off segment_ids.
 
             if let Some(labels_expr) = labels_arg {
-                let labels_ty = self.node_type(labels_expr.id).clone();
+                let labels_ty = self.node_type(self.arena.expr_id(labels_expr)).clone();
                 if matches!(labels_ty.strip_borrow(), Type::NoneType) {
                     labels_arg = None;
                 } else if !labels_ty.is_tensor() && !labels_ty.is_indeterminate() {
@@ -3249,7 +3366,7 @@ impl Compiler<'_> {
         }
 
         // Forward dispatch: if callee is a model instance, invoke its forward method
-        let callee_type = self.node_type(callee.id).clone();
+        let callee_type = self.node_type(self.arena.expr_id(callee)).clone();
         if let Type::Model { name, .. } = &callee_type {
             let model_name = self.resolve_sym(*name).to_string();
             return self.compile_model_method_call(
@@ -3474,7 +3591,7 @@ impl Compiler<'_> {
         args: &[nsl_ast::expr::Arg],
     ) -> Result<Value, CodegenError> {
         for arg in args {
-            self.refuse_loader_value(state, &arg.value, "printed")?;
+            self.refuse_loader_value(state, arg.value, "printed")?;
         }
         let [arg] = args else {
             // Several values print on one line, separated by spaces.
@@ -3490,10 +3607,10 @@ impl Compiler<'_> {
                     self.free_string_if(builder, line, line_fresh)?;
                     (line, line_fresh) = (joined, true);
                 }
-                let val = self.compile_nested_expr(builder, state, &arg.value)?;
-                let ty = self.node_type(arg.value.id).clone();
+                let val = self.compile_nested_expr(builder, state, arg.value)?;
+                let ty = self.node_type(self.arena.expr_id(arg.value)).clone();
                 let text = self.value_to_string(builder, val, &ty)?;
-                let text_fresh = text != val || self.string_expr_is_fresh(state, &arg.value);
+                let text_fresh = text != val || self.string_expr_is_fresh(state, arg.value);
                 let joined = self.compile_call_by_name(builder, "nsl_str_concat", &[line, text])?;
                 self.free_string_if(builder, line, line_fresh)?;
                 self.free_string_if(builder, text, text_fresh)?;
@@ -3506,8 +3623,8 @@ impl Compiler<'_> {
 
         // Nested compile so an owning arg result (`print(y.sum())`) is
         // registered as a temporary and freed at statement end.
-        let val = self.compile_nested_expr(builder, state, &arg.value)?;
-        let arg_type = self.node_type(arg.value.id).clone();
+        let val = self.compile_nested_expr(builder, state, arg.value)?;
+        let arg_type = self.node_type(self.arena.expr_id(arg.value)).clone();
 
         let rt_fn = match &arg_type {
             Type::Int | Type::Int64 | Type::Int32 | Type::Int16 | Type::Int8 => "nsl_print_int",
@@ -3527,7 +3644,7 @@ impl Compiler<'_> {
                 if cl_type == cl_types::F64 || cl_type == cl_types::F32 {
                     "nsl_print_float"
                 } else if arg_type.is_indeterminate()
-                    && self.expr_result_is_owned_tensor(builder, state, &arg.value, val)
+                    && self.expr_result_is_owned_tensor(builder, state, arg.value, val)
                 {
                     // The checker could not type the expression, but the
                     // emission can: the value is the fresh result of a
@@ -3556,7 +3673,7 @@ impl Compiler<'_> {
         let printed = self.compile_call_by_name(builder, rt_fn, &[val])?;
         // `print(f"step {i}")`: the text is this call's own.
         if rt_fn == "nsl_print_str" {
-            let fresh = self.string_expr_is_fresh(state, &arg.value);
+            let fresh = self.string_expr_is_fresh(state, arg.value);
             self.free_string_if(builder, val, fresh)?;
         }
         Ok(printed)
@@ -3571,11 +3688,11 @@ impl Compiler<'_> {
     pub(crate) fn free_shape_literal(
         &mut self,
         builder: &mut FunctionBuilder,
-        shape: &Expr,
+        shape: ExprId,
         shape_val: Value,
     ) -> Result<(), CodegenError> {
         if matches!(
-            shape.kind,
+            *self.arena.expr_kind(shape),
             ExprKind::ListLiteral(_) | ExprKind::ListComp { .. }
         ) {
             self.compile_call_by_name(builder, "nsl_list_free", &[shape_val])?;
@@ -3594,7 +3711,7 @@ impl Compiler<'_> {
         state: &mut FuncState,
         callee: &str,
         index: usize,
-        arg: &Expr,
+        arg: ExprId,
         val: Value,
     ) -> Result<(), CodegenError> {
         // A function declared inside another calls itself by name, with no
@@ -3606,7 +3723,7 @@ impl Compiler<'_> {
             .and_then(|(code, _)| self.registry.nested_masks.get(code))
             .is_some_and(|mask| mask & crate::stored_refs::mask_bit(index) != 0);
         if nested || self.stored_refs.keeps(callee, index) {
-            let outlives = self.stored_refs.outlives(arg.id);
+            let outlives = self.stored_refs.outlives(self.arena.expr_id(arg));
             self.store_in_new_container(builder, state, arg, val, outlives);
         } else if self.escape.param_reaches_value(callee, index) {
             self.hold_cast_for_function_value(builder, arg, val)?;
@@ -3623,7 +3740,7 @@ impl Compiler<'_> {
     pub(crate) fn hold_cast_for_function_value(
         &mut self,
         builder: &mut FunctionBuilder,
-        arg: &Expr,
+        arg: ExprId,
         val: Value,
     ) -> Result<(), CodegenError> {
         if let Some(receiver_is_held) = self.cast_receiver_is_held(arg) {
@@ -3640,8 +3757,8 @@ impl Compiler<'_> {
     /// For an expression whose value may be a tensor `.to()` result: whether
     /// every receiver it casts is held by a variable or a field. `None` when
     /// it casts nothing.
-    fn cast_receiver_is_held(&self, expr: &Expr) -> Option<bool> {
-        match &expr.kind {
+    fn cast_receiver_is_held(&self, expr: ExprId) -> Option<bool> {
+        match *self.arena.expr_kind(expr) {
             ExprKind::Paren(inner) => self.cast_receiver_is_held(inner),
             ExprKind::IfExpr { then_expr, else_expr, .. } => {
                 match (
@@ -3652,16 +3769,19 @@ impl Compiler<'_> {
                     (a, b) => a.or(b),
                 }
             }
-            ExprKind::BlockExpr(block) => match &block.stmts.last()?.kind {
-                StmtKind::Expr(last) => self.cast_receiver_is_held(last),
-                _ => None,
-            },
+            ExprKind::BlockExpr(block) => {
+                let last = *self.arena.stmts(block.stmts).last()?;
+                match *self.arena.stmt_kind(last) {
+                    StmtKind::Expr(last_expr) => self.cast_receiver_is_held(last_expr),
+                    _ => None,
+                }
+            }
             ExprKind::Call { callee, .. } => {
-                let ExprKind::MemberAccess { object, member } = &callee.kind else {
+                let ExprKind::MemberAccess { object, member } = *self.arena.expr_kind(callee) else {
                     return None;
                 };
                 // A model's `.to()` returns the model, not a tensor.
-                (self.resolve_sym(*member) == "to" && self.node_type(expr.id).is_tensor())
+                (self.resolve_sym(member) == "to" && self.node_type(self.arena.expr_id(expr)).is_tensor())
                     .then(|| self.is_held_value(object))
             }
             _ => None,
@@ -3670,12 +3790,12 @@ impl Compiler<'_> {
 
     /// A variable, or a field or element of something that is not a tensor
     /// (indexing a tensor makes a new one).
-    fn is_held_value(&self, expr: &Expr) -> bool {
-        match &expr.kind {
+    fn is_held_value(&self, expr: ExprId) -> bool {
+        match *self.arena.expr_kind(expr) {
             ExprKind::Paren(inner) => self.is_held_value(inner),
             ExprKind::Ident(_) => true,
             ExprKind::MemberAccess { object, .. } | ExprKind::Subscript { object, .. } => {
-                !self.node_type(object.id).is_tensor()
+                !self.node_type(self.arena.expr_id(object)).is_tensor()
             }
             _ => false,
         }
@@ -3683,11 +3803,11 @@ impl Compiler<'_> {
 
     /// The literal a module `const` argument names, for the loader
     /// constructors, whose options are compile-time constants.
-    fn folded_constant(&self, expr: &Expr) -> Option<ExprKind> {
-        let ExprKind::Ident(sym) = &expr.kind else {
+    fn folded_constant(&self, expr: ExprId) -> Option<ExprKind> {
+        let ExprKind::Ident(sym) = *self.arena.expr_kind(expr) else {
             return None;
         };
-        Some(match self.types.module_consts.get(sym)? {
+        Some(match self.types.module_consts.get(&sym)? {
             crate::compiler::ModuleConst::Int(v) => ExprKind::IntLiteral(*v),
             crate::compiler::ModuleConst::Bool(v) => ExprKind::BoolLiteral(*v),
             crate::compiler::ModuleConst::Float(v) => ExprKind::FloatLiteral(*v),
@@ -3703,16 +3823,16 @@ impl Compiler<'_> {
     ) -> Result<Value, CodegenError> {
         let error = |message: &str| CodegenError::new(format!("load_csv_tensor(): {message}"));
         let (path, header) = match args {
-            [path] if path.name.is_none() => (&path.value, None),
+            [path] if path.name.is_none() => (path.value, None),
             [path, header]
                 if path.name.is_none()
                     && header.name.is_none_or(|n| self.resolve_sym(n) == "has_header") =>
             {
-                (&path.value, Some(&header.value))
+                (path.value, Some(header.value))
             }
             _ => return Err(error("takes a path and an optional `has_header=true|false`")),
         };
-        if !matches!(self.node_type(path.id).strip_borrow(), Type::Str) {
+        if !matches!(self.node_type(self.arena.expr_id(path)).strip_borrow(), Type::Str) {
             return Err(error("the path must be a string"));
         }
         let path_val = self.compile_nested_expr(builder, state, path)?;
@@ -3720,7 +3840,7 @@ impl Compiler<'_> {
         let header_val = match header {
             None => builder.ins().iconst(cl_types::I64, -1),
             Some(expr) => {
-                if !matches!(self.node_type(expr.id).strip_borrow(), Type::Bool) {
+                if !matches!(self.node_type(self.arena.expr_id(expr)).strip_borrow(), Type::Bool) {
                     return Err(error("`has_header` must be true or false"));
                 }
                 let flag = self.compile_expr(builder, state, expr)?;
@@ -3752,7 +3872,7 @@ impl Compiler<'_> {
             ));
         }
 
-        let mut tensors: [Option<&Expr>; 2] = [None, None];
+        let mut tensors: [Option<ExprId>; 2] = [None, None];
         let mut config = serde_json::Map::new();
         config.insert("rows".into(), true.into());
         let mut positional = 0;
@@ -3768,7 +3888,7 @@ impl Compiler<'_> {
                 }
             };
             if let Some(slot) = ["x", "y"].iter().position(|k| *k == key) {
-                if tensors[slot].replace(&arg.value).is_some() {
+                if tensors[slot].replace(arg.value).is_some() {
                     return Err(error(format!("`{key}` given more than once")));
                 }
                 continue;
@@ -3776,8 +3896,9 @@ impl Compiler<'_> {
             if config.contains_key(&key) {
                 return Err(error(format!("keyword argument '{key}' given more than once")));
             }
-            let folded = self.folded_constant(&arg.value);
-            let kind = folded.as_ref().unwrap_or(&arg.value.kind);
+            let folded = self.folded_constant(arg.value);
+            let arg_kind = self.arena.expr_kind(arg.value);
+            let kind = folded.as_ref().unwrap_or(arg_kind);
             let value: serde_json::Value = match (key.as_str(), kind) {
                 ("batch_size", ExprKind::IntLiteral(v)) if *v >= 1 => (*v).into(),
                 ("seed", ExprKind::IntLiteral(v)) => (*v).into(),
@@ -3809,7 +3930,7 @@ impl Compiler<'_> {
         let mut values = [builder.ins().iconst(cl_types::I64, 0); 2];
         for (slot, (name, tensor)) in ["x", "y"].into_iter().zip(tensors).enumerate() {
             let Some(expr) = tensor else { continue };
-            let ty = self.node_type(expr.id).strip_borrow().clone();
+            let ty = self.node_type(self.arena.expr_id(expr)).strip_borrow().clone();
             if matches!(ty, Type::NoneType) && name == "y" {
                 continue;
             }
@@ -3842,7 +3963,7 @@ impl Compiler<'_> {
     pub(crate) fn refuse_loader_value(
         &self,
         state: &FuncState,
-        expr: &Expr,
+        expr: ExprId,
         what: &str,
     ) -> Result<(), CodegenError> {
         if self.expr_is_dataloader_handle(state, expr) {
@@ -3861,7 +3982,7 @@ impl Compiler<'_> {
         &mut self,
         builder: &mut FunctionBuilder,
         state: &mut FuncState,
-        expr: &Expr,
+        expr: ExprId,
     ) -> Result<Value, CodegenError> {
         let saved = state.flags.loader_handle_ok;
         state.flags.loader_handle_ok = self.expr_is_dataloader_handle(state, expr);
@@ -3886,7 +4007,7 @@ impl Compiler<'_> {
         // Closures made for this call that the callee does not keep.
         let mut closures = Vec::new();
         for (i, arg) in args.iter().enumerate() {
-            self.refuse_loader_value(state, &arg.value, "passed to a function")?;
+            self.refuse_loader_value(state, arg.value, "passed to a function")?;
             // A fresh argument may only be released at statement end when
             // the callee's matching parameter is PROVEN not to escape —
             // otherwise a member-assign / nsl_list_push inside the callee
@@ -3894,17 +4015,17 @@ impl Compiler<'_> {
             // free becomes a use-after-free on the stored copy. Neither
             // verdict (`releases_argument`) proves anything of an unknown
             // callee, so an un-analysed function keeps the blanket refusal.
-            let captive = self.releases_argument(func_name, i, &arg.value);
+            let captive = self.releases_argument(func_name, i, arg.value);
             let v = if captive {
-                self.compile_nested_expr(builder, state, &arg.value)?
+                self.compile_nested_expr(builder, state, arg.value)?
             } else {
-                self.compile_expr(builder, state, &arg.value)?
+                self.compile_expr(builder, state, arg.value)?
             };
-            if captive && self.expr_is_new_closure(state, &arg.value) {
+            if captive && self.expr_is_new_closure(state, arg.value) {
                 closures.push(v);
             }
-            self.hold_if_kept(builder, state, func_name, i, &arg.value, v)?;
-            arg_vals.push(self.narrow_int_param(builder, func_name, i, &arg.value, v));
+            self.hold_if_kept(builder, state, func_name, i, arg.value, v)?;
+            arg_vals.push(self.narrow_int_param(builder, func_name, i, arg.value, v));
         }
         let result = self.compile_call_by_name(builder, func_name, &arg_vals)?;
         self.register_ffi_result_ownership(builder, state, func_name, result, &arg_vals);
@@ -3958,12 +4079,12 @@ impl Compiler<'_> {
         builder: &mut FunctionBuilder,
         name: &str,
         index: usize,
-        arg: &Expr,
+        arg: ExprId,
         val: Value,
     ) -> Value {
         let param = self.registry.functions.get(name).and_then(|(_, sig)| sig.params.get(index));
         match param {
-            Some(param) => self.narrow_int_arg(builder, self.node_type(arg.id), val, param.value_type),
+            Some(param) => self.narrow_int_arg(builder, self.node_type(self.arena.expr_id(arg)), val, param.value_type),
             None => val,
         }
     }
@@ -3988,10 +4109,11 @@ impl Compiler<'_> {
         &mut self,
         builder: &mut FunctionBuilder,
         state: &mut FuncState,
-        callee: &Expr,
+        callee: ExprId,
     ) -> Result<Callee, CodegenError> {
-        let Type::Function { params, ret, .. } = self.node_type(callee.id).clone() else {
-            return Err(CodegenError::new(match self.node_type(callee.id) {
+        let callee_node_id = self.arena.expr_id(callee);
+        let Type::Function { params, ret, .. } = self.node_type(callee_node_id).clone() else {
+            return Err(CodegenError::new(match self.node_type(callee_node_id) {
                 // Among others, a call the front end did not write out as
                 // `.forward`: see `apply_rewrites` in `nsl-cli`.
                 Type::Model { name, .. } => {
@@ -4001,7 +4123,7 @@ impl Compiler<'_> {
                          (it is not written out where the program takes the class {model} as a value)"
                     )
                 }
-                ty => match Self::called_variable(state, callee) {
+                ty => match Self::called_variable(&self.arena, state, callee) {
                     Some(sym) => {
                         let name = self.resolve_sym(sym);
                         let what = if ty.is_indeterminate() {
@@ -4028,11 +4150,15 @@ impl Compiler<'_> {
 
     /// The variable that `(f)(x)` calls: how the front end writes the call of
     /// a value that hides another meaning of its name.
-    pub(crate) fn called_variable(state: &FuncState, callee: &Expr) -> Option<nsl_ast::Symbol> {
-        let ExprKind::Paren(inner) = &callee.kind else {
+    pub(crate) fn called_variable(
+        arena: &nsl_ast::arena::AstArena,
+        state: &FuncState,
+        callee: ExprId,
+    ) -> Option<nsl_ast::Symbol> {
+        let ExprKind::Paren(inner) = *arena.expr_kind(callee) else {
             return None;
         };
-        match crate::tuple_ownership::unparen(inner).kind {
+        match *arena.expr_kind(crate::tuple_ownership::unparen(arena, inner)) {
             ExprKind::Ident(sym) if state.variables.contains_key(&sym) => Some(sym),
             _ => None,
         }
@@ -4071,14 +4197,14 @@ impl Compiler<'_> {
         &mut self,
         builder: &mut FunctionBuilder,
         state: &mut FuncState,
-        callee: &Expr,
+        callee: ExprId,
         args: &[nsl_ast::expr::Arg],
     ) -> Result<Value, CodegenError> {
         let function = self.compile_callee(builder, state, callee)?;
         let mut values = Vec::with_capacity(args.len());
         for arg in args {
-            let value = self.compile_expr(builder, state, &arg.value)?;
-            values.push((&arg.value, value));
+            let value = self.compile_expr(builder, state, arg.value)?;
+            values.push((arg.value, value));
         }
         self.finish_indirect_call(builder, state, callee, &function, &values)
     }
@@ -4088,9 +4214,9 @@ impl Compiler<'_> {
         &mut self,
         builder: &mut FunctionBuilder,
         state: &mut FuncState,
-        callee: &Expr,
+        callee: ExprId,
         function: &Callee,
-        args: &[(&Expr, Value)],
+        args: &[(ExprId, Value)],
     ) -> Result<Value, CodegenError> {
         if args.len() != function.params.len() {
             return Err(CodegenError::new(format!(
@@ -4103,22 +4229,28 @@ impl Compiler<'_> {
             .iter()
             .zip(&function.params)
             .map(|(&(arg, value), param)| {
-                self.narrow_int_arg(builder, self.node_type(arg.id), value, nsl_type_to_cl(param))
+                self.narrow_int_arg(
+                    builder,
+                    self.node_type(self.arena.expr_id(arg)),
+                    value,
+                    nsl_type_to_cl(param),
+                )
             })
             .collect();
         let result = self.call_callee(builder, function, &values);
-        self.registry.indirect_callees.insert(callee.id);
+        let callee_node_id = self.arena.expr_id(callee);
+        self.registry.indirect_callees.insert(callee_node_id);
         // A closure made to be called once, as in `make(k)(x)`.
         let once = self.expr_is_new_closure(state, callee);
         // Before any closure or temporary is released.
-        if self.releasing.calls.contains_key(&callee.id) {
+        if self.releasing.calls.contains_key(&callee_node_id) {
             // A function whose result is claimed keeps nothing it is given.
-            self.claim_result(builder, state, callee.id, args, result)?;
+            self.claim_result(builder, state, callee_node_id, args, result)?;
         } else {
             self.hold_kept_arguments(builder, function.value, args)?;
             // A closure that dies with this call, or one whose result
             // outlasts the statement, stays for what it captured.
-            if once || self.stored_refs.escaping_call(callee.id) {
+            if once || self.stored_refs.escaping_call(callee_node_id) {
                 self.keep_if_captures_held(builder, function.value)?;
             }
             self.hold_lent_argument(builder, state, callee, args, result)?;
@@ -4137,11 +4269,11 @@ impl Compiler<'_> {
         &mut self,
         builder: &mut FunctionBuilder,
         function: Value,
-        args: &[(&Expr, Value)],
+        args: &[(ExprId, Value)],
     ) -> Result<(), CodegenError> {
         for (i, &(arg, value)) in args.iter().enumerate() {
             if self.may_be_tensor(arg)
-                && (!self.is_held_value(arg) || self.stored_refs.escaping_arg(arg.id))
+                && (!self.is_held_value(arg) || self.stored_refs.escaping_arg(self.arena.expr_id(arg)))
             {
                 self.hold_if_value_keeps(builder, function, i, value)?;
             }
@@ -4149,8 +4281,8 @@ impl Compiler<'_> {
         Ok(())
     }
 
-    fn may_be_tensor(&self, expr: &Expr) -> bool {
-        let ty = self.node_type(expr.id);
+    fn may_be_tensor(&self, expr: ExprId) -> bool {
+        let ty = self.node_type(self.arena.expr_id(expr));
         ty.is_tensor()
             || ty.is_indeterminate()
             || matches!(ty, Type::Optional(inner) if inner.is_tensor())
@@ -4158,11 +4290,11 @@ impl Compiler<'_> {
 
     /// Whether calling `callee` goes through a function value in a local,
     /// whatever else its name may mean.
-    pub(crate) fn is_local_function_value(&self, state: &FuncState, callee: &Expr) -> bool {
-        matches!(&callee.kind, ExprKind::Ident(sym)
-            if state.live_fn_bindings.contains_key(sym)
-                && state.variables.contains_key(sym)
-                && matches!(self.node_type(callee.id), Type::Function { .. }))
+    pub(crate) fn is_local_function_value(&self, state: &FuncState, callee: ExprId) -> bool {
+        matches!(*self.arena.expr_kind(callee), ExprKind::Ident(sym)
+            if state.live_fn_bindings.contains_key(&sym)
+                && state.variables.contains_key(&sym)
+                && matches!(self.node_type(self.arena.expr_id(callee)), Type::Function { .. }))
     }
 
     /// `map(f, xs)` and `filter(f, xs)`.
@@ -4178,25 +4310,26 @@ impl Compiler<'_> {
             return Err(CodegenError::new(format!("{func_name}() takes exactly 2 arguments")));
         };
         // A lambda written in the call is released when the loop is done.
-        let temporary = self.expr_is_new_closure(state, &function.value);
-        let function = self.compile_callee(builder, state, &function.value)?;
+        let temporary = self.expr_is_new_closure(state, function.value);
+        let function = self.compile_callee(builder, state, function.value)?;
         // The new list may hold the element it was given, where the list it
         // came from is dropped or this one is kept. A list written in the
         // call never frees what it holds.
         let written = matches!(
-            list.value.kind,
+            *self.arena.expr_kind(list.value),
             ExprKind::ListLiteral(_) | ExprKind::ListComp { .. }
         );
-        let may_hold = !(written || self.is_held_value(&list.value))
-            || self.stored_refs.escaping_arg(list.value.id);
+        let list_node_id = self.arena.expr_id(list.value);
+        let may_hold = !(written || self.is_held_value(list.value))
+            || self.stored_refs.escaping_arg(list_node_id);
         if temporary || self.stored_refs.escaping_call(callee) {
             self.keep_if_captures_held(builder, function.value)?;
         }
-        let elem = match self.node_type(list.value.id).strip_borrow() {
+        let elem = match self.node_type(list_node_id).strip_borrow() {
             Type::List(elem) => elem.as_ref().clone(),
             _ => Type::Unknown,
         };
-        let it = self.begin_iteration(builder, state, &list.value)?;
+        let it = self.begin_iteration(builder, state, list.value)?;
         let result = self.compile_call_by_name(builder, "nsl_list_new", &[])?;
         self.for_each(builder, state, &it, |this, builder, state, element, next| {
             let given = this.narrow_int_element(builder, &function, &elem, element);
@@ -4240,24 +4373,24 @@ impl Compiler<'_> {
     ) -> Result<Value, CodegenError> {
         let usage = || CodegenError::new("`sorted` takes one list, then `key=` and `reverse=`");
         let first = args.first().filter(|a| a.name.is_none()).ok_or_else(usage)?;
-        let elem = match self.node_type(first.value.id).strip_borrow() {
+        let elem = match self.node_type(self.arena.expr_id(first.value)).strip_borrow() {
             Type::List(elem) => elem.as_ref().clone(),
             Type::Tuple(items) => items.first().cloned().unwrap_or(Type::Unknown),
             _ => Type::Unknown,
         };
         // Each argument in the order written.
-        let list = self.compile_expr(builder, state, &first.value)?;
+        let list = self.compile_expr(builder, state, first.value)?;
         let mut key = None;
         let mut reverse = None;
         for arg in &args[1..] {
             match arg.name.map(|name| self.resolve_sym(name).to_string()).as_deref() {
                 Some("key") => {
                     // A lambda written in the call is released after it.
-                    let temporary = self.expr_is_new_closure(state, &arg.value);
-                    key = Some((self.compile_callee(builder, state, &arg.value)?, temporary));
+                    let temporary = self.expr_is_new_closure(state, arg.value);
+                    key = Some((self.compile_callee(builder, state, arg.value)?, temporary));
                 }
                 Some("reverse") => {
-                    let value = self.compile_expr(builder, state, &arg.value)?;
+                    let value = self.compile_expr(builder, state, arg.value)?;
                     reverse = Some(self.coerce(builder, value, cl_types::I64));
                 }
                 _ => return Err(usage()),
@@ -4326,17 +4459,17 @@ impl Compiler<'_> {
                 let name = self.resolve_sym(name_sym).to_string();
                 match name.as_str() {
                     "grid" => {
-                        grid_val = Some(self.compile_expr(builder, state, &arg.value)?);
+                        grid_val = Some(self.compile_expr(builder, state, arg.value)?);
                     }
                     "block" => {
-                        block_val = Some(self.compile_expr(builder, state, &arg.value)?);
+                        block_val = Some(self.compile_expr(builder, state, arg.value)?);
                     }
                     _ => {
-                        tensor_args.push(self.compile_expr(builder, state, &arg.value)?);
+                        tensor_args.push(self.compile_expr(builder, state, arg.value)?);
                     }
                 }
             } else {
-                tensor_args.push(self.compile_expr(builder, state, &arg.value)?);
+                tensor_args.push(self.compile_expr(builder, state, arg.value)?);
             }
         }
 
@@ -4489,13 +4622,14 @@ impl Compiler<'_> {
     /// tensor of another size. Only a shape with dimensions is compared: an
     /// unannotated `Tensor` has none, which the checker cannot tell from a
     /// scalar's, and is left to the FFI's run-time refusal.
+    #[cfg(feature = "experimental-cpdt")]
     fn refuse_bad_moe_weight_operands(
         &self,
         intrinsic: &str,
-        operands: &[(&nsl_ast::expr::Expr, &str, usize)],
+        operands: &[(ExprId, &str, usize)],
     ) -> Result<(), CodegenError> {
         for &(expr, role, want_numel) in operands {
-            let ty = self.node_type(expr.id);
+            let ty = self.node_type(self.arena.expr_id(expr));
             if ty.is_indeterminate() {
                 continue;
             }
@@ -4525,6 +4659,7 @@ impl Compiler<'_> {
     /// (an expert-weight tensor of the wrong length or dtype, a `top_k`
     /// outside {1, 2}). Abort with `message` there instead of handing 0 on
     /// as a tensor handle.
+    #[cfg(feature = "experimental-cpdt")]
     fn assert_moe_dispatch_result(
         &mut self,
         builder: &mut FunctionBuilder,
@@ -4541,9 +4676,9 @@ impl Compiler<'_> {
     /// Whether the checker typed a creation builtin call f64 -- which it does
     /// only when an annotation on the declaration chose f64 (C5 step 3);
     /// the default, f32, keeps the plain creation FFIs.
-    pub(crate) fn creation_is_f64(&self, call_expr: &Expr) -> bool {
+    pub(crate) fn creation_is_f64(&self, call_expr: ExprId) -> bool {
         matches!(
-            self.node_type(call_expr.id).as_tensor_parts(),
+            self.node_type(self.arena.expr_id(call_expr)).as_tensor_parts(),
             Some((_, nsl_semantic::types::DType::F64, _))
         )
     }

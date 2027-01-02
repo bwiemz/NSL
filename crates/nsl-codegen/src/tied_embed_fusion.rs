@@ -35,7 +35,7 @@
 //! in-place accumulation needs. The lowering decides the rest: a FASE hook
 //! with a device-resident accumulator (`Compiler::fase_inplace`).
 
-use crate::wengert::{PrimalOp, VarId, WengertList};
+use crate::wengert::{PrimalOp, VarId, WengertTape};
 use std::collections::{HashMap, HashSet};
 
 /// One tied embedding whose gradient is accumulated in place.
@@ -90,7 +90,7 @@ fn is_embedding_backward(op: &PrimalOp) -> bool {
 /// route (`nsl_fused_linear_ce_backward_gemm`), the only one whose dW can be
 /// accumulated into an existing buffer; without it nothing is planned.
 pub fn plan(
-    adjoint: &WengertList,
+    adjoint: &WengertTape,
     param_adj_set: &HashSet<VarId>,
     gemm_route: bool,
 ) -> TiedEmbedPlan {
@@ -101,29 +101,27 @@ pub fn plan(
     // Readers of each VarId, the CCR free markers aside (they free whatever
     // the value lowers to, here a placeholder).
     let mut readers: HashMap<VarId, usize> = HashMap::new();
-    for op in &adjoint.ops {
+    for op in adjoint.iter() {
         if matches!(op.op, PrimalOp::FreeTensor) {
             continue;
         }
-        for &v in &op.inputs {
+        for &v in op.inputs {
             *readers.entry(v).or_insert(0) += 1;
         }
     }
-    let producer: HashMap<VarId, &crate::wengert::WengertOp> =
-        adjoint.ops.iter().map(|o| (o.result, o)).collect();
     let mut keys_seen: HashSet<VarId> = HashSet::new();
-    for op in &adjoint.ops {
-        if op.op != PrimalOp::Add || op.inputs.len() != 2 || !param_adj_set.contains(&op.result) {
+    for op in adjoint.iter() {
+        if *op.op != PrimalOp::Add || op.inputs.len() != 2 || !param_adj_set.contains(&op.result) {
             continue;
         }
         let (a, b) = (op.inputs[0], op.inputs[1]);
-        let (Some(pa), Some(pb)) = (producer.get(&a), producer.get(&b)) else {
+        let (Some(pa), Some(pb)) = (adjoint.find_producer(a), adjoint.find_producer(b)) else {
             continue;
         };
-        let (dw_op, emb_op) = if is_dw_extract(&pa.op) && is_embedding_backward(&pb.op) {
-            (*pa, *pb)
-        } else if is_dw_extract(&pb.op) && is_embedding_backward(&pa.op) {
-            (*pb, *pa)
+        let (dw_op, emb_op) = if is_dw_extract(pa.op) && is_embedding_backward(pb.op) {
+            (pa, pb)
+        } else if is_dw_extract(pb.op) && is_embedding_backward(pa.op) {
+            (pb, pa)
         } else {
             continue;
         };
@@ -189,14 +187,9 @@ mod tests {
         }
     }
 
-    fn list(ops: Vec<WengertOp>) -> WengertList {
+    fn list(ops: Vec<WengertOp>) -> WengertTape {
         let output = ops.last().map(|o| o.result).unwrap_or(0);
-        WengertList {
-            ops,
-            output,
-            var_names: HashMap::new(),
-            var_types: HashMap::new(),
-        }
+        WengertTape::from_ops(ops, output)
     }
 
     /// seed=1, x=2, W=3, b=4(placeholder), t=5, key=6, ids=7, y_bar=8;

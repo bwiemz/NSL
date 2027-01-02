@@ -4,7 +4,8 @@ use cranelift_codegen::ir::{BlockArg, InstBuilder, MemFlagsData, Value};
 use cranelift_frontend::FunctionBuilder;
 use cranelift_module::Module;
 
-use nsl_ast::expr::{Expr, ExprKind, SubscriptKind};
+use nsl_ast::arena::{AstArena, ExprId, SubscriptId};
+use nsl_ast::expr::{ExprKind, SubscriptKind};
 use nsl_ast::operator::{BinOp, UnaryOp};
 use nsl_semantic::types::Type;
 
@@ -20,21 +21,23 @@ impl Compiler<'_> {
         &mut self,
         builder: &mut FunctionBuilder,
         state: &mut FuncState,
-        object: &Expr,
+        object: ExprId,
         member: nsl_ast::Symbol,
-        expr: &Expr,
+        expr: ExprId,
     ) -> Result<Value, CodegenError> {
+        let expr_id = self.arena.expr_id(expr);
+        let obj_node_id = self.arena.expr_id(object);
         // B.2.1 Task 3: the WRGA LoRA AST rewrite synthesizes MemberAccess
         // nodes whose field names (`lora_A_<site>`, `lora_B_<site>`) may not
         // be present in the Interner. Prefer the synth override map.
-        let member_name = match self.synth_member_names.get(&expr.id) {
+        let member_name = match self.synth_member_names.get(&expr_id) {
             Some(name) => name.clone(),
             None => self.resolve_sym(member).to_string(),
         };
 
         // Check if this is a module alias access: math.clamp (non-call context)
         {
-            let obj_type = self.node_type(object.id).clone();
+            let obj_type = self.node_type(obj_node_id).clone();
             if matches!(obj_type, Type::Module { .. }) {
                 if let Some(&(func_id, _)) = self.registry.functions.get(&member_name) {
                     return self.function_reference(builder, expr, func_id);
@@ -46,8 +49,8 @@ impl Compiler<'_> {
         }
 
         // Check if this is an enum variant access: EnumName.VariantName
-        if let ExprKind::Ident(obj_sym) = &object.kind {
-            let obj_name = self.resolve_sym(*obj_sym).to_string();
+        if let ExprKind::Ident(obj_sym) = *self.arena.expr_kind(object) {
+            let obj_name = self.resolve_sym(obj_sym).to_string();
             if self.types.enum_defs.contains_key(&obj_name) {
                 if let Some(tag) = self.lookup_qualified_variant(&obj_name, &member_name) {
                     self.refuse_variant_constructor_value(expr, &member_name)?;
@@ -60,16 +63,13 @@ impl Compiler<'_> {
         }
 
         // M62 Task 4: @export weight-array self resolution.
-        // self.<field> → load(weight_ptrs + idx*8)
-        // Must fire before compile_expr(object) to avoid the bare-SelfRef error
-        // that WeightPtrsArray mode emits for phantom `self`.
-        if matches!(object.kind, ExprKind::SelfRef)
+        if matches!(self.arena.expr_kind(object), ExprKind::SelfRef)
             && let crate::context::SelfResolution::WeightPtrsArray { weight_ptrs_var } =
                 state.self_resolution.clone()
         {
             let idx = self
                 .weight_index_map
-                .get(&expr.id)
+                .get(&expr_id)
                 .copied()
                 .ok_or_else(|| {
                     CodegenError::new(format!(
@@ -90,13 +90,9 @@ impl Compiler<'_> {
         }
 
         let obj_val = self.compile_expr(builder, state, object)?;
-        let mut obj_type = self.node_type(object.id).clone();
-        // B.2.1 Task 5.5: synthesized SelfRef nodes produced by the LoRA
-        // AST rewrite pass have no type-map entry (fresh NodeId). Fall
-        // back to the current model context so the Type::Model branch
-        // below fires and the side-table route-through happens.
+        let mut obj_type = self.node_type(obj_node_id).clone();
         if matches!(obj_type, Type::Unknown)
-            && matches!(object.kind, ExprKind::SelfRef)
+            && matches!(self.arena.expr_kind(object), ExprKind::SelfRef)
             && let Some(ref model_name) = self.current_method_model_name
             && let Some(sym) = self.interner.get(model_name)
         {
@@ -285,7 +281,7 @@ impl Compiler<'_> {
         // `s.upper` or `xs.append` without a call: there is no value to make,
         // and the dict access below would read the object as a dict.
         if matches!(obj_type, Type::Str | Type::List(_))
-            && matches!(self.node_type(expr.id), Type::Function { .. })
+            && matches!(self.node_type(expr_id), Type::Function { .. })
         {
             return Err(CodegenError::new(format!(
                 "'.{member_name}' is a method and can only be called; to pass it on, \
@@ -308,20 +304,13 @@ impl Compiler<'_> {
                 self.intern_string(&member_name)?;
             }
             if let Ok(key_str) = self.compile_string_literal(builder, &member_name) {
-                // A tensor of a dict is read as `d["k"]` reads it: copied, or
-                // given one more reference, at once, so the dict keeps its own
-                // and releases it when the entry is stored over. Only of a
-                // value known to be a dict: this arm also reads what the
-                // compiler could not type.
-                let peeks = self.node_type(expr.id).is_tensor()
+                let peeks = self.node_type(expr_id).is_tensor()
                     && matches!(obj_type, Type::Dict(_, _));
                 let get = if peeks { "nsl_dict_peek_str" } else { "nsl_dict_get_str" };
                 let result = self.compile_call_by_name(builder, get, &[obj_val, key_str]);
                 if let Ok(value) = result {
-                    if self.node_type(expr.id).is_tensor() {
-                        // Lent only by a value known to be a dict: this arm
-                        // also reads what the compiler could not type.
-                        let lend = state.lend_read == Some(expr.id)
+                    if self.node_type(expr_id).is_tensor() {
+                        let lend = state.lend_read == Some(expr_id)
                             && matches!(obj_type, Type::Dict(_, _));
                         return self.take_stored_tensor(builder, state, value, lend);
                     }
@@ -371,39 +360,36 @@ impl Compiler<'_> {
         &mut self,
         builder: &mut FunctionBuilder,
         state: &mut FuncState,
-        expr: &Expr,
-        later: &[&Expr],
+        expr: ExprId,
+        later: &[ExprId],
     ) -> Result<Value, CodegenError> {
-        let read = unparen(expr);
+        let read = unparen(&self.arena, expr);
         let lends = !state.flags.in_tape_region
             && !state.flags.in_ad_block
             && self.is_dict_tensor_read(read)
-            && later.iter().all(|e| self.evaluates_without_a_call(e));
+            && later.iter().all(|&e| self.evaluates_without_a_call(e));
         if !lends {
             return self.compile_nested_expr(builder, state, expr);
         }
-        let outer = state.lend_read.replace(read.id);
+        let outer = state.lend_read.replace(self.arena.expr_id(read));
         let value = self.compile_nested_expr(builder, state, expr);
         state.lend_read = outer;
         value
     }
 
     /// `d["k"]` or `d.k` of a dict of tensors.
-    fn is_dict_tensor_read(&self, expr: &Expr) -> bool {
-        let object = match &expr.kind {
+    fn is_dict_tensor_read(&self, expr: ExprId) -> bool {
+        let object = match *self.arena.expr_kind(expr) {
             ExprKind::Subscript { object, index }
-                if matches!(index.as_ref(), SubscriptKind::Index(_)) => object,
+                if matches!(self.arena.subscript(index), SubscriptKind::Index(_)) => object,
             ExprKind::MemberAccess { object, .. } => object,
             _ => return false,
         };
-        matches!(self.node_type(object.id), Type::Dict(_, value) if value.is_tensor())
+        matches!(self.node_type(self.arena.expr_id(object)), Type::Dict(_, value) if value.is_tensor())
     }
 
-    /// Whether evaluating `expr` calls no function and writes no tensor. Only
-    /// what is listed here: a name, a number, a dict or list read by a name or
-    /// a literal, and arithmetic of those.
-    fn evaluates_without_a_call(&self, expr: &Expr) -> bool {
-        match &expr.kind {
+    fn evaluates_without_a_call(&self, expr: ExprId) -> bool {
+        match *self.arena.expr_kind(expr) {
             ExprKind::IntLiteral(_)
             | ExprKind::FloatLiteral(_)
             | ExprKind::BoolLiteral(_)
@@ -413,18 +399,18 @@ impl Compiler<'_> {
                 self.evaluates_without_a_call(operand)
             }
             ExprKind::Subscript { object, index } => {
-                matches!(object.kind, ExprKind::Ident(_))
-                    && matches!(self.node_type(object.id), Type::Dict(_, _) | Type::List(_))
-                    && matches!(index.as_ref(), SubscriptKind::Index(key) if is_name_or_literal(key))
+                matches!(self.arena.expr_kind(object), ExprKind::Ident(_))
+                    && matches!(self.node_type(self.arena.expr_id(object)), Type::Dict(_, _) | Type::List(_))
+                    && matches!(*self.arena.subscript(index), SubscriptKind::Index(key) if is_name_or_literal(&self.arena, key))
             }
             ExprKind::MemberAccess { object, .. } => {
-                matches!(object.kind, ExprKind::Ident(_))
-                    && matches!(self.node_type(object.id), Type::Dict(_, _))
+                matches!(self.arena.expr_kind(object), ExprKind::Ident(_))
+                    && matches!(self.node_type(self.arena.expr_id(object)), Type::Dict(_, _))
             }
             ExprKind::BinaryOp { left, op, right } => {
-                is_arithmetic(*op)
+                is_arithmetic(op)
                     && [left, right].into_iter().all(|e| {
-                        let ty = self.node_type(e.id);
+                        let ty = self.node_type(self.arena.expr_id(e));
                         (ty.is_tensor() || is_number(ty)) && self.evaluates_without_a_call(e)
                     })
             }
@@ -432,27 +418,23 @@ impl Compiler<'_> {
         }
     }
 
-    /// `d["k"]` or `d.k` where it is a grad block's target: the tensor the
-    /// dict holds, not the copy a read of it makes. The block's reads record
-    /// their copies against that tensor, so their gradient is its gradient.
-    /// `None` where `expr` is not such a read.
     pub(crate) fn compile_dict_entry(
         &mut self,
         builder: &mut FunctionBuilder,
         state: &mut FuncState,
-        expr: &Expr,
+        expr: ExprId,
     ) -> Result<Option<Value>, CodegenError> {
-        let (object, key) = match &expr.kind {
+        let (object, key) = match *self.arena.expr_kind(expr) {
             ExprKind::Paren(inner) => return self.compile_dict_entry(builder, state, inner),
-            ExprKind::MemberAccess { object, member } => (object, Err(*member)),
-            ExprKind::Subscript { object, index } => match index.as_ref() {
+            ExprKind::MemberAccess { object, member } => (object, Err(member)),
+            ExprKind::Subscript { object, index } => match *self.arena.subscript(index) {
                 SubscriptKind::Index(key) => (object, Ok(key)),
                 _ => return Ok(None),
             },
             _ => return Ok(None),
         };
-        if !self.node_type(expr.id).is_tensor()
-            || !matches!(self.node_type(object.id), Type::Dict(_, _))
+        if !self.node_type(self.arena.expr_id(expr)).is_tensor()
+            || !matches!(self.node_type(self.arena.expr_id(object)), Type::Dict(_, _))
         {
             return Ok(None);
         }
@@ -469,30 +451,31 @@ impl Compiler<'_> {
             .map(Some)
     }
 
-    /// Whether `expr` is a subscript of a tensor that makes a new tensor: a
-    /// row `t[i]`, a range `t[a:b]`, or both, `t[:, 0]`. (`t[i, j]`, an index
-    /// for every axis, reads a float.)
-    pub(crate) fn is_tensor_copy_subscript(&self, expr: &Expr) -> bool {
-        match &expr.kind {
+    pub(crate) fn is_tensor_copy_subscript(&self, expr: ExprId) -> bool {
+        match *self.arena.expr_kind(expr) {
             ExprKind::Subscript { object, index } => {
-                self.node_type(object.id).is_tensor() && !indexes_one_element(index)
+                self.node_type(self.arena.expr_id(object)).is_tensor()
+                    && !indexes_one_element(&self.arena, index)
             }
             _ => false,
         }
     }
 
-    /// `t[...]` for the subscripts of `is_tensor_copy_subscript`: one
-    /// `select` or `slice` per axis named, the result an owned tensor.
     fn compile_tensor_copy(
         &mut self,
         builder: &mut FunctionBuilder,
         state: &mut FuncState,
         tensor: Value,
-        index: &SubscriptKind,
+        index: SubscriptId,
     ) -> Result<Value, CodegenError> {
-        let axes = match index {
-            SubscriptKind::MultiDim(axes) => axes.as_slice(),
-            one => std::slice::from_ref(one),
+        let axes: Vec<SubscriptKind> = match *self.arena.subscript(index) {
+            SubscriptKind::MultiDim(axes) => self
+                .arena
+                .subscript_slice(axes)
+                .iter()
+                .map(|&s| *self.arena.subscript(s))
+                .collect(),
+            one => vec![one],
         };
         let mut copy: Option<Value> = None;
         let mut axis = 0;
@@ -500,7 +483,7 @@ impl Compiler<'_> {
             let last = i + 1 == axes.len();
             let source = copy.unwrap_or(tensor);
             let at = builder.ins().iconst(cl_types::I64, axis);
-            let next = match part {
+            let next = match *part {
                 SubscriptKind::Index(index) => {
                     let index = self.compile_int(builder, state, index)?;
                     self.compile_call_by_name(builder, "nsl_tensor_select", &[source, at, index])?
@@ -532,13 +515,11 @@ impl Compiler<'_> {
         copy.ok_or_else(|| CodegenError::new("an empty subscript"))
     }
 
-    /// A bound or the step of a list or str slice; `i64::MIN` where none is
-    /// written.
     fn compile_slice_bound(
         &mut self,
         builder: &mut FunctionBuilder,
         state: &mut FuncState,
-        bound: Option<&Expr>,
+        bound: Option<ExprId>,
     ) -> Result<Value, CodegenError> {
         let Some(expr) = bound else {
             return Ok(builder.ins().iconst(cl_types::I64, i64::MIN));
@@ -547,10 +528,8 @@ impl Compiler<'_> {
         Ok(self.widen_position(builder, val, expr))
     }
 
-    /// `val`, the value of `expr`, as a position the runtime takes: an
-    /// `int32`, `int16`, `int8` or `uint8` is narrower, the last unsigned.
-    fn widen_position(&self, builder: &mut FunctionBuilder, val: Value, expr: &Expr) -> Value {
-        if matches!(self.node_type(expr.id).strip_borrow(), Type::Uint8)
+    fn widen_position(&self, builder: &mut FunctionBuilder, val: Value, expr: ExprId) -> Value {
+        if matches!(self.node_type(self.arena.expr_id(expr)).strip_borrow(), Type::Uint8)
             && builder.func.dfg.value_type(val) == cl_types::I8
         {
             builder.ins().uextend(cl_types::I64, val)
@@ -563,9 +542,9 @@ impl Compiler<'_> {
         &mut self,
         builder: &mut FunctionBuilder,
         state: &mut FuncState,
-        object: &Expr,
-        index: &SubscriptKind,
-        full_expr: &Expr,
+        object: ExprId,
+        index: SubscriptId,
+        full_expr: ExprId,
     ) -> Result<Value, CodegenError> {
         self.refuse_loader_value(state, object, "indexed")?;
         if self.is_tensor_copy_subscript(full_expr) {
@@ -573,17 +552,18 @@ impl Compiler<'_> {
             return self.compile_tensor_copy(builder, state, tensor, index);
         }
         if self.is_tuple(object) {
-            Self::read_tuple(state, object);
+            Self::read_tuple(&self.arena, state, object);
         }
         let obj_val = self.compile_expr(builder, state, object)?;
-        match index {
+        let full_node_id = self.arena.expr_id(full_expr);
+        let obj_node_id = self.arena.expr_id(object);
+        match *self.arena.subscript(index) {
             SubscriptKind::Index(idx_expr) => {
                 let idx_val = self.compile_expr(builder, state, idx_expr)?;
-                let obj_type = self.node_type(object.id).clone();
+                let obj_type = self.node_type(obj_node_id).clone();
+                let idx_node_id = self.arena.expr_id(idx_expr);
                 match &obj_type {
                     Type::Dict(_, value_ty) => {
-                        // A tensor is copied, or given one more reference, at
-                        // once, so the dict may go on to release it.
                         let get = if value_ty.is_tensor() {
                             "nsl_dict_peek_str"
                         } else {
@@ -593,47 +573,36 @@ impl Compiler<'_> {
                         let fref = self.module.declare_func_in_func(fid, builder.func);
                         let call = builder.ins().call(fref, &[obj_val, idx_val]);
                         let value = builder.inst_results(call)[0];
-                        // A key made for this lookup is done with.
                         self.free_consumed_str(builder, state, idx_expr, idx_val)?;
                         if value_ty.is_tensor() {
-                            let lend = state.lend_read == Some(full_expr.id);
+                            let lend = state.lend_read == Some(full_node_id);
                             return self.take_stored_tensor(builder, state, value, lend);
                         }
                         Ok(self.read_slot(builder, value, value_ty))
                     }
                     Type::Str => {
-                        // One character; `s[-1]` is the last, whose end is
-                        // the end of the string rather than position 0.
                         let idx_val = self.widen_position(builder, idx_val, idx_expr);
                         let last = builder.ins().icmp_imm_s(IntCC::Equal, idx_val, -1);
                         let next = builder.ins().iadd_imm_s(idx_val, 1);
                         let open = builder.ins().iconst(cl_types::I64, i64::MIN);
                         let end = builder.ins().select(last, open, next);
                         let one = self.compile_call_by_name(builder, "nsl_str_slice", &[obj_val, idx_val, end, open])?;
-                        // The character is a copy.
                         self.free_consumed_str(builder, state, object, obj_val)?;
                         Ok(one)
                     }
                     Type::FixedModelArray { size, .. } | Type::FixedTensorArray { size, .. } => {
-                        // `blocks[i]` on a `[Block; N]` or `[Tensor; N]`
-                        // field. The array is N inline element pointers (the
-                        // layout the `for block in self.blocks` loop walks),
-                        // not an NslList, and the list path below read its
-                        // first words as a list header: `m.blocks[0].w`
-                        // yielded a garbage handle and aborted on first use.
                         let size = *size;
                         let array = match &obj_type {
                             Type::FixedTensorArray { .. } => "tensor array",
                             _ => "model array",
                         };
-                        if let ExprKind::IntLiteral(i) = &idx_expr.kind
-                            && !(0..size).contains(i)
+                        if let ExprKind::IntLiteral(i) = *self.arena.expr_kind(idx_expr)
+                            && !(0..size).contains(&i)
                         {
                             return Err(CodegenError::new(format!(
                                 "index {i} is out of range for a {array} of {size} element(s)"
                             )));
                         }
-                        // An `int32` index, at the width of the address.
                         let idx_val = self.coerce_arg(builder, idx_val, cl_types::I64);
                         let zero = builder.ins().iconst(cl_types::I64, 0);
                         let limit = builder.ins().iconst(cl_types::I64, size);
@@ -660,9 +629,8 @@ impl Compiler<'_> {
                             .load(cl_types::I64, MemFlagsData::trusted(), addr, 0))
                     }
                     _ => {
-                        // Default: list subscript. Warn if the type is Unknown.
                         if matches!(obj_type, Type::Unknown)
-                            && self.node_type(idx_expr.id) != &Type::Str
+                            && self.node_type(idx_node_id) != &Type::Str
                         {
                             nsl_log::nsl_log!(WARN, "nsl-codegen", 
                                 "[nsl-codegen] warning: subscript on Unknown-typed object — \
@@ -671,42 +639,33 @@ impl Compiler<'_> {
                         }
                         let elem_ty = match &obj_type {
                             Type::List(elem) => elem.as_ref().clone(),
-                            // The checker resolved which element this is.
-                            Type::Tuple(_) => self.node_type(full_expr.id).clone(),
+                            Type::Tuple(_) => self.node_type(full_node_id).clone(),
                             _ => Type::Unknown,
                         };
-                        // Untyped, the object may be a tensor as well, or,
-                        // with a string key, a dict.
-                        // A list may give up the reference it has to a
-                        // tensor, so a read that is done with it, or that a
-                        // name owns, takes one and leaves the list's.
                         let for_name = self.reads_list_tensor_for_a_name(state, full_expr);
                         let held = !for_name
                             && self.reads_list_tensor_for_the_statement(state, full_expr);
                         let get = if for_name || held {
                             "nsl_list_get_tensor"
-                        } else if state.owned.counts_read(full_expr.id) {
-                            // `let n = xs[i]` of a list, which `n` releases.
+                        } else if state.owned.counts_read(full_node_id) {
                             "nsl_list_get_shared"
                         } else if !obj_type.is_indeterminate() {
                             "nsl_list_get"
-                        } else if self.node_type(idx_expr.id) == &Type::Str {
+                        } else if self.node_type(idx_node_id) == &Type::Str {
                             "nsl_dict_get_str"
                         } else {
                             "nsl_value_get"
                         };
                         let slot = self.compile_call_by_name(builder, get, &[obj_val, idx_val])?;
-                        // An untyped dict's key made for this lookup.
                         self.free_consumed_str(builder, state, idx_expr, idx_val)?;
                         let element = self.read_slot(builder, slot, &elem_ty);
-                        // A tensor read out of a tuple gets a reference of
-                        // its own: the tuple may give its up first.
-                        if self.reads_tuple_tensor(full_expr) {
+                        let reads_tuple = self.reads_tuple_tensor(&self.arena, full_expr);
+                        if reads_tuple {
                             self.compile_call_by_name(builder, "nsl_tensor_retain", &[element])?;
                         }
                         if held {
                             state.holds.push(element);
-                        } else if for_name || self.reads_tuple_tensor(full_expr) {
+                        } else if for_name || reads_tuple {
                             state.cleanup.tensor_temporaries.push(element);
                             self.set_ownership(builder, state, element, Ownership::Owned);
                         }
@@ -715,11 +674,11 @@ impl Compiler<'_> {
                 }
             }
             SubscriptKind::Slice { lower, upper, step } => {
-                let lo = self.compile_slice_bound(builder, state, lower.as_ref())?;
-                let hi = self.compile_slice_bound(builder, state, upper.as_ref())?;
-                let st = self.compile_slice_bound(builder, state, step.as_ref())?;
+                let lo = self.compile_slice_bound(builder, state, lower)?;
+                let hi = self.compile_slice_bound(builder, state, upper)?;
+                let st = self.compile_slice_bound(builder, state, step)?;
 
-                let obj_type = self.node_type(object.id).clone();
+                let obj_type = self.node_type(obj_node_id).clone();
                 let fn_name = match obj_type {
                     Type::Str => "nsl_str_slice",
                     ty if ty.is_indeterminate() => "nsl_value_slice",
@@ -735,26 +694,23 @@ impl Compiler<'_> {
                 Ok(part)
             }
             SubscriptKind::MultiDim(dims) => {
-                // Tensor element read: t[i, j, ...] → nsl_tensor_get(t, [i, j, ...]).
-                // The runtime validates arity against ndim, bounds-checks each
-                // index, and applies strides; it returns the element as F64.
-                let obj_type = self.node_type(object.id).clone();
+                let obj_type = self.node_type(obj_node_id).clone();
                 if !obj_type.is_tensor() && !obj_type.is_indeterminate() {
                     return Err(CodegenError::new(format!(
                         "multi-dim subscript requires a tensor, got {obj_type:?}"
                     )));
                 }
+                let dims = self.arena.subscript_slice(dims).to_vec();
                 let indices_list = self.compile_call_by_name(builder, "nsl_list_new", &[])?;
-                for dim in dims {
-                    let SubscriptKind::Index(idx_expr) = dim else {
+                for dim_id in dims {
+                    let SubscriptKind::Index(idx_expr) = *self.arena.subscript(dim_id) else {
                         return Err(CodegenError::new(
                             "`x[a:b, i]` needs `x` to be declared a Tensor",
                         ));
                     };
                     let idx_raw = self.compile_expr(builder, state, idx_expr)?;
-                    // Indices must be I64 for the runtime; coerce float indices.
                     let idx_val = if matches!(
-                        self.node_type(idx_expr.id),
+                        self.node_type(self.arena.expr_id(idx_expr)),
                         nsl_semantic::types::Type::Float
                     ) {
                         builder.ins().fcvt_to_sint(cl_types::I64, idx_raw)
@@ -769,8 +725,6 @@ impl Compiler<'_> {
                     &[obj_val, indices_list],
                 )?;
                 self.compile_call_by_name(builder, "nsl_list_free", &[indices_list])?;
-                // The element is a copy, so a tensor made only to be read
-                // here (`f(x)[0, 1]`) is this statement's to free.
                 self.track_nested_result(builder, state, object, obj_val);
                 Ok(elem)
             }
@@ -792,12 +746,13 @@ impl Compiler<'_> {
         // `str(x * 2)` copies what it needs, so the temporary is freed with
         // the statement. The other conversions may return their argument.
         let base = state.cleanup.tensor_temporaries.len();
+        let arg_expr = args[0].value;
         let val = if target_type == "str" {
-            self.compile_nested_expr(builder, state, &args[0].value)?
+            self.compile_nested_expr(builder, state, arg_expr)?
         } else {
-            self.compile_expr(builder, state, &args[0].value)?
+            self.compile_expr(builder, state, arg_expr)?
         };
-        let mut src_type = self.node_type(args[0].value.id).clone();
+        let mut src_type = self.node_type(self.arena.expr_id(arg_expr)).clone();
         // What the checker could not type and is a float is converted as one.
         // Not in a `datatype` method: nothing types its body, so `int()` of a
         // float there leaves a float, as its `return` expects.
@@ -809,8 +764,8 @@ impl Compiler<'_> {
 
         // A tensor converts as the number its one element holds (the pointer
         // itself is never the answer).
-        if target_type != "str" && self.is_tensor_value(builder, state, &args[0].value, val) {
-            self.track_owned_tensor_expr_result(builder, state, &args[0].value, val);
+        if target_type != "str" && self.is_tensor_value(builder, state, arg_expr, val) {
+            self.track_owned_tensor_expr_result(builder, state, arg_expr, val);
             // `bool()` asks what a condition asks, so `none` is false.
             if target_type == "bool" {
                 let holds = self.tensor_truth(builder, state, val)?;
@@ -843,7 +798,7 @@ impl Compiler<'_> {
                     let fref = self.module.declare_func_in_func(fid, builder.func);
                     let call = builder.ins().call(fref, &[val]);
                     let number = builder.inst_results(call)[0];
-                    self.free_consumed_str(builder, state, &args[0].value, val)?;
+                    self.free_consumed_str(builder, state, arg_expr, val)?;
                     Ok(number)
                 }
                 _ => Ok(val),
@@ -867,7 +822,7 @@ impl Compiler<'_> {
                     let fref = self.module.declare_func_in_func(fid, builder.func);
                     let call = builder.ins().call(fref, &[val]);
                     let number = builder.inst_results(call)[0];
-                    self.free_consumed_str(builder, state, &args[0].value, val)?;
+                    self.free_consumed_str(builder, state, arg_expr, val)?;
                     Ok(number)
                 }
                 _ => Ok(builder.ins().fcvt_from_sint(cl_types::F64, val)),
@@ -952,19 +907,19 @@ pub(super) fn is_arithmetic(op: BinOp) -> bool {
 }
 
 /// A name or a literal, as a dict key or a list index.
-fn is_name_or_literal(expr: &Expr) -> bool {
-    match &expr.kind {
+fn is_name_or_literal(arena: &AstArena, expr: ExprId) -> bool {
+    match *arena.expr_kind(expr) {
         ExprKind::Ident(_) | ExprKind::IntLiteral(_) | ExprKind::StringLiteral(_) => true,
-        ExprKind::Paren(inner) => is_name_or_literal(inner),
+        ExprKind::Paren(inner) => is_name_or_literal(arena, inner),
         ExprKind::UnaryOp { op: UnaryOp::Neg, operand } => {
-            matches!(operand.kind, ExprKind::IntLiteral(_))
+            matches!(arena.expr_kind(operand), ExprKind::IntLiteral(_))
         }
         _ => false,
     }
 }
 
 /// Whether a subscript of a tensor names one element: `t[i, j]`.
-pub(crate) fn indexes_one_element(index: &SubscriptKind) -> bool {
-    matches!(index, SubscriptKind::MultiDim(axes)
-        if axes.iter().all(|axis| matches!(axis, SubscriptKind::Index(_))))
+pub(crate) fn indexes_one_element(arena: &AstArena, index: SubscriptId) -> bool {
+    matches!(*arena.subscript(index), SubscriptKind::MultiDim(axes)
+        if arena.subscript_slice(axes).iter().all(|&axis| matches!(arena.subscript(axis), SubscriptKind::Index(_))))
 }

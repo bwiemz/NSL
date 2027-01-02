@@ -54,7 +54,7 @@ pub(crate) fn emit_epoch_close(
     c: &mut Compiler,
     builder: &mut FunctionBuilder,
     state: &mut FuncState,
-    callbacks: &[&nsl_ast::block::CallbackDef],
+    callbacks: &[nsl_ast::block::CallbackDef],
     close: EpochClose<'_>,
 ) -> Result<(), CodegenError> {
     let EpochClose {
@@ -92,7 +92,7 @@ pub(crate) fn emit_epoch_close(
     for cb in callbacks {
         let cb_name = c.resolve_sym(cb.name).to_string();
         if cb_name == "on_epoch" || cb_name == "on_epoch_end" {
-            for param in &cb.params {
+            for param in c.arena.params(cb.params).to_vec() {
                 let pname = c.resolve_sym(param.name).to_string();
                 match pname.as_str() {
                     "epoch" => {
@@ -154,7 +154,8 @@ pub(crate) fn emit_epoch_close(
                 c.emit_callback_residency_open(builder, &cb.body, model_sym, &cb_name)?;
             // As for on_step: no loader may be created in a callback.
             state.flags.conditional_depth += 1;
-            for stmt in &cb.body.stmts {
+            let cb_stmts: Vec<_> = c.arena.stmts(cb.body.stmts).to_vec();
+            for stmt in cb_stmts {
                 c.compile_stmt(builder, state, stmt)?;
             }
             state.flags.conditional_depth -= 1;

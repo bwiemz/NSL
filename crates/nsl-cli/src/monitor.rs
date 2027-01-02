@@ -4,8 +4,23 @@
 //! predictions-only view.
 
 use nsl_codegen::profiling::instrument::{KernelEntry, Manifest};
-use nsl_runtime::profiler::collector::ActualReport;
+use serde::{Deserialize, Serialize};
 use std::path::Path;
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct Aggregate {
+    pub kernel_id: u32,
+    pub count: u64,
+    pub sum_us: f64,
+    pub min_us: f64,
+    pub max_us: f64,
+    pub sum_sq_us: f64,
+}
+
+#[derive(Debug, Serialize, Deserialize)]
+pub struct ActualReport {
+    pub aggregates: Vec<Aggregate>,
+}
 
 pub fn run_monitor(
     source_file: &Path,

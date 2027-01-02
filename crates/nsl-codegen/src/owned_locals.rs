@@ -55,11 +55,12 @@ use std::collections::{HashMap, HashSet};
 use cranelift_codegen::ir::types as cl_types;
 use cranelift_codegen::ir::InstBuilder;
 use cranelift_frontend::{FunctionBuilder, Variable};
-use nsl_ast::expr::{Arg, Expr, ExprKind, FStringPart, SubscriptKind};
-use nsl_ast::operator::{AssignOp, BinOp};
-use nsl_ast::pattern::{Pattern, PatternKind};
-use nsl_ast::stmt::{Stmt, StmtKind};
+use nsl_ast::arena::{AstArena, ExprId, PatternId, StmtId, SubscriptId};
 use nsl_ast::block::TrainSection;
+use nsl_ast::expr::{Arg, ExprKind, FStringPart, SubscriptKind};
+use nsl_ast::operator::{AssignOp, BinOp};
+use nsl_ast::pattern::PatternKind;
+use nsl_ast::stmt::StmtKind;
 use nsl_ast::visitor::{walk_expr, walk_pattern, walk_stmt, Visitor};
 use nsl_ast::{NodeId, Symbol};
 use nsl_semantic::types::Type;
@@ -178,8 +179,11 @@ pub(crate) struct OwnedSlots {
 impl OwnedSlots {
     /// Whether `list` names a list that is freed with its tensors: what is
     /// put in it takes a reference of the list's own.
-    pub(crate) fn holds_tensors(&self, list: &Expr) -> bool {
-        matches!(unparen(list).kind, ExprKind::Ident(name) if self.plan.tensor_lists.contains(&name))
+    pub(crate) fn holds_tensors(&self, arena: &AstArena, list: ExprId) -> bool {
+        matches!(
+            arena.expr_kind(unparen(arena, list)),
+            ExprKind::Ident(name) if self.plan.tensor_lists.contains(name)
+        )
     }
 
     /// Whether the list literal or comprehension `value` makes such a list.
@@ -232,9 +236,9 @@ impl OwnedSlots {
 
     /// Whether `value` names something freed as a list, which a list may only
     /// be given with a reference of its own.
-    pub(crate) fn frees_list(&self, value: &Expr) -> bool {
-        matches!(unparen(value).kind, ExprKind::Ident(name)
-            if self.plan.slots.iter().any(|slot| slot.name == name && slot.heap == Heap::List))
+    pub(crate) fn frees_list(&self, arena: &AstArena, value: ExprId) -> bool {
+        matches!(arena.expr_kind(unparen(arena, value)), ExprKind::Ident(name)
+            if self.plan.slots.iter().any(|slot| slot.name == *name && slot.heap == Heap::List))
     }
 }
 
@@ -261,6 +265,7 @@ fn container(ty: &Type) -> Option<Heap> {
 
 /// What the walk asks the compiler.
 struct Facts<'a> {
+    arena: &'a AstArena,
     node_type: &'a dyn Fn(NodeId) -> Type,
     name: &'a dyn Fn(Symbol) -> String,
     is_user_function: &'a dyn Fn(&str) -> bool,
@@ -277,33 +282,35 @@ struct Facts<'a> {
     /// called as written: what is known of its body holds of the call.
     is_plain_function: &'a dyn Fn(&str) -> bool,
     /// Whether a tensor is new, given that what it adds to the rests holds.
-    new_value: &'a dyn Fn(&Expr, &mut Rests) -> bool,
+    new_value: &'a dyn Fn(&AstArena, ExprId, &mut Rests) -> bool,
     /// The functions every return of which is a new tensor.
     new_returns: &'a HashSet<String>,
 }
 
 impl Facts<'_> {
     /// The type codegen dispatches this expression on.
-    fn ty(&self, expr: &Expr) -> Type {
-        (self.node_type)(expr.id)
+    fn ty(&self, expr: ExprId) -> Type {
+        (self.node_type)(self.arena.expr_id(expr))
     }
 
     /// `str(x)` and `f"{x}"` hand a string, borrowed or not, back as it is.
-    fn passes_through(&self, expr: &Expr) -> bool {
+    fn passes_through(&self, expr: ExprId) -> bool {
         *self.ty(expr).strip_borrow() == Type::Str
     }
 
     /// Whether a loop over `iterable` walks strs made for it: what
     /// `str.split` returns, or the characters of a str. Never a dict's keys,
     /// which are interned and shared.
-    fn walks_new_strs(&self, iterable: &Expr) -> bool {
+    fn walks_new_strs(&self, iterable: ExprId) -> bool {
         if self.ty(iterable) == Type::Str {
             return true;
         }
-        match &unparen(iterable).kind {
-            ExprKind::Call { callee, .. } => matches!(&callee.kind,
+        match arena_expr_kind(self.arena, unparen(self.arena, iterable)) {
+            ExprKind::Call { callee, .. } => matches!(
+                self.arena.expr_kind(*callee),
                 ExprKind::MemberAccess { object, member }
-                    if self.ty(object) == Type::Str && (self.name)(*member) == "split"),
+                    if self.ty(*object) == Type::Str && (self.name)(*member) == "split"
+            ),
             _ => false,
         }
     }
@@ -315,16 +322,16 @@ impl Facts<'_> {
     }
 
     /// What `expr` allocates, when its value is always new and unshared.
-    fn allocates(&self, expr: &Expr) -> Option<Heap> {
+    fn allocates(&self, expr: ExprId) -> Option<Heap> {
         // A nested function or a kernel of the name is not the builtin either.
         // A local of the name needs no test: the front end writes its call
         // `(f)(x)`.
         let builtin = |sym, name: &str| (self.name)(sym) == name && !(self.defines_callable)(name);
-        if makes_new_str(expr, self.node_type, self.name, &builtin) {
+        if makes_new_str(self.arena, expr, self.node_type, self.name, &builtin) {
             return Some(Heap::Str);
         }
-        match &expr.kind {
-            ExprKind::Paren(inner) => self.allocates(inner),
+        match self.arena.expr_kind(expr) {
+            ExprKind::Paren(inner) => self.allocates(*inner),
             ExprKind::ListLiteral(_) | ExprKind::ListComp { .. } | ExprKind::Range { .. } => {
                 Some(Heap::List)
             }
@@ -332,7 +339,7 @@ impl Facts<'_> {
             // Releasing the static value of a lambda that captures nothing
             // does nothing.
             ExprKind::Lambda { .. } => Some(Heap::Closure),
-            ExprKind::Call { callee, .. } => match &callee.kind {
+            ExprKind::Call { callee, .. } => match self.arena.expr_kind(*callee) {
                 ExprKind::Ident(sym) => {
                     if (self.returns_new_closure)(&(self.name)(*sym)) {
                         Some(Heap::Closure)
@@ -346,19 +353,50 @@ impl Facts<'_> {
                         }
                     }
                 }
-                ExprKind::MemberAccess { object, member } => (self.ty(object) == Type::Str
+                ExprKind::MemberAccess { object, member } => (self.ty(*object) == Type::Str
                     && (self.name)(*member) == "split")
                     .then_some(Heap::List),
                 _ => None,
             },
-            ExprKind::Subscript { object, index } => (matches!(self.ty(object), Type::List(_))
-                && matches!(**index, SubscriptKind::Slice { .. }))
+            ExprKind::Subscript { object, index } => (matches!(self.ty(*object), Type::List(_))
+                && matches!(self.arena.subscript(*index), SubscriptKind::Slice { .. }))
             .then_some(Heap::List),
             ExprKind::MemberAccess { object, member } => {
-                (self.ty(object).is_tensor() && (self.name)(*member) == "shape")
+                (self.ty(*object).is_tensor() && (self.name)(*member) == "shape")
                     .then_some(Heap::List)
             }
             _ => None,
+        }
+    }
+}
+
+#[inline]
+fn arena_expr_kind(arena: &AstArena, expr: ExprId) -> &ExprKind {
+    arena.expr_kind(expr)
+}
+
+pub(super) fn for_each_subscript_expr(
+    arena: &AstArena,
+    sub: SubscriptId,
+    f: &mut impl FnMut(ExprId),
+) {
+    match arena.subscript(sub) {
+        SubscriptKind::Index(e) => f(*e),
+        SubscriptKind::Slice { lower, upper, step } => {
+            if let Some(e) = lower {
+                f(*e);
+            }
+            if let Some(e) = upper {
+                f(*e);
+            }
+            if let Some(e) = step {
+                f(*e);
+            }
+        }
+        SubscriptKind::MultiDim(subs) => {
+            for &s in arena.subscript_slice(*subs) {
+                for_each_subscript_expr(arena, s, f);
+            }
         }
     }
 }
@@ -372,40 +410,41 @@ impl Facts<'_> {
 /// `or`, `and`, `if`, `match`, a pipe and a user function's call can hand back
 /// a str somebody else holds, and are not among the forms.
 pub(crate) fn makes_new_str(
-    expr: &Expr,
+    arena: &AstArena,
+    expr: ExprId,
     ty: &dyn Fn(NodeId) -> Type,
     name: &dyn Fn(Symbol) -> String,
     builtin: &dyn Fn(Symbol, &str) -> bool,
 ) -> bool {
-    let again = |value: &Expr| makes_new_str(value, ty, name, builtin);
+    let again = |value: ExprId| makes_new_str(arena, value, ty, name, builtin);
     // `str(x)` and `f"{x}"` make a str of what is not one, and hand a str back
     // as it is.
-    let converted = |value: &Expr| *ty(value.id).strip_borrow() != Type::Str || again(value);
-    match &expr.kind {
-        ExprKind::Paren(inner) => again(inner),
-        ExprKind::FString(parts) => match parts.as_slice() {
-            [FStringPart::Expr(value)] => converted(value),
-            _ => parts.len() >= 2,
+    let converted = |value: ExprId| *ty(arena.expr_id(value)).strip_borrow() != Type::Str || again(value);
+    match arena.expr_kind(expr) {
+        ExprKind::Paren(inner) => again(*inner),
+        ExprKind::FString(parts) => match arena.fstring_parts(*parts) {
+            [FStringPart::Expr(value)] => converted(*value),
+            parts => parts.len() >= 2,
         },
         // Concatenation and repetition.
         ExprKind::BinaryOp { left, op: BinOp::Add | BinOp::Mul, right } => {
-            ty(left.id) == Type::Str || ty(right.id) == Type::Str
+            ty(arena.expr_id(*left)) == Type::Str || ty(arena.expr_id(*right)) == Type::Str
         }
-        ExprKind::Call { callee, args } => match &callee.kind {
+        ExprKind::Call { callee, args } => match arena.expr_kind(*callee) {
             ExprKind::Ident(sym) if builtin(*sym, "str") => {
-                matches!(args.as_slice(), [arg] if converted(&arg.value))
+                matches!(arena.args(*args), [arg] if converted(arg.value))
             }
             ExprKind::Ident(sym) => builtin(*sym, "read_file"),
             ExprKind::MemberAccess { object, member } => {
-                ty(object.id) == Type::Str
+                ty(arena.expr_id(*object)) == Type::Str
                     && matches!(name(*member).as_str(), "upper" | "lower" | "strip" | "replace" | "join")
             }
             _ => false,
         },
         // A character or a slice is copied out.
         ExprKind::Subscript { object, index } => {
-            ty(object.id) == Type::Str
-                && matches!(**index, SubscriptKind::Index(_) | SubscriptKind::Slice { .. })
+            ty(arena.expr_id(*object)) == Type::Str
+                && matches!(arena.subscript(*index), SubscriptKind::Index(_) | SubscriptKind::Slice { .. })
         }
         _ => false,
     }
@@ -425,7 +464,7 @@ struct Binding {
 /// lowerings free tensors and rewrite statements in ways the ownership walks
 /// do not follow, so no slot, tensor list, dict value or list source is keyed
 /// on one of these names. A block reaches a container only by naming it.
-pub(crate) fn names_in_lowered_blocks(body: &[Stmt]) -> HashSet<Symbol> {
+pub(crate) fn names_in_lowered_blocks(arena: &AstArena, body: &[StmtId]) -> HashSet<Symbol> {
     #[derive(Default)]
     struct Mentions {
         names: HashSet<Symbol>,
@@ -433,27 +472,33 @@ pub(crate) fn names_in_lowered_blocks(body: &[Stmt]) -> HashSet<Symbol> {
     }
     impl Mentions {
         /// What [`walk_stmt`] does not reach of a block.
-        fn unwalked(&mut self, stmt: &Stmt) {
-            let sections = match &stmt.kind {
+        fn unwalked(&mut self, arena: &AstArena, stmt: StmtId) {
+            let sections = match arena.stmt_kind(stmt) {
                 StmtKind::TrainBlock(block) => {
-                    block.config.iter().for_each(|arg| self.visit_expr(&arg.value));
-                    &block.sections
+                    for arg in arena.args(block.config) {
+                        self.visit_expr(arena, arg.value);
+                    }
+                    block.sections
                 }
                 StmtKind::DistillBlock(block) => {
-                    let settings = block.config.iter().chain(&block.loss);
-                    settings.for_each(|arg| self.visit_expr(&arg.value));
-                    &block.sections
+                    for arg in arena.args(block.config).iter().chain(arena.args(block.loss)) {
+                        self.visit_expr(arena, arg.value);
+                    }
+                    block.sections
                 }
                 _ => return,
             };
-            for section in sections {
+            for section in arena.train_sections(sections) {
                 match section {
                     TrainSection::Step { param, .. } | TrainSection::Eval { param, .. } => {
                         self.names.insert(*param);
                     }
                     TrainSection::Callbacks(callbacks) => {
-                        let params = callbacks.iter().flat_map(|callback| &callback.params);
-                        self.names.extend(params.map(|param| param.name));
+                        for callback in arena.callbacks(*callbacks) {
+                            for param in arena.params(callback.params) {
+                                self.names.insert(param.name);
+                            }
+                        }
                     }
                     _ => {}
                 }
@@ -461,9 +506,9 @@ pub(crate) fn names_in_lowered_blocks(body: &[Stmt]) -> HashSet<Symbol> {
         }
     }
     impl Visitor for Mentions {
-        fn visit_stmt(&mut self, stmt: &Stmt) {
-            let kind = match &stmt.kind {
-                StmtKind::Decorated { stmt, .. } => &stmt.kind,
+        fn visit_stmt(&mut self, arena: &AstArena, stmt: StmtId) {
+            let kind = match arena.stmt_kind(stmt) {
+                StmtKind::Decorated { stmt, .. } => arena.stmt_kind(*stmt),
                 kind => kind,
             };
             let enters = matches!(
@@ -471,42 +516,46 @@ pub(crate) fn names_in_lowered_blocks(body: &[Stmt]) -> HashSet<Symbol> {
                 StmtKind::GradBlock(_) | StmtKind::TrainBlock(_) | StmtKind::DistillBlock(_)
             );
             self.depth += u32::from(enters);
-            self.unwalked(stmt);
-            if let StmtKind::FnDef(def) = &stmt.kind
+            self.unwalked(arena, stmt);
+            if let StmtKind::FnDef(def) = arena.stmt_kind(stmt)
                 && self.depth > 0
             {
                 self.names.insert(def.name);
-                self.names.extend(def.params.iter().map(|param| param.name));
+                for param in arena.params(def.params) {
+                    self.names.insert(param.name);
+                }
             }
-            walk_stmt(self, stmt);
+            walk_stmt(self, arena, stmt);
             self.depth -= u32::from(enters);
         }
 
-        fn visit_pattern(&mut self, pattern: &Pattern) {
+        fn visit_pattern(&mut self, arena: &AstArena, pattern: PatternId) {
             if self.depth > 0 {
-                collect_pattern_syms(pattern, &mut self.names);
+                collect_pattern_syms(arena, pattern, &mut self.names);
             }
-            walk_pattern(self, pattern);
+            walk_pattern(self, arena, pattern);
         }
 
-        fn visit_expr(&mut self, expr: &Expr) {
+        fn visit_expr(&mut self, arena: &AstArena, expr: ExprId) {
             if self.depth > 0 {
-                match &expr.kind {
+                match arena.expr_kind(expr) {
                     ExprKind::Ident(name) => {
                         self.names.insert(*name);
                     }
                     ExprKind::Lambda { params, .. } => {
-                        self.names.extend(params.iter().map(|param| param.name));
+                        for param in arena.lambda_params(*params) {
+                            self.names.insert(param.name);
+                        }
                     }
                     _ => {}
                 }
             }
-            walk_expr(self, expr);
+            walk_expr(self, arena, expr);
         }
     }
     let mut mentions = Mentions::default();
-    for stmt in body {
-        mentions.visit_stmt(stmt);
+    for &stmt in body {
+        mentions.visit_stmt(arena, stmt);
     }
     mentions.names
 }
@@ -575,12 +624,12 @@ struct Scan<'a, 'f> {
 }
 
 impl<'a, 'f> Scan<'a, 'f> {
-    fn of(body: &[Stmt], facts: &'a Facts<'f>, refused: &'a HashSet<NodeId>, counts: bool) -> Self {
+    fn of(body: &[StmtId], facts: &'a Facts<'f>, refused: &'a HashSet<NodeId>, counts: bool) -> Self {
         Self::new(body, facts, refused, counts).walk(body)
     }
 
     /// A walk of `body` that has not begun, with no function's facts.
-    fn new(body: &[Stmt], facts: &'a Facts<'f>, refused: &'a HashSet<NodeId>, counts: bool) -> Self {
+    fn new(body: &[StmtId], facts: &'a Facts<'f>, refused: &'a HashSet<NodeId>, counts: bool) -> Self {
         Scan {
             facts,
             bindings: Vec::new(),
@@ -608,14 +657,15 @@ impl<'a, 'f> Scan<'a, 'f> {
             named_callees: HashSet::new(),
             capturing: 0,
             lowered: false,
-            in_blocks: names_in_lowered_blocks(body),
+            in_blocks: names_in_lowered_blocks(facts.arena, body),
             opaque: false,
         }
     }
 
-    fn walk(mut self, body: &[Stmt]) -> Self {
-        for stmt in body {
-            self.visit_stmt(stmt);
+    fn walk(mut self, body: &[StmtId]) -> Self {
+        let arena = self.facts.arena;
+        for &stmt in body {
+            self.visit_stmt(arena, stmt);
         }
         self
     }
@@ -631,11 +681,12 @@ impl Scan<'_, '_> {
     /// Whether the statement `stmt`, binding a name to `value`, is taken as a
     /// share of another name's list. Not of a list that may hold tensors: one
     /// freed with its tensors releases them however many names share it.
-    fn takes_share(&mut self, stmt: NodeId, value: &Expr) -> bool {
+    fn takes_share(&mut self, stmt: NodeId, value: ExprId) -> bool {
+        let arena = self.facts.arena;
         let takes = self.shares
             && plain_list(&self.facts.ty(value))
             && self.capturing == 0
-            && matches!(unparen(value).kind, ExprKind::Ident(_))
+            && matches!(arena.expr_kind(unparen(arena, value)), ExprKind::Ident(_))
             && !self.refused.contains(&stmt);
         if takes {
             self.aliases.insert(stmt);
@@ -645,16 +696,17 @@ impl Scan<'_, '_> {
 
     /// What `expr` allocates: [`Facts::allocates`], or the list or dict a
     /// function makes for its caller.
-    fn allocates(&mut self, expr: &Expr) -> Option<Heap> {
+    fn allocates(&mut self, expr: ExprId) -> Option<Heap> {
         if let Some(heap) = self.facts.allocates(expr) {
             return Some(heap);
         }
-        let expr = unparen(expr);
-        let ExprKind::Call { callee, .. } = &expr.kind else {
+        let arena = self.facts.arena;
+        let expr = unparen(arena, expr);
+        let ExprKind::Call { callee, .. } = arena.expr_kind(expr) else {
             return None;
         };
         // Not `(f)(x)`, which calls the value `f` holds.
-        let ExprKind::Ident(sym) = callee.kind else {
+        let ExprKind::Ident(sym) = *arena.expr_kind(*callee) else {
             return None;
         };
         let heap = self.known(sym)?.result?;
@@ -667,7 +719,7 @@ impl Scan<'_, '_> {
 
     /// [`Self::allocates`] for a `let` or an assignment, and whether it is by
     /// what is known of a function: see [`Binding::called`].
-    fn allocates_for(&mut self, value: &Expr) -> (Option<Heap>, bool) {
+    fn allocates_for(&mut self, value: ExprId) -> (Option<Heap>, bool) {
         if let Some(heap) = self.facts.allocates(value) {
             return (Some(heap), false);
         }
@@ -677,8 +729,9 @@ impl Scan<'_, '_> {
 
     /// Whether `callee` names a function that only reads the list or dict it is
     /// given as argument `i` of `count`.
-    fn only_reads(&mut self, callee: &Expr, count: usize, i: usize) -> bool {
-        let ExprKind::Ident(sym) = callee.kind else {
+    fn only_reads(&mut self, callee: ExprId, count: usize, i: usize) -> bool {
+        let arena = self.facts.arena;
+        let ExprKind::Ident(sym) = *arena.expr_kind(callee) else {
             return false;
         };
         let reads = self.known(sym).is_some_and(|f| f.lends.len() == count && f.lends[i])
@@ -692,53 +745,56 @@ impl Scan<'_, '_> {
 
     /// The read `xs[i]` a `let` of `value` may take a reference of its own to:
     /// a plain list, out of a list.
-    fn counted_read(&self, value: &Expr) -> Option<NodeId> {
-        let value = unparen(value);
-        let ExprKind::Subscript { object, index } = &value.kind else {
+    fn counted_read(&self, value: ExprId) -> Option<NodeId> {
+        let arena = self.facts.arena;
+        let value = unparen(arena, value);
+        let ExprKind::Subscript { object, index } = arena.expr_kind(value) else {
             return None;
         };
         let counted = self.counts
             && self.capturing == 0
-            && matches!(**index, SubscriptKind::Index(_))
-            && matches!(self.facts.ty(object), Type::List(elem) if plain_list(&elem));
-        counted.then_some(value.id)
+            && matches!(arena.subscript(*index), SubscriptKind::Index(_))
+            && matches!(self.facts.ty(*object), Type::List(elem) if plain_list(&elem));
+        counted.then_some(arena.expr_id(value))
     }
 
     /// `value`, which `append` or `xs[i] = value` puts in the list `object`. A
     /// name of a plain list is only read where the list takes a reference.
-    fn store_in(&mut self, object: &Expr, value: &Expr) {
-        match unparen(value).kind {
+    fn store_in(&mut self, object: ExprId, value: ExprId) {
+        let arena = self.facts.arena;
+        match *arena.expr_kind(unparen(arena, value)) {
             ExprKind::Ident(name)
                 if self.counts
                     && self.capturing == 0
                     && matches!(self.facts.ty(object), Type::List(_))
                     && plain_list(&self.facts.ty(value)) =>
             {
-                self.stored.insert(value.id);
+                self.stored.insert(arena.expr_id(value));
                 self.stored_names.insert(name);
                 self.read(value);
             }
-            _ => self.visit_expr(value),
+            _ => self.visit_expr(arena, value),
         }
     }
 
     /// A use of `expr` that reads it and keeps nothing.
-    fn read(&mut self, expr: &Expr) {
-        match &expr.kind {
+    fn read(&mut self, expr: ExprId) {
+        let arena = self.facts.arena;
+        match *arena.expr_kind(expr) {
             ExprKind::Paren(inner) => self.read(inner),
             ExprKind::Ident(sym) => {
-                self.mention(*sym);
+                self.mention(sym);
                 if self.capturing > 0 {
-                    self.captured.insert(*sym);
+                    self.captured.insert(sym);
                 }
             }
-            _ => self.visit_expr(expr),
+            _ => self.visit_expr(arena, expr),
         }
     }
 
-    fn bind(&mut self, pattern: &Pattern) {
+    fn bind(&mut self, pattern: PatternId) {
         let mut syms = HashSet::new();
-        collect_pattern_syms(pattern, &mut syms);
+        collect_pattern_syms(self.facts.arena, pattern, &mut syms);
         self.bound.extend(syms.iter().copied());
         for &sym in &syms {
             self.site(sym);
@@ -760,12 +816,13 @@ impl Scan<'_, '_> {
 
     /// Notes a walk of `iterable` that may free its strs, and takes its name
     /// into `looping`: the caller takes it out where the loop's scope ends.
-    fn str_walk(&mut self, pattern: &Pattern, iterable: &Expr) {
-        let PatternKind::Ident(name) = pattern.kind else {
+    fn str_walk(&mut self, pattern: PatternId, iterable: ExprId) {
+        let arena = self.facts.arena;
+        let PatternKind::Ident(name) = *arena.pattern_kind(pattern) else {
             return;
         };
         if self.capturing == 0 && self.facts.walks_new_strs(iterable) {
-            self.str_walks.push((iterable.id, name));
+            self.str_walks.push((arena.expr_id(iterable), name));
             self.looping.push(name);
         }
     }
@@ -774,36 +831,38 @@ impl Scan<'_, '_> {
     /// copied out one by one, and so are a string's characters. A dict's keys
     /// are listed for the loop, which keeps nothing of the dict: they are
     /// interned. One of anything but plain values is left alone.
-    fn walk_over(&mut self, iterable: &Expr) {
+    fn walk_over(&mut self, iterable: ExprId) {
+        let arena = self.facts.arena;
         let walked = |ty: Type| match ty {
             Type::List(_) | Type::Str => true,
             Type::Dict(_, value) => plain(&value),
             _ => false,
         };
-        match &iterable.kind {
+        match *arena.expr_kind(iterable) {
             ExprKind::Ident(sym) if walked(self.facts.ty(iterable)) => {
-                self.iterated.insert(*sym);
+                self.iterated.insert(sym);
                 self.read(iterable);
             }
-            _ => self.visit_expr(iterable),
+            _ => self.visit_expr(arena, iterable),
         }
     }
 
-    fn call(&mut self, callee: &Expr, args: &[Arg]) {
-        match &callee.kind {
-            ExprKind::Ident(sym) if self.facts.calls_builtin(*sym, &["print", "len", "str", "int", "float"]) => {
-                self.named_callees.insert(*sym);
-                let is_str = self.facts.calls_builtin(*sym, &["str"]);
+    fn call(&mut self, callee: ExprId, args: &[Arg]) {
+        let arena = self.facts.arena;
+        match *arena.expr_kind(callee) {
+            ExprKind::Ident(sym) if self.facts.calls_builtin(sym, &["print", "len", "str", "int", "float"]) => {
+                self.named_callees.insert(sym);
+                let is_str = self.facts.calls_builtin(sym, &["str"]);
                 for arg in args {
-                    if is_str && self.facts.passes_through(&arg.value) {
-                        self.visit_expr(&arg.value);
+                    if is_str && self.facts.passes_through(arg.value) {
+                        self.visit_expr(arena, arg.value);
                     } else {
-                        self.read(&arg.value);
+                        self.read(arg.value);
                     }
                 }
             }
             ExprKind::MemberAccess { object, member } => {
-                let method = (self.facts.name)(*member);
+                let method = (self.facts.name)(member);
                 let (reads_object, reads_args) = match self.facts.ty(object) {
                     Type::Str => {
                         let known = matches!(
@@ -825,27 +884,27 @@ impl Scan<'_, '_> {
                 if reads_object {
                     self.read(object);
                 } else {
-                    self.visit_expr(object);
+                    self.visit_expr(arena, object);
                 }
                 let appends = matches!(method.as_str(), "append" | "push") && args.len() == 1;
                 for arg in args {
                     if reads_args {
-                        self.read(&arg.value);
+                        self.read(arg.value);
                     } else if appends {
-                        self.store_in(object, &arg.value);
+                        self.store_in(object, arg.value);
                     } else {
-                        self.visit_expr(&arg.value);
+                        self.visit_expr(arena, arg.value);
                     }
                 }
             }
             // `map` and `filter` call the function they are given and drop it.
-            ExprKind::Ident(sym) if self.facts.calls_builtin(*sym, &["map", "filter"]) => {
-                self.named_callees.insert(*sym);
+            ExprKind::Ident(sym) if self.facts.calls_builtin(sym, &["map", "filter"]) => {
+                self.named_callees.insert(sym);
                 for (i, arg) in args.iter().enumerate() {
                     if i == 0 {
-                        self.read(&arg.value);
+                        self.read(arg.value);
                     } else {
-                        self.visit_expr(&arg.value);
+                        self.visit_expr(arena, arg.value);
                     }
                 }
             }
@@ -855,18 +914,18 @@ impl Scan<'_, '_> {
             _ => {
                 self.read(callee);
                 for (i, arg) in args.iter().enumerate() {
-                    if let ExprKind::Ident(sym) = &callee.kind
-                        && matches!(self.facts.ty(&arg.value), Type::Function { .. })
-                        && (self.facts.reads_argument)(&(self.facts.name)(*sym), i)
+                    if let ExprKind::Ident(sym) = *arena.expr_kind(callee)
+                        && matches!(self.facts.ty(arg.value), Type::Function { .. })
+                        && (self.facts.reads_argument)(&(self.facts.name)(sym), i)
                     {
-                        self.named_callees.insert(*sym);
-                        self.read(&arg.value);
-                    } else if matches!(unparen(&arg.value).kind, ExprKind::Ident(_))
+                        self.named_callees.insert(sym);
+                        self.read(arg.value);
+                    } else if matches!(arena.expr_kind(unparen(arena, arg.value)), ExprKind::Ident(_))
                         && self.only_reads(callee, args.len(), i)
                     {
-                        self.read(&arg.value);
+                        self.read(arg.value);
                     } else {
-                        self.visit_expr(&arg.value);
+                        self.visit_expr(arena, arg.value);
                     }
                 }
             }
@@ -875,72 +934,73 @@ impl Scan<'_, '_> {
 }
 
 impl Visitor for Scan<'_, '_> {
-    fn visit_stmt(&mut self, stmt: &Stmt) {
-        match &stmt.kind {
+    fn visit_stmt(&mut self, arena: &AstArena, stmt: StmtId) {
+        let stmt_id = arena.stmt_id(stmt);
+        match *arena.stmt_kind(stmt) {
             StmtKind::QuantBlock(_) | StmtKind::ServeBlock(_) => self.opaque = true,
             StmtKind::GradBlock(_) => {
                 self.lowered = true;
-                walk_stmt(self, stmt);
+                walk_stmt(self, arena, stmt);
             }
             // The walk below does not reach a block's settings.
             StmtKind::TrainBlock(block) => {
                 self.lowered = true;
-                for arg in &block.config {
-                    self.visit_expr(&arg.value);
+                for arg in arena.args(block.config) {
+                    self.visit_expr(arena, arg.value);
                 }
-                walk_stmt(self, stmt);
+                walk_stmt(self, arena, stmt);
             }
             StmtKind::DistillBlock(block) => {
                 self.lowered = true;
-                for arg in block.config.iter().chain(&block.loss) {
-                    self.visit_expr(&arg.value);
+                for arg in arena.args(block.config).iter().chain(arena.args(block.loss)) {
+                    self.visit_expr(arena, arg.value);
                 }
-                walk_stmt(self, stmt);
+                walk_stmt(self, arena, stmt);
             }
             StmtKind::VarDecl { pattern, value, .. } => {
                 let mut shares = false;
-                if let PatternKind::Ident(sym) = &pattern.kind {
-                    self.bound.insert(*sym);
-                    self.site(*sym);
+                if let PatternKind::Ident(sym) = *arena.pattern_kind(pattern) {
+                    self.bound.insert(sym);
+                    self.site(sym);
                     // A `let` in a loop body is not scoped at run time: the
                     // loop around this one can walk what it bound last, and
                     // binding again would free that mid-walk.
-                    if self.capturing > 0 || self.walking.contains(sym) {
-                        self.escaped.insert(*sym);
+                    if self.capturing > 0 || self.walking.contains(&sym) {
+                        self.escaped.insert(sym);
                     }
-                    shares = value.as_ref().is_some_and(|v| self.takes_share(stmt.id, v));
-                    let read = value.as_ref().and_then(|v| self.counted_read(v));
-                    self.reads.extend(read.map(|read| (stmt.id, read)));
+                    shares = value.is_some_and(|v| self.takes_share(stmt_id, v));
+                    let read = value.and_then(|v| self.counted_read(v));
+                    self.reads.extend(read.map(|read| (stmt_id, read)));
                     let (heap, called) = match value {
                         _ if shares || read.is_some() => (Some(Heap::List), false),
                         Some(value) => self.allocates_for(value),
                         None => (None, false),
                     };
-                    let binding = Binding { stmt: stmt.id, name: *sym, is_let: true, heap, called };
+                    let binding = Binding { stmt: stmt_id, name: sym, is_let: true, heap, called };
                     self.bindings.push(binding);
                 } else {
                     self.bind(pattern);
                 }
                 match value {
                     Some(value) if shares => self.read(value),
-                    Some(value) => self.visit_expr(value),
+                    Some(value) => self.visit_expr(arena, value),
                     None => {}
                 }
             }
             StmtKind::Assign { target, op, value } => {
                 // `s += x` on a str is `s = s + x`: a new string that holds
                 // a copy of both.
-                let appends = matches!(target.kind, ExprKind::Ident(_))
-                    && *op == AssignOp::AddAssign
+                let appends = matches!(arena.expr_kind(target), ExprKind::Ident(_))
+                    && op == AssignOp::AddAssign
                     && self.capturing == 0
                     && self.facts.ty(target) == Type::Str;
-                let shares = matches!(target.kind, ExprKind::Ident(_))
-                    && *op == AssignOp::Assign
-                    && self.takes_share(stmt.id, value);
-                if let ExprKind::Ident(sym) = &target.kind {
-                    self.site(*sym);
-                    if !appends && (*op != AssignOp::Assign || self.capturing > 0) {
-                        self.escaped.insert(*sym);
+                let shares = matches!(arena.expr_kind(target), ExprKind::Ident(_))
+                    && op == AssignOp::Assign
+                    && self.takes_share(stmt_id, value);
+                if let ExprKind::Ident(sym) = *arena.expr_kind(target) {
+                    self.site(sym);
+                    if !appends && (op != AssignOp::Assign || self.capturing > 0) {
+                        self.escaped.insert(sym);
                     }
                     let (heap, called) = if appends {
                         (Some(Heap::Str), false)
@@ -949,109 +1009,114 @@ impl Visitor for Scan<'_, '_> {
                     } else {
                         self.allocates_for(value)
                     };
-                    let binding = Binding { stmt: stmt.id, name: *sym, is_let: false, heap, called };
+                    let binding = Binding { stmt: stmt_id, name: sym, is_let: false, heap, called };
                     self.bindings.push(binding);
                 } else {
                     // `xs[i] = v` and `p.a = v` read the object.
-                    self.visit_expr(target);
+                    self.visit_expr(arena, target);
                 }
-                match &target.kind {
+                match *arena.expr_kind(target) {
                     ExprKind::Subscript { object, index }
-                        if *op == AssignOp::Assign
-                            && matches!(**index, SubscriptKind::Index(_)) =>
+                        if op == AssignOp::Assign
+                            && matches!(arena.subscript(index), SubscriptKind::Index(_)) =>
                     {
                         self.store_in(object, value);
                     }
                     _ if appends || shares => self.read(value),
-                    _ => self.visit_expr(value),
+                    _ => self.visit_expr(arena, value),
                 }
             }
             StmtKind::For { pattern, iterable, body } => {
                 self.bind(pattern);
                 self.walk_over(iterable);
                 let (outside, looping) = (self.walking.len(), self.looping.len());
-                if let ExprKind::Ident(sym) = iterable.kind {
+                if let ExprKind::Ident(sym) = *arena.expr_kind(iterable) {
                     self.walking.push(sym);
                 }
                 self.str_walk(pattern, iterable);
-                self.visit_block(body);
+                self.visit_block(arena, &body);
                 self.walking.truncate(outside);
                 self.looping.truncate(looping);
             }
             StmtKind::Return(Some(value))
-                if self.capturing == 0 && matches!(unparen(value).kind, ExprKind::Ident(_)) =>
+                if self.capturing == 0
+                    && matches!(arena.expr_kind(unparen(arena, value)), ExprKind::Ident(_)) =>
             {
-                if let ExprKind::Ident(sym) = unparen(value).kind {
+                if let ExprKind::Ident(sym) = *arena.expr_kind(unparen(arena, value)) {
                     self.returned.insert(sym);
                 }
             }
             StmtKind::WhileLet { pattern, .. } => {
                 self.bind(pattern);
-                walk_stmt(self, stmt);
+                walk_stmt(self, arena, stmt);
             }
             StmtKind::Match { arms, .. } => {
-                for arm in arms {
-                    self.bind(&arm.pattern);
+                for arm in arena.match_arms(arms) {
+                    self.bind(arm.pattern);
                 }
-                walk_stmt(self, stmt);
+                walk_stmt(self, arena, stmt);
             }
             StmtKind::FnDef(def) => {
                 self.bound.insert(def.name);
-                self.bound.extend(def.params.iter().map(|p| p.name));
+                for param in arena.params(def.params) {
+                    self.bound.insert(param.name);
+                }
                 self.site(def.name);
-                def.params.iter().for_each(|p| self.site(p.name));
+                for param in arena.params(def.params) {
+                    self.site(param.name);
+                }
                 self.capturing += 1;
-                walk_stmt(self, stmt);
+                walk_stmt(self, arena, stmt);
                 self.capturing -= 1;
             }
-            _ => walk_stmt(self, stmt),
+            _ => walk_stmt(self, arena, stmt),
         }
     }
 
-    fn visit_pattern(&mut self, pattern: &Pattern) {
+    fn visit_pattern(&mut self, _arena: &AstArena, pattern: PatternId) {
         self.bind(pattern);
     }
 
-    fn visit_expr(&mut self, expr: &Expr) {
-        match &expr.kind {
+    fn visit_expr(&mut self, arena: &AstArena, expr: ExprId) {
+        match *arena.expr_kind(expr) {
             // A use none of the arms below claimed.
             ExprKind::Ident(sym) => {
-                self.mention(*sym);
-                self.escaped.insert(*sym);
-                self.kept.insert(*sym);
+                self.mention(sym);
+                self.escaped.insert(sym);
+                self.kept.insert(sym);
             }
             ExprKind::Lambda { params, .. } => {
-                self.bound.extend(params.iter().map(|p| p.name));
-                params.iter().for_each(|p| self.site(p.name));
+                for param in arena.lambda_params(params) {
+                    self.bound.insert(param.name);
+                    self.site(param.name);
+                }
                 self.capturing += 1;
-                walk_expr(self, expr);
+                walk_expr(self, arena, expr);
                 self.capturing -= 1;
             }
             ExprKind::BlockExpr(_) => {
                 self.capturing += 1;
-                walk_expr(self, expr);
+                walk_expr(self, arena, expr);
                 self.capturing -= 1;
             }
             // An element, a field or a slice is copied out of its holder.
             ExprKind::Subscript { object, index } => {
                 self.read(object);
-                for part in index.exprs() {
-                    self.read(part);
-                }
+                for_each_subscript_expr(arena, index, &mut |part| self.read(part));
             }
             ExprKind::MemberAccess { object, .. } => self.read(object),
             // `x |> f` calls `f`.
-            ExprKind::Pipe { left, right } if matches!(right.kind, ExprKind::Ident(_)) => {
-                self.visit_expr(left);
+            ExprKind::Pipe { left, right } if matches!(arena.expr_kind(right), ExprKind::Ident(_)) => {
+                self.visit_expr(arena, left);
                 self.read(right);
             }
             // `x |> f(y)` passes `f` the left side first, so no argument is at
             // the parameter its place says: nothing known of a function is
             // used there.
             ExprKind::Pipe { left, right } => {
-                self.visit_expr(left);
+                self.visit_expr(arena, left);
                 let calls = self.calls.take();
-                self.visit_expr(right);
+                self.visit_expr(arena, right);
                 self.calls = calls;
             }
             // Not `and` / `or`, which can hand an operand back.
@@ -1073,59 +1138,61 @@ impl Visitor for Scan<'_, '_> {
                 self.read(right);
             }
             ExprKind::FString(parts) => {
-                for part in parts {
+                let parts_slice = arena.fstring_parts(parts);
+                let len = parts_slice.len();
+                for &part in parts_slice {
                     if let FStringPart::Expr(value) = part {
-                        if parts.len() >= 2 || !self.facts.passes_through(value) {
+                        if len >= 2 || !self.facts.passes_through(value) {
                             self.read(value);
                         } else {
-                            self.visit_expr(value);
+                            self.visit_expr(arena, value);
                         }
                     }
                 }
             }
             ExprKind::ListComp { element, generators } => {
                 let looping = self.looping.len();
-                for generator in generators {
-                    self.walk_over(&generator.iterable);
-                    self.bind(&generator.pattern);
-                    self.str_walk(&generator.pattern, &generator.iterable);
-                    for condition in &generator.conditions {
-                        self.visit_expr(condition);
+                for generator in arena.comp_gens(generators) {
+                    self.walk_over(generator.iterable);
+                    self.bind(generator.pattern);
+                    self.str_walk(generator.pattern, generator.iterable);
+                    for &condition in arena.exprs(generator.conditions) {
+                        self.visit_expr(arena, condition);
                     }
                 }
-                self.visit_expr(element);
+                self.visit_expr(arena, element);
                 self.looping.truncate(looping);
             }
             ExprKind::Call { callee, args } => {
-                if let ExprKind::Ident(sym) = &callee.kind
+                if let ExprKind::Ident(sym) = *arena.expr_kind(callee)
                     && matches!(self.facts.allocates(expr), Some(Heap::Struct | Heap::Closure))
                 {
-                    self.named_callees.insert(*sym);
+                    self.named_callees.insert(sym);
                 }
-                self.call(callee, args);
+                self.call(callee, arena.args(args));
             }
-            _ => walk_expr(self, expr),
+            _ => walk_expr(self, arena, expr),
         }
     }
 }
 
 /// The ways out of a body: its `return`s and its end.
-fn exits(body: &[Stmt]) -> usize {
+fn exits(arena: &AstArena, body: &[StmtId]) -> usize {
     struct Returns(usize);
     impl Visitor for Returns {
-        fn visit_stmt(&mut self, stmt: &Stmt) {
-            match stmt.kind {
+        fn visit_stmt(&mut self, arena: &AstArena, stmt: StmtId) {
+            match arena.stmt_kind(stmt) {
                 // Its returns are its own.
                 StmtKind::FnDef(_) => return,
                 StmtKind::Return(_) => self.0 += 1,
                 _ => {}
             }
-            walk_stmt(self, stmt);
+            walk_stmt(self, arena, stmt);
         }
     }
     let mut returns = Returns(1);
-    for stmt in body {
-        returns.visit_stmt(stmt);
+    for &stmt in body {
+        returns.visit_stmt(arena, stmt);
     }
     returns.0
 }
@@ -1140,7 +1207,7 @@ const MOST_FREES: usize = 10_000;
 /// `counts`: whether lists and names take references of their own to lists,
 /// and what is known of functions (`calls`) is used.
 fn plan(
-    body: &[Stmt],
+    body: &[StmtId],
     params: &HashSet<Symbol>,
     facts: &Facts,
     calls: &CallFacts,
@@ -1152,7 +1219,7 @@ fn plan(
     // plan until every share has a slot.
     let mut refused = HashSet::new();
     let mut withheld: HashSet<Symbol> = HashSet::new();
-    let (mut calls, exits) = (Some(calls), exits(body));
+    let (mut calls, exits) = (Some(calls), exits(facts.arena, body));
     loop {
         let mut scan = Scan::new(body, facts, &refused, counts);
         scan.calls = calls.filter(|_| counts);
@@ -1195,7 +1262,7 @@ fn plan(
 
 fn slots_for(
     scan: &Scan,
-    body: &[Stmt],
+    body: &[StmtId],
     params: &HashSet<Symbol>,
     facts: &Facts,
     release_tensors: bool,
@@ -1347,7 +1414,7 @@ impl Compiler<'_> {
         &mut self,
         builder: &mut FunctionBuilder,
         state: &mut FuncState,
-        body: &[Stmt],
+        body: &[StmtId],
     ) {
         // The same walk over the body, for tensors. Under linear types a
         // binding moves its tensor instead.
@@ -1390,6 +1457,7 @@ impl Compiler<'_> {
 
     fn with_facts<R>(&self, ask: impl FnOnce(&Facts) -> R) -> R {
         ask(&Facts {
+            arena: &self.arena,
             node_type: &|id| self.node_type(id).clone(),
             name: &|sym| self.resolve_sym(sym).to_string(),
             is_user_function: &|name| self.registry.functions.contains_key(name),
@@ -1400,7 +1468,7 @@ impl Compiler<'_> {
                 self.escape.param_only_reads(name, i) && self.library_reads(name, i)
             },
             is_plain_function: &|name| self.plain_functions.contains(name),
-            new_value: &|expr, rests| self.with_values(|values| values.is_new(expr, rests)),
+            new_value: &|arena, expr, rests| self.with_values(|values| values.is_new(arena, expr, rests)),
             new_returns: &self.new_returns,
         })
     }
@@ -1409,10 +1477,10 @@ impl Compiler<'_> {
     /// to, or `None` when one does not whatever they do.
     pub(crate) fn new_return_needs(&self, def: &nsl_ast::decl::FnDef) -> Option<Vec<String>> {
         self.with_facts(|facts| {
-            // A `train`, `grad` or `quant` block frees and rewrites in ways the
+            // A `train`, `grad` or `distill` block frees and rewrites in ways the
             // walk does not follow.
             let refused = HashSet::new();
-            let scan = Scan::of(&def.body.stmts, facts, &refused, false);
+            let scan = Scan::of(self.arena.stmts(def.body.stmts), facts, &refused, false);
             if scan.lowered || scan.opaque {
                 return None;
             }
@@ -1427,7 +1495,7 @@ impl Compiler<'_> {
     ) -> Option<Vec<Option<Vec<String>>>> {
         self.with_facts(|facts| {
             let refused = HashSet::new();
-            let scan = Scan::of(&def.body.stmts, facts, &refused, false);
+            let scan = Scan::of(self.arena.stmts(def.body.stmts), facts, &refused, false);
             if scan.lowered || scan.opaque {
                 return None;
             }
@@ -1437,9 +1505,9 @@ impl Compiler<'_> {
 
     /// Whether the value of `expr` is a tensor the statement made and alone
     /// holds.
-    pub(crate) fn is_new_tensor(&self, expr: &Expr) -> bool {
+    pub(crate) fn is_new_tensor(&self, expr: ExprId) -> bool {
         let mut rests = Rests::default();
-        self.with_values(|values| values.is_new(expr, &mut rests))
+        self.with_values(|values| values.is_new(&self.arena, expr, &mut rests))
             && rests.functions.iter().all(|f| self.new_returns.contains(f))
     }
 
@@ -1449,9 +1517,10 @@ impl Compiler<'_> {
         &mut self,
         builder: &mut FunctionBuilder,
         state: &mut FuncState,
-        stmt: &Stmt,
+        stmt: StmtId,
     ) -> Result<(), CodegenError> {
-        let Some(store) = state.owned.plan.stores.get(&stmt.id).copied() else {
+        let stmt_id = self.arena.stmt_id(stmt);
+        let Some(store) = state.owned.plan.stores.get(&stmt_id).copied() else {
             return Ok(());
         };
         if state.current_block.is_some_and(|b| crate::types::is_block_filled(builder, b)) {
@@ -1463,7 +1532,7 @@ impl Compiler<'_> {
         // The value is another name's: the slot takes a share of its own,
         // before what it held goes, which may be the same list. (A tuple is
         // a list, counted the same way.)
-        if state.owned.plan.shares.contains(&stmt.id) {
+        if state.owned.plan.shares.contains(&stmt_id) {
             let value = builder.use_var(var);
             self.compile_call_by_name(builder, "nsl_tuple_retain", &[value])?;
         }
@@ -1490,10 +1559,10 @@ impl Compiler<'_> {
         &mut self,
         builder: &mut FunctionBuilder,
         state: &FuncState,
-        returned: Option<&Expr>,
+        returned: Option<ExprId>,
     ) -> Result<(), CodegenError> {
         self.release_tuple_slots(builder, state)?;
-        let moved = returned.and_then(|value| match unparen(value).kind {
+        let moved = returned.and_then(|value| match *self.arena.expr_kind(unparen(&self.arena, value)) {
             ExprKind::Ident(name) => Some(name),
             _ => None,
         });
@@ -1526,19 +1595,19 @@ mod tests {
             .collect();
         assert!(errors.is_empty(), "{errors:?}\n{src}");
         let options = crate::CompileOptions::default();
-        let mut compiler = Compiler::new(&interner, &analysis.type_map, &options).unwrap();
+        let mut compiler = Compiler::new(&parsed.module.arena, &interner, &analysis.type_map, &options).unwrap();
         compiler.declare_runtime_functions().unwrap();
-        compiler.collect_module_consts(&parsed.module.stmts).unwrap();
-        compiler.declare_user_functions(&parsed.module.stmts).unwrap();
-        compiler.build_escape_analysis(&parsed.module.stmts);
-        let def = parsed.module.stmts.iter().find_map(|stmt| match &stmt.kind {
-            StmtKind::FnDef(def) if compiler.resolve_sym(def.name) == "f" => Some(def),
+        compiler.collect_module_consts(parsed.module.stmts()).unwrap();
+        compiler.declare_user_functions(parsed.module.stmts()).unwrap();
+        compiler.build_escape_analysis(parsed.module.stmts());
+        let def = parsed.module.stmts().iter().find_map(|&stmt| match parsed.module.arena.stmt_kind(stmt) {
+            StmtKind::FnDef(def) if compiler.resolve_sym(def.name) == "f" => Some(*def),
             _ => None,
         });
         let def = def.expect("a function f");
-        let params = def.params.iter().map(|p| p.name).collect();
+        let params = parsed.module.arena.params(def.params).iter().map(|p| p.name).collect();
         let found = compiler.with_facts(|facts| {
-            plan(&def.body.stmts, &params, facts, &compiler.call_facts, true, true)
+            plan(parsed.module.arena.stmts(def.body.stmts), &params, facts, &compiler.call_facts, true, true)
         });
         let mut names: Vec<_> = found.str_walks.into_iter().collect();
         names.sort_by_key(|(id, _)| id.0);

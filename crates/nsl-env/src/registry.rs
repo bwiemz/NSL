@@ -240,6 +240,15 @@ pub static REGISTRY: &[EnvVar] = &[
         "Prints the CCR adjoint last-use free count and the number of weight-gradient fusion chains kept contiguous."
     ),
     var!(
+        "NSL_CCR_SAVE_NORMS",
+        Bool,
+        "0 disables; anything else or unset = on",
+        "on",
+        Perf,
+        Compile,
+        "Kill switch for saving post-norm activations across selective CCR under bf16 activation storage (0 recomputes norms in backward)."
+    ),
+    var!(
         "NSL_CCR_SEGMENT_FREE",
         Bool,
         "0 disables; anything else or unset = on",
@@ -807,6 +816,15 @@ pub static REGISTRY: &[EnvVar] = &[
         "Kill switch for the bit-exact gate-gradient peephole (Mul, reduce_to_shape, silu_backward); only the unfused graph (NSL_FUSE_SWIGLU=0) has that pair."
     ),
     var!(
+        "NSL_FUSE_WGRAD_ACCUM",
+        Bool,
+        "0 disables; anything else or unset = on",
+        "on",
+        Perf,
+        Compile,
+        "Kill switch for auto-enabling fused weight-gradient accumulation under bf16 activation storage."
+    ),
+    var!(
         "NSL_GATHER_DIM_GPU",
         Bool,
         "0 disables; anything else on",
@@ -859,6 +877,15 @@ pub static REGISTRY: &[EnvVar] = &[
         Diagnostic,
         Runtime,
         "Print a GPU memory report (epilog frees, live allocator blocks, driver stats) to stderr at process exit."
+    ),
+    var!(
+        "NSL_GPU_SINGLE_STEP_FASE",
+        Bool,
+        "0 disables; anything else or unset = on",
+        "on",
+        Perf,
+        Compile,
+        "Kill switch for single-step GPU Deferred FASE promotion under grad_accumulation=1 and bf16 activation storage."
     ),
     var!(
         "NSL_GPU_SMOKE",

@@ -1,6 +1,7 @@
 //! M40: Reverse-mode AD rules — maps each primal operation to its adjoint computation.
 
 use crate::csha_apply::FusionMark;
+#[cfg(feature = "experimental-csha")]
 use crate::flash_attention_v2::smem_layout::{self, Direction};
 use crate::wengert::{ConvGradKind, NormEps, PrimalOp, VarId, WengertOp};
 
@@ -45,6 +46,15 @@ pub enum CshaDispatchDecision {
 /// verify the spec §5.4 reverse-walk invariant via debug_assert — i.e.
 /// the FIRST claimed op the walk hits must be the chain's output op.
 pub fn csha_dispatch_for_op(mark: &FusionMark, op_idx: u32) -> CshaDispatchDecision {
+    #[cfg(not(feature = "experimental-csha"))]
+    {
+        let _ = (mark, op_idx);
+        CshaDispatchDecision::Fallback {
+            diagnostic: "CSHA disabled (missing experimental-csha feature)".to_string(),
+        }
+    }
+    #[cfg(feature = "experimental-csha")]
+    {
     let _ = op_idx; // reserved for spec §5.4 reverse-walk invariant check
 
     if mark.backward_emitted.get() {
@@ -76,6 +86,7 @@ pub fn csha_dispatch_for_op(mark: &FusionMark, op_idx: u32) -> CshaDispatchDecis
                 mark.layer
             ),
         },
+    }
     }
 }
 
@@ -2477,6 +2488,7 @@ mod tests {
 
     // ── T5.2 CSHA fused-backward dispatcher tests ─────────────────────────
 
+    #[cfg(feature = "experimental-csha")]
     fn mark_with_cfg(cfg: Option<crate::flash_attention::FlashAttentionConfig>) -> FusionMark {
         FusionMark {
             layer: "blocks.0".into(),
@@ -2489,6 +2501,7 @@ mod tests {
         }
     }
 
+    #[cfg(feature = "experimental-csha")]
     fn base_cfg_fused_backward(
         block_q: i64, block_kv: i64, head_dim: i64, heads: u32, d_model: u32,
     ) -> crate::flash_attention::FlashAttentionConfig {
@@ -2509,6 +2522,7 @@ mod tests {
         }
     }
 
+    #[cfg(feature = "experimental-csha")]
     #[test]
     fn ad_dispatcher_emits_fused_backward_on_claimed_chain_output_op() {
         let mark = mark_with_cfg(Some(base_cfg_fused_backward(32, 32, 32, 4, 32)));
@@ -2528,6 +2542,7 @@ mod tests {
         }
     }
 
+    #[cfg(feature = "experimental-csha")]
     #[test]
     fn ad_dispatcher_falls_back_on_validator_reject_with_diagnostic() {
         // (64,64,64,8,64) exceeds the backward SMEM budget (T2.1 test).
@@ -2562,6 +2577,7 @@ mod tests {
         );
     }
 
+    #[cfg(feature = "experimental-csha")]
     #[test]
     fn ad_dispatcher_falls_back_when_mark_has_no_config() {
         // Pre-Tier-C plans create FusionMark with config=None. Dispatcher
@@ -2578,6 +2594,7 @@ mod tests {
         }
     }
 
+    #[cfg(feature = "experimental-csha")]
     #[test]
     fn ad_dispatcher_is_idempotent_under_repeated_calls() {
         let mark = mark_with_cfg(Some(base_cfg_fused_backward(32, 32, 32, 4, 32)));

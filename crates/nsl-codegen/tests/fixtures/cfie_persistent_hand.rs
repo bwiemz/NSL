@@ -231,7 +231,7 @@ pub fn emit(cfg: &DecodeBlockConfig) -> (String, DecodeBlockMeta) {
     )
     .unwrap();
     writeln!(w, "//").unwrap();
-    writeln!(w, ".version {}", crate::gpu_specs::ptx_isa_for_sm(cfg.sm_version)).unwrap();
+    writeln!(w, ".version {}", super::gpu_specs::ptx_isa_for_sm(cfg.sm_version)).unwrap();
     writeln!(w, ".target sm_{}", cfg.sm_version).unwrap();
     writeln!(w, ".address_size 64").unwrap();
     writeln!(w).unwrap();
@@ -547,7 +547,7 @@ pub fn emit(cfg: &DecodeBlockConfig) -> (String, DecodeBlockMeta) {
     writeln!(
         w,
         "    // same algorithm as {}); seq_len = pos+1",
-        crate::cfie_decode_attention::KERNEL_NAME
+        super::cfie_decode_attention::KERNEL_NAME
     )
     .unwrap();
     writeln!(w, "    mov.u32 %r_hh, 0;").unwrap();

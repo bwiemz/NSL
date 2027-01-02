@@ -10,15 +10,56 @@ use std::ffi::c_void;
 use std::sync::atomic::{AtomicU64, Ordering};
 
 use nsl_kir::kernels::fp8_quant::{
-    self, FP8_THREADS, Fp8Format, absmax_kernel_name, quant_cols_t_kernel_name,
-    quant_rows_kernel_name,
+    self, ABSMAX_V8_BF16_KERNEL, ABSMAX_V8_F32_KERNEL, AMAX_TO_SCALE_KERNEL, FP8_THREADS, Fp8Format,
+    absmax_kernel_name, absmax_v4_kernel_name, quant_both_64x64_bf16_kernel_name,
+    quant_both_64x64_f32_kernel_name, quant_both_tiled_kernel_name,
+    quant_cols_t_128x32_bf16_v4_kernel_name, quant_cols_t_128x32_kernel_name,
+    quant_cols_t_64x64_bf16_kernel_name, quant_cols_t_kernel_name,
+    quant_cols_t_tiled_kernel_name, quant_rows_kernel_name, quant_rows_v4_kernel_name,
 };
 use nsl_kir::kernels::storage::Storage;
 
 use super::bf16_cast_cache::{self, MxOrient};
 use super::lt_matmul_quant::{Fp8OperandTy, Fp8ScaleMode, matmul_fp8};
-use super::quant_kernels::{get_or_load, launch_2d};
+use super::quant_kernels::{get_or_load, launch_2d, launch_2d_block};
 use crate::tensor::{DTYPE_BF16, DTYPE_F32, NslTensor};
+
+#[derive(Default)]
+struct Fp8DeviceScratch {
+    d_amax: u64,
+}
+
+impl Drop for Fp8DeviceScratch {
+    fn drop(&mut self) {
+        if self.d_amax != 0 {
+            super::inner::free_managed(self.d_amax as *mut c_void);
+            self.d_amax = 0;
+        }
+    }
+}
+
+fn amax_scratch_ptr() -> u64 {
+    let existing = super::context::current().with_cache(|s: &mut Fp8DeviceScratch| s.d_amax);
+    if existing != 0 {
+        return existing;
+    }
+    let p = super::inner::alloc_managed(4);
+    super::inner::memset_d8(p, 4);
+    let installed = super::context::current().with_cache(|s: &mut Fp8DeviceScratch| {
+        if s.d_amax == 0 {
+            s.d_amax = p as u64;
+            true
+        } else {
+            false
+        }
+    });
+    if installed {
+        p as u64
+    } else {
+        super::inner::free_managed(p);
+        super::context::current().with_cache(|s: &mut Fp8DeviceScratch| s.d_amax)
+    }
+}
 
 static FP8_ISSUED: AtomicU64 = AtomicU64::new(0);
 static FP8_DECLINED: AtomicU64 = AtomicU64::new(0);
@@ -56,31 +97,68 @@ fn check_sm_or_die() -> Option<u32> {
     None
 }
 
-fn device_absmax(d_src: u64, n: u32, st: Storage) -> Option<f32> {
-    let func = get_or_load(absmax_kernel_name(st), || fp8_quant::emit_absmax_ptx(st))?;
-    let d_out = super::inner::alloc_managed(4);
-    let zero: u32 = 0;
-    super::inner::memcpy_htod(d_out, &zero as *const u32 as *const c_void, 4);
+fn launch_amax_to_scale(d_amax: u64, d_scale: u64, fmt: Fp8Format) -> bool {
+    let Some(scale_fn) = get_or_load(AMAX_TO_SCALE_KERNEL, fp8_quant::emit_amax_to_scale_ptx)
+    else {
+        return false;
+    };
+    let mut sc_amax = d_amax;
+    let mut sc_out = d_scale;
+    let mut mf = fmt.max_finite();
+    let mut args_sc = [
+        &mut sc_amax as *mut u64 as *mut c_void,
+        &mut sc_out as *mut u64 as *mut c_void,
+        &mut mf as *mut f32 as *mut c_void,
+    ];
+    launch_2d(scale_fn, 1, 1, 1, &mut args_sc)
+}
+
+fn compute_scale(d_src: u64, st: Storage, r: usize, c: usize, fmt: Fp8Format, d_scale: u64) -> bool {
+    let n = (r * c) as u32;
+    let vec8_bf16_ok = st == Storage::Bf16 && (r * c).is_multiple_of(8) && d_src.is_multiple_of(16);
+    let vec8_f32_ok = st == Storage::F32 && (r * c).is_multiple_of(8) && d_src.is_multiple_of(16);
+    let vec4_ok = (r * c).is_multiple_of(4) && d_src.is_multiple_of(16);
+    let (absmax_fn, grid_abs) = if vec8_bf16_ok {
+        let Some(f) = get_or_load(ABSMAX_V8_BF16_KERNEL, fp8_quant::emit_absmax_v8_bf16_ptx) else {
+            return false;
+        };
+        (f, (n / 8).div_ceil(FP8_THREADS).min(492))
+    } else if vec8_f32_ok {
+        let Some(f) = get_or_load(ABSMAX_V8_F32_KERNEL, fp8_quant::emit_absmax_v8_f32_ptx) else {
+            return false;
+        };
+        (f, (n / 8).div_ceil(FP8_THREADS).min(492))
+    } else if vec4_ok {
+        let Some(f) = get_or_load(absmax_v4_kernel_name(st), || {
+            fp8_quant::emit_absmax_v4_ptx(st)
+        }) else {
+            return false;
+        };
+        (f, (n / 4).div_ceil(FP8_THREADS).min(384))
+    } else {
+        let Some(f) = get_or_load(absmax_kernel_name(st), || fp8_quant::emit_absmax_ptx(st)) else {
+            return false;
+        };
+        (f, n.div_ceil(FP8_THREADS).min(256))
+    };
+    let d_amax = amax_scratch_ptr();
     let mut src_arg = d_src;
     let mut n_arg = n;
-    let mut out_arg = d_out as u64;
-    let mut args = [
+    let mut amax_arg = d_amax;
+    let mut args_abs = [
         &mut src_arg as *mut u64 as *mut c_void,
         &mut n_arg as *mut u32 as *mut c_void,
-        &mut out_arg as *mut u64 as *mut c_void,
+        &mut amax_arg as *mut u64 as *mut c_void,
     ];
-    let grid = n.div_ceil(FP8_THREADS).min(1024);
-    let ok = launch_2d(func, grid, 1, FP8_THREADS, &mut args);
-    let mut bits: u32 = 0;
-    if ok {
-        super::inner::memcpy_dtoh(&mut bits as *mut u32 as *mut c_void, d_out, 4);
+    if !launch_2d(absmax_fn, grid_abs, 1, FP8_THREADS, &mut args_abs) {
+        return false;
     }
-    super::inner::free_managed(d_out);
-    ok.then(|| f32::from_bits(bits))
+
+    launch_amax_to_scale(d_amax, d_scale, fmt)
 }
 
 #[allow(clippy::too_many_arguments)]
-fn quantize_into(
+fn quant_only(
     d_src: u64,
     st: Storage,
     r: usize,
@@ -90,30 +168,6 @@ fn quantize_into(
     d_out_q: u64,
     d_scale: u64,
 ) -> bool {
-    let Some(amax) = device_absmax(d_src, (r * c) as u32, st) else {
-        return false;
-    };
-    let scale = if amax > 0.0 { amax / fmt.max_finite() } else { 1.0 };
-    super::inner::memcpy_htod(d_scale as *mut c_void, &scale as *const f32 as *const c_void, 4);
-
-    let (func, total_quads) = match orient {
-        MxOrient::Rows => {
-            let Some(f) = get_or_load(quant_rows_kernel_name(fmt, st), || {
-                fp8_quant::emit_quant_rows_ptx(fmt, st)
-            }) else {
-                return false;
-            };
-            (f, (r * (c / 4)) as u32)
-        }
-        MxOrient::ColsT => {
-            let Some(f) = get_or_load(quant_cols_t_kernel_name(fmt, st), || {
-                fp8_quant::emit_quant_cols_t_ptx(fmt, st)
-            }) else {
-                return false;
-            };
-            (f, (c * (r / 4)) as u32)
-        }
-    };
     let mut s_arg = d_src;
     let mut q_arg = d_out_q;
     let mut sc_arg = d_scale;
@@ -128,7 +182,161 @@ fn quantize_into(
         &mut c_u as *mut u32 as *mut c_void,
         &mut rw as *mut u32 as *mut c_void,
     ];
-    launch_2d(func, total_quads.div_ceil(FP8_THREADS), 1, FP8_THREADS, &mut args)
+    match orient {
+        MxOrient::Rows => {
+            let f = if c.is_multiple_of(4) && d_src.is_multiple_of(16) {
+                rw = 2;
+                get_or_load(quant_rows_v4_kernel_name(fmt, st), || {
+                    fp8_quant::emit_quant_rows_v4_ptx(fmt, st)
+                })
+            } else {
+                get_or_load(quant_rows_kernel_name(fmt, st), || {
+                    fp8_quant::emit_quant_rows_ptx(fmt, st)
+                })
+            };
+            args[5] = &mut rw as *mut u32 as *mut c_void;
+            let Some(f) = f else {
+                return false;
+            };
+            let total_quads = (r * (c / 4)) as u32;
+            launch_2d(f, total_quads.div_ceil(FP8_THREADS), 1, FP8_THREADS, &mut args)
+        }
+        MxOrient::ColsT => {
+            if st == Storage::Bf16
+                && r.is_multiple_of(128)
+                && c.is_multiple_of(32)
+                && d_src.is_multiple_of(16)
+            {
+                rw = 2;
+                args[5] = &mut rw as *mut u32 as *mut c_void;
+                let Some(f) = get_or_load(quant_cols_t_128x32_bf16_v4_kernel_name(fmt), || {
+                    fp8_quant::emit_quant_cols_t_128x32_bf16_v4_ptx(fmt)
+                }) else {
+                    return false;
+                };
+                launch_2d_block(f, (c / 32) as u32, (r / 128) as u32, 32, 8, &mut args)
+            } else if st == Storage::Bf16
+                && r.is_multiple_of(64)
+                && c.is_multiple_of(64)
+                && d_src.is_multiple_of(16)
+            {
+                rw = 2;
+                args[5] = &mut rw as *mut u32 as *mut c_void;
+                let Some(f) = get_or_load(quant_cols_t_64x64_bf16_kernel_name(fmt), || {
+                    fp8_quant::emit_quant_cols_t_64x64_bf16_ptx(fmt)
+                }) else {
+                    return false;
+                };
+                launch_2d_block(f, (c / 64) as u32, (r / 64) as u32, 32, 8, &mut args)
+            } else if r.is_multiple_of(128) && c.is_multiple_of(32) {
+                rw = 2;
+                args[5] = &mut rw as *mut u32 as *mut c_void;
+                let Some(f) = get_or_load(quant_cols_t_128x32_kernel_name(fmt, st), || {
+                    fp8_quant::emit_quant_cols_t_128x32_ptx(fmt, st)
+                }) else {
+                    return false;
+                };
+                launch_2d_block(f, (c / 32) as u32, (r / 128) as u32, 32, 8, &mut args)
+            } else if r.is_multiple_of(32) && c.is_multiple_of(32) {
+                rw = 2;
+                args[5] = &mut rw as *mut u32 as *mut c_void;
+                let Some(f) = get_or_load(quant_cols_t_tiled_kernel_name(fmt, st), || {
+                    fp8_quant::emit_quant_cols_t_tiled_ptx(fmt, st)
+                }) else {
+                    return false;
+                };
+                launch_2d_block(f, (c / 32) as u32, (r / 32) as u32, 32, 8, &mut args)
+            } else {
+                let Some(f) = get_or_load(quant_cols_t_kernel_name(fmt, st), || {
+                    fp8_quant::emit_quant_cols_t_ptx(fmt, st)
+                }) else {
+                    return false;
+                };
+                let total_quads = (c * (r / 4)) as u32;
+                launch_2d(f, total_quads.div_ceil(FP8_THREADS), 1, FP8_THREADS, &mut args)
+            }
+        }
+    }
+}
+
+#[allow(clippy::too_many_arguments)]
+fn quantize_into(
+    d_src: u64,
+    st: Storage,
+    r: usize,
+    c: usize,
+    orient: MxOrient,
+    fmt: Fp8Format,
+    d_out_q: u64,
+    d_scale: u64,
+) -> bool {
+    compute_scale(d_src, st, r, c, fmt, d_scale)
+        && quant_only(d_src, st, r, c, orient, fmt, d_out_q, d_scale)
+}
+
+#[allow(clippy::too_many_arguments)]
+fn quantize_both(
+    d_src: u64,
+    st: Storage,
+    r: usize,
+    c: usize,
+    orient: MxOrient,
+    fmt: Fp8Format,
+    d_out_q: u64,
+    d_scale: u64,
+    d_other_q: u64,
+    d_other_scale: u64,
+) -> bool {
+    if !compute_scale(d_src, st, r, c, fmt, d_scale) {
+        return false;
+    }
+    if r.is_multiple_of(32) && c.is_multiple_of(32) {
+        let use_64x64 = r.is_multiple_of(64) && c.is_multiple_of(64) && d_src.is_multiple_of(16);
+        let f = if use_64x64 && st == Storage::Bf16 {
+            get_or_load(quant_both_64x64_bf16_kernel_name(fmt), || {
+                fp8_quant::emit_quant_both_64x64_bf16_ptx(fmt)
+            })
+        } else if use_64x64 && st == Storage::F32 {
+            get_or_load(quant_both_64x64_f32_kernel_name(fmt), || {
+                fp8_quant::emit_quant_both_64x64_f32_ptx(fmt)
+            })
+        } else {
+            get_or_load(quant_both_tiled_kernel_name(fmt, st), || {
+                fp8_quant::emit_quant_both_tiled_ptx(fmt, st)
+            })
+        };
+        let Some(f) = f else {
+            return false;
+        };
+        let (rows_q, cols_t_q) = match orient {
+            MxOrient::Rows => (d_out_q, d_other_q),
+            MxOrient::ColsT => (d_other_q, d_out_q),
+        };
+        let mut s_arg = d_src;
+        let mut rq_arg = rows_q;
+        let mut cq_arg = cols_t_q;
+        let mut sc_arg = d_scale;
+        let mut osc_arg = d_other_scale;
+        let mut r_u = r as u32;
+        let mut c_u = c as u32;
+        let mut args = [
+            &mut s_arg as *mut u64 as *mut c_void,
+            &mut rq_arg as *mut u64 as *mut c_void,
+            &mut cq_arg as *mut u64 as *mut c_void,
+            &mut sc_arg as *mut u64 as *mut c_void,
+            &mut osc_arg as *mut u64 as *mut c_void,
+            &mut r_u as *mut u32 as *mut c_void,
+            &mut c_u as *mut u32 as *mut c_void,
+        ];
+        let tile = if use_64x64 { 64 } else { 32 };
+        return launch_2d_block(f, (c / tile) as u32, (r / tile) as u32, 32, 8, &mut args);
+    }
+    let other_orient = match orient {
+        MxOrient::Rows => MxOrient::ColsT,
+        MxOrient::ColsT => MxOrient::Rows,
+    };
+    quant_only(d_src, st, r, c, orient, fmt, d_out_q, d_scale)
+        && quantize_into(d_src, st, r, c, other_orient, fmt, d_other_q, d_other_scale)
 }
 
 struct Fp8Op {
@@ -154,13 +362,18 @@ fn acquire_or_quant_weight(
     st: Storage,
 ) -> Option<Fp8Op> {
     let bytes = r * c;
-    if w.dtype == DTYPE_F32
-        && let Some(cached) = bf16_cast_cache::acquire_fp8(w.data as u64, bytes, orient, bytes, 4)
+    if matches!(w.dtype, DTYPE_F32 | DTYPE_BF16)
+        && let Some(cached) = bf16_cast_cache::acquire_fp8(w.data as u64, bytes, orient, bytes, 8)
     {
-        if cached.needs_quant
-            && !quantize_into(w.data as u64, st, r, c, orient, Fp8Format::E4m3, cached.data, cached.scales)
-        {
-            return None;
+        if cached.needs_quant {
+            let ok = if let Some((oq, os)) = cached.other {
+                quantize_both(w.data as u64, st, r, c, orient, Fp8Format::E4m3, cached.data, cached.scales, oq, os)
+            } else {
+                quantize_into(w.data as u64, st, r, c, orient, Fp8Format::E4m3, cached.data, cached.scales)
+            };
+            if !ok {
+                return None;
+            }
         }
         return Some(Fp8Op {
             data: cached.data,
@@ -169,9 +382,109 @@ fn acquire_or_quant_weight(
         });
     }
     let data = super::inner::alloc_managed(bytes) as u64;
-    let scale = super::inner::alloc_managed(4) as u64;
+    let scale = super::inner::alloc_managed(8) as u64;
     let op = Fp8Op { data, scale, owned: true };
     if !quantize_into(w.data as u64, st, r, c, orient, Fp8Format::E4m3, op.data, op.scale) {
+        return None;
+    }
+    Some(op)
+}
+
+fn acquire_or_quant_act(
+    t: &NslTensor,
+    r: usize,
+    c: usize,
+    orient: MxOrient,
+    fmt: Fp8Format,
+    st: Storage,
+    pair_both: bool,
+) -> Option<Fp8Op> {
+    super::inner::set_oom_context("fp8_quant");
+    let bytes = r * c;
+    let can_pair = pair_both && r.is_multiple_of(32) && c.is_multiple_of(32);
+    if !super::graph_capture::in_region()
+        && let Some(acq) =
+            bf16_cast_cache::acquire_transient_fp8(t.data as u64, bytes, orient, fmt as u8, 8, can_pair)
+    {
+        let (data, scale, needs_amax, needs_scale, needs_quant, other_q) = (
+            acq.data,
+            acq.scale,
+            acq.needs_amax,
+            acq.needs_scale,
+            acq.needs_quant,
+            acq.other_q,
+        );
+        if needs_scale {
+            let ok = if needs_amax {
+                compute_scale(t.data as u64, st, r, c, fmt, scale)
+            } else {
+                launch_amax_to_scale(scale + 8, scale, fmt)
+            };
+            if !ok {
+                return None;
+            }
+        }
+        if let Some(oq) = other_q
+            && needs_quant
+            && r.is_multiple_of(32)
+            && c.is_multiple_of(32)
+        {
+            let use_64x64 = r.is_multiple_of(64)
+                && c.is_multiple_of(64)
+                && (t.data as u64).is_multiple_of(16);
+            let f = if use_64x64 && st == Storage::Bf16 {
+                get_or_load(quant_both_64x64_bf16_kernel_name(fmt), || {
+                    fp8_quant::emit_quant_both_64x64_bf16_ptx(fmt)
+                })
+            } else if use_64x64 && st == Storage::F32 {
+                get_or_load(quant_both_64x64_f32_kernel_name(fmt), || {
+                    fp8_quant::emit_quant_both_64x64_f32_ptx(fmt)
+                })
+            } else {
+                get_or_load(quant_both_tiled_kernel_name(fmt, st), || {
+                    fp8_quant::emit_quant_both_tiled_ptx(fmt, st)
+                })
+            };
+            let Some(f) = f else {
+                return None;
+            };
+            let (rows_q, cols_t_q) = match orient {
+                MxOrient::Rows => (data, oq),
+                MxOrient::ColsT => (oq, data),
+            };
+            let mut s_arg = t.data as u64;
+            let mut rq_arg = rows_q;
+            let mut cq_arg = cols_t_q;
+            let mut sc_arg = scale;
+            let mut osc_arg = scale;
+            let mut r_u = r as u32;
+            let mut c_u = c as u32;
+            let mut args = [
+                &mut s_arg as *mut u64 as *mut c_void,
+                &mut rq_arg as *mut u64 as *mut c_void,
+                &mut cq_arg as *mut u64 as *mut c_void,
+                &mut sc_arg as *mut u64 as *mut c_void,
+                &mut osc_arg as *mut u64 as *mut c_void,
+                &mut r_u as *mut u32 as *mut c_void,
+                &mut c_u as *mut u32 as *mut c_void,
+            ];
+            let tile = if use_64x64 { 64 } else { 32 };
+            if !launch_2d_block(f, (c / tile) as u32, (r / tile) as u32, 32, 8, &mut args) {
+                return None;
+            }
+            return Some(Fp8Op { data, scale, owned: false });
+        }
+        if needs_quant && !quant_only(t.data as u64, st, r, c, orient, fmt, data, scale) {
+            return None;
+        }
+        return Some(Fp8Op { data, scale, owned: false });
+    }
+    let op = Fp8Op {
+        data: super::inner::alloc_managed(bytes) as u64,
+        scale: super::inner::alloc_managed(8) as u64,
+        owned: true,
+    };
+    if !quantize_into(t.data as u64, st, r, c, orient, fmt, op.data, op.scale) {
         return None;
     }
     Some(op)
@@ -247,14 +560,7 @@ pub(crate) fn matmul(a_ptr: i64, b_ptr: i64, out_tag: u16, acc: Option<i64>) -> 
     };
     let act_fmt = if transb { Fp8Format::E5m2 } else { Fp8Format::E4m3 };
     let act_ty = if transb { Fp8OperandTy::E5m2 } else { Fp8OperandTy::E4m3 };
-    let x = Fp8Op {
-        data: super::inner::alloc_managed(m * k) as u64,
-        scale: super::inner::alloc_managed(4) as u64,
-        owned: true,
-    };
-    if !quantize_into(a.data as u64, a_st, m, k, MxOrient::Rows, act_fmt, x.data, x.scale) {
-        return decline(None);
-    }
+    let x = acquire_or_quant_act(a, m, k, MxOrient::Rows, act_fmt, a_st, transb)?;
 
     let (out_ptr, out_data) = new_tensor(&out_shape, out_tag, a.device);
     let (beta, c_data) = match acc_data {
@@ -326,21 +632,12 @@ pub(crate) fn wgrad_accum(
         return decline(false);
     }
 
-    let gt = Fp8Op {
-        data: super::inner::alloc_managed(n * dout) as u64,
-        scale: super::inner::alloc_managed(4) as u64,
-        owned: true,
-    };
-    let xt = Fp8Op {
-        data: super::inner::alloc_managed(n * di) as u64,
-        scale: super::inner::alloc_managed(4) as u64,
-        owned: true,
-    };
-    if !quantize_into(g.data as u64, g_st, n, dout, MxOrient::ColsT, Fp8Format::E5m2, gt.data, gt.scale)
-        || !quantize_into(x.data as u64, x_st, n, di, MxOrient::ColsT, Fp8Format::E4m3, xt.data, xt.scale)
-    {
+    let Some(gt) = acquire_or_quant_act(g, n, dout, MxOrient::ColsT, Fp8Format::E5m2, g_st, false) else {
         return decline(false);
-    }
+    };
+    let Some(xt) = acquire_or_quant_act(x, n, di, MxOrient::ColsT, Fp8Format::E4m3, x_st, false) else {
+        return decline(false);
+    };
 
     let claimed = crate::accum_fresh::claim(m_ptr);
     let beta = if claimed { 0.0 } else { 1.0 };

@@ -1,5 +1,6 @@
 //! M32: MoE codegen — @moe extraction + moe_dispatch lowering.
 
+use nsl_ast::arena::AstArena;
 use nsl_ast::decl::Decorator;
 use nsl_ast::expr::ExprKind;
 use nsl_ast::Symbol;
@@ -666,11 +667,13 @@ pub fn validate_weight_prefix(s: &str) -> Result<(), String> {
 /// Missing `activation` kwarg → `MoeActivation::default()` (= SiLU),
 /// matching the v2.3 hardcoded behavior for back-compat.
 pub fn extract_moe_decorator<'a>(
+    arena: &AstArena,
     decorators: &[Decorator],
     resolve_sym: &dyn Fn(Symbol) -> &'a str,
 ) -> Result<Option<MoeInfo>, String> {
     for deco in decorators {
-        if deco.name.len() == 1 && resolve_sym(deco.name[0]) == "moe" {
+        let names = arena.symbols(deco.name);
+        if names.len() == 1 && resolve_sym(names[0]) == "moe" {
             let mut num_experts: usize = 0;
             let mut top_k: usize = 2;
             let mut capacity_factor: f32 = 1.25;
@@ -680,28 +683,28 @@ pub fn extract_moe_decorator<'a>(
             let mut activation: MoeActivation = MoeActivation::default();
             let mut weight_prefix: Option<String> = None;
 
-            if let Some(ref args) = deco.args {
-                for arg in args {
+            if let Some(args) = deco.args {
+                for arg in arena.args(args) {
                     if let Some(name_sym) = arg.name {
                         let name = resolve_sym(name_sym);
                         match name {
                             "num_experts" => {
-                                if let ExprKind::IntLiteral(v) = &arg.value.kind {
+                                if let ExprKind::IntLiteral(v) = arena.expr_kind(arg.value) {
                                     num_experts = *v as usize;
                                 }
                             }
                             "top_k" => {
-                                if let ExprKind::IntLiteral(v) = &arg.value.kind {
+                                if let ExprKind::IntLiteral(v) = arena.expr_kind(arg.value) {
                                     top_k = *v as usize;
                                 }
                             }
                             "capacity_factor" => {
-                                if let ExprKind::FloatLiteral(v) = &arg.value.kind {
+                                if let ExprKind::FloatLiteral(v) = arena.expr_kind(arg.value) {
                                     capacity_factor = *v as f32;
                                 }
                             }
                             "aux_loss_coeff" => {
-                                if let ExprKind::FloatLiteral(v) = &arg.value.kind {
+                                if let ExprKind::FloatLiteral(v) = arena.expr_kind(arg.value) {
                                     aux_loss_coeff = *v as f32;
                                 }
                             }
@@ -711,7 +714,8 @@ pub fn extract_moe_decorator<'a>(
                                 // `@moe(activation="gleu")` and ship
                                 // production output that doesn't match
                                 // source intent.
-                                if let ExprKind::StringLiteral(s) = &arg.value.kind {
+                                if let ExprKind::StringLiteral(sid) = arena.expr_kind(arg.value) {
+                                    let s = arena.str(*sid);
                                     activation = MoeActivation::from_str(s).ok_or_else(|| format!(
                                         "@moe: unknown activation \"{}\". Supported (v2.4): \
                                          silu/swish (default), gelu, relu, identity/none. \
@@ -737,7 +741,8 @@ pub fn extract_moe_decorator<'a>(
                                 // which is never a real safetensors
                                 // key. Better to refuse loudly than
                                 // silently produce that lookup.
-                                if let ExprKind::StringLiteral(s) = &arg.value.kind {
+                                if let ExprKind::StringLiteral(sid) = arena.expr_kind(arg.value) {
+                                    let s = arena.str(*sid);
                                     if s.is_empty() {
                                         return Err(
                                             "@moe: weight_prefix must be a non-empty string \
@@ -750,7 +755,7 @@ pub fn extract_moe_decorator<'a>(
                                     // points at the typo, not at the
                                     // downstream `derive_v4_dims` failure.
                                     validate_weight_prefix(s)?;
-                                    weight_prefix = Some(s.clone());
+                                    weight_prefix = Some(s.to_owned());
                                 } else {
                                     return Err("@moe: weight_prefix kwarg must be a string literal \
                                          (e.g. weight_prefix=\"model.layers.0.block_sparse_moe\"), \
@@ -899,8 +904,9 @@ mod tests {
 
     #[test]
     fn test_extract_moe_empty_decorators() {
+        let arena = AstArena::new();
         let decorators: Vec<Decorator> = vec![];
-        let result = extract_moe_decorator(&decorators, &|_| "");
+        let result = extract_moe_decorator(&arena, &decorators, &|_| "");
         assert!(matches!(result, Ok(None)), "empty decorators should resolve to Ok(None)");
     }
 

@@ -19,8 +19,8 @@
 from nsl.nn.losses import cross_entropy
 
 model TinyLM:
-    embed: Tensor = randn([32, 8]) * 0.1
-    w: Tensor = randn([8, 32]) * 0.1
+    param embed: Tensor = randn([32, 8]) * 0.1
+    param w: Tensor = randn([8, 32]) * 0.1
 
     fn forward_train(self, input_ids: Tensor) -> Tensor:
         let ids_shape = input_ids.shape

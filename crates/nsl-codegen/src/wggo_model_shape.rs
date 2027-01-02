@@ -44,7 +44,7 @@
 use std::collections::{HashMap, HashSet};
 
 use crate::transient_arena::SizeInfo;
-use crate::wengert::{PrimalOp, VarId, WengertList, WengertType, is_view_producing_op};
+use crate::wengert::{PrimalOp, VarId, WengertTape, WengertType, is_view_producing_op};
 use crate::wggo_cost::LayerShape;
 use crate::wggo_graph::OptGraph;
 use crate::wggo_ilp::{ProjRole, proj_role};
@@ -225,8 +225,8 @@ fn is_attention(op: &PrimalOp) -> bool {
 /// `segment_ids` (the masked form of attention is decomposed into plain ops,
 /// so the read of the mask is what marks it). Only then is there something
 /// for a packing decision to apply to.
-pub fn tape_has_packed_attention(list: &WengertList) -> bool {
-    list.ops.iter().any(|op| match &op.op {
+pub fn tape_has_packed_attention(list: &WengertTape) -> bool {
+    list.ops.iter().any(|op| match op {
         PrimalOp::ScaledDotProductAttentionPacked => true,
         PrimalOp::Passthrough(name) => {
             matches!(
@@ -243,7 +243,7 @@ pub fn tape_has_packed_attention(list: &WengertList) -> bool {
 /// `sizes` is the result of [`crate::transient_arena::propagate_size_info`]
 /// over `list`; `graph` is [`crate::wggo_graph::build`] of the same list.
 pub fn derive(
-    list: &WengertList,
+    list: &WengertTape,
     graph: &OptGraph,
     sizes: &HashMap<VarId, SizeInfo>,
     dtype_bytes: u64,
@@ -262,7 +262,7 @@ pub fn derive(
 /// `None`, or names nothing on this tape, a `Param` counts when its leaf
 /// name is a trainable one and the tape types it as a tensor.
 pub fn derive_for(
-    list: &WengertList,
+    list: &WengertTape,
     graph: &OptGraph,
     sizes: &HashMap<VarId, SizeInfo>,
     dtype_bytes: u64,
@@ -271,34 +271,28 @@ pub fn derive_for(
     let trained = trained.filter(|set| {
         list.ops
             .iter()
-            .any(|op| matches!(&op.op, PrimalOp::Param(n) if set.contains(n)))
+            .any(|op| matches!(op, PrimalOp::Param(n) if set.contains(n)))
     });
     let mut reasons: Vec<String> = Vec::new();
     let param_name: HashMap<VarId, &str> = list
-        .ops
         .iter()
-        .filter_map(|op| match &op.op {
+        .filter_map(|op| match op.op {
             PrimalOp::Param(n) => Some((op.result, n.as_str())),
             _ => None,
         })
         .collect();
     let op_layer = attribute_ops(list, graph);
     let layer_of_var: HashMap<VarId, u32> = list
-        .ops
         .iter()
         .zip(op_layer.iter())
         .filter_map(|(op, l)| l.map(|l| (op.result, l)))
         .collect();
-    let result_ty = |op: &crate::wengert::WengertOp| {
-        list.var_types
-            .get(&op.result)
-            .copied()
-            .unwrap_or_else(|| crate::wengert::type_for_op(&op.op))
+    let result_ty = |op: crate::wengert::WengertOpRef<'_>| {
+        list.var_type(op.result)
+            .unwrap_or_else(|| crate::wengert::type_for_op(op.op))
     };
     let last_dim =
         |v: VarId| -> Option<u64> { dims_u64(sizes.get(&v)?).and_then(|d| d.last().copied()) };
-    let producer: HashMap<VarId, &crate::wengert::WengertOp> =
-        list.ops.iter().map(|op| (op.result, op)).collect();
     // The parameter a value is, or is a view of (a transposed or reshaped
     // weight is still that weight).
     let weight_of = |mut v: VarId| -> Option<&str> {
@@ -306,8 +300,8 @@ pub fn derive_for(
             if let Some(name) = param_name.get(&v) {
                 return Some(name);
             }
-            let op = producer.get(&v)?;
-            if !is_view_producing_op(&op.op) {
+            let op = list.find_producer(v)?;
+            if !is_view_producing_op(op.op) {
                 return None;
             }
             v = *op.inputs.first()?;
@@ -339,22 +333,18 @@ pub fn derive_for(
         let mut attn_q: Vec<(u32, VarId)> = Vec::new();
 
         for (op, _) in list
-            .ops
             .iter()
             .zip(op_layer.iter())
             .filter(|(_, l)| **l == Some(layer.index))
         {
-            match &op.op {
+            match op.op {
                 PrimalOp::Param(name) => {
                     // Buffers and config fields are not optimized: no
                     // gradient, no moments, and often no literal shape (a
                     // computed table). They are not model parameters here.
                     let is_model_parameter = match trained {
                         Some(set) => set.contains(name),
-                        None => {
-                            crate::stmt::is_trainable_param_leaf_name(name)
-                                && result_ty(op) == WengertType::Tensor
-                        }
+                        None => result_ty(op) == WengertType::Tensor,
                     };
                     if !is_model_parameter {
                         continue;
@@ -441,7 +431,7 @@ pub fn derive_for(
                 PrimalOp::Softmax { .. } => {
                     let mut v = op.inputs.first().copied();
                     for _ in 0..6 {
-                        let Some(p) = v.and_then(|v| producer.get(&v)) else {
+                        let Some(p) = v.and_then(|v| list.find_producer(v)) else {
                             break;
                         };
                         match p.op {
@@ -477,7 +467,7 @@ pub fn derive_for(
 
             // Forward activations: tensor results that allocate.
             if result_ty(op) == WengertType::Tensor
-                && !is_view_producing_op(&op.op)
+                && !is_view_producing_op(op.op)
                 && !matches!(op.op, PrimalOp::Input(_) | PrimalOp::Constant(_))
             {
                 match sizes.get(&op.result).and_then(SizeInfo::numel) {
@@ -544,20 +534,18 @@ pub fn derive_for(
     // outside; parameters, literals and scalars are not streams. A tensor of
     // unknown shape makes the width unknown.
     let ty_of: HashMap<VarId, WengertType> = list
-        .ops
         .iter()
         .map(|op| (op.result, result_ty(op)))
         .collect();
     let is_literal: HashSet<VarId> = list
-        .ops
         .iter()
         .filter(|op| matches!(op.op, PrimalOp::Constant(_)))
         .map(|op| op.result)
         .collect();
     let mut in_widths: Vec<HashSet<Option<u64>>> = vec![HashSet::new(); layers.len()];
     let mut out_widths: Vec<HashSet<Option<u64>>> = vec![HashSet::new(); layers.len()];
-    for (op, consumer) in list.ops.iter().zip(op_layer.iter()) {
-        for v in &op.inputs {
+    for (op, consumer) in list.iter().zip(op_layer.iter()) {
+        for v in op.inputs {
             let producer = layer_of_var.get(v).copied();
             if producer == *consumer
                 || param_name.contains_key(v)
@@ -599,12 +587,12 @@ pub fn derive_for(
 /// attention call and residual add that follow a block's projections stay
 /// with that block. An op with no attributed operand (a step input, a
 /// literal) has no layer.
-fn attribute_ops(list: &WengertList, graph: &OptGraph) -> Vec<Option<u32>> {
+fn attribute_ops(list: &WengertTape, graph: &OptGraph) -> Vec<Option<u32>> {
     let mut out: Vec<Option<u32>> = vec![None; list.ops.len()];
     let mut param_pos: HashMap<VarId, usize> = HashMap::new();
     for layer in &graph.layers {
         for &i in &layer.op_indices {
-            if let Some(op) = list.ops.get(i as usize)
+            if let Some(op) = list.get_op(i as usize)
                 && matches!(op.op, PrimalOp::Param(_))
             {
                 out[i as usize] = Some(layer.index);
@@ -613,12 +601,11 @@ fn attribute_ops(list: &WengertList, graph: &OptGraph) -> Vec<Option<u32>> {
         }
     }
     let pos_of: HashMap<VarId, usize> = list
-        .ops
         .iter()
         .enumerate()
         .map(|(i, op)| (op.result, i))
         .collect();
-    for (i, op) in list.ops.iter().enumerate() {
+    for (i, op) in list.iter().enumerate() {
         if out[i].is_some() {
             continue;
         }
@@ -682,13 +669,12 @@ impl crate::compiler::Compiler<'_> {
         }
         if let Some(facts) = self.lm_head_loader_scan.facts() {
             let input_leaves: HashSet<VarId> = list
-                .ops
                 .iter()
                 .filter(|o| matches!(o.op, PrimalOp::Input(_)))
                 .map(|o| o.result)
                 .collect();
-            for op in &list.ops {
-                let PrimalOp::Passthrough(n) = &op.op else {
+            for op in list.iter() {
+                let PrimalOp::Passthrough(n) = op.op else {
                     continue;
                 };
                 let Some(field) = n.strip_prefix("dict_get:") else {
@@ -707,12 +693,8 @@ impl crate::compiler::Compiler<'_> {
             }
         }
         let scalar_seeds = extractor.known_param_scalar_values();
-        let no_adjoint = WengertList {
-            ops: Vec::new(),
-            output: list.output,
-            var_names: HashMap::new(),
-            var_types: HashMap::new(),
-        };
+        let mut no_adjoint = WengertTape::new();
+        no_adjoint.output = list.output;
         let sizes = crate::transient_arena::propagate_size_info(
             list,
             &no_adjoint,
@@ -828,7 +810,7 @@ pub(crate) mod fixtures {
     /// `dims.blocks` pre-norm attention + FFN blocks on a residual stream,
     /// named `m.blocks.N.…`, then an output projection `m.head`. `packed`
     /// selects the packed attention op.
-    pub(crate) fn transformer(dims: Dims, packed: bool) -> (WengertList, HashMap<VarId, SizeInfo>) {
+    pub(crate) fn transformer(dims: Dims, packed: bool) -> (WengertTape, HashMap<VarId, SizeInfo>) {
         let Dims {
             d_model: d,
             n_heads: h,
@@ -889,17 +871,12 @@ pub(crate) mod fixtures {
         }
         let head = t.param("m.head".into(), &[d, vocab]);
         let logits = t.push(PrimalOp::Matmul, vec![x, head], &[b, s, vocab]);
-        let list = WengertList {
-            ops: t.ops,
-            output: logits,
-            var_names: HashMap::new(),
-            var_types: HashMap::new(),
-        };
+        let list = WengertTape::from_ops(t.ops, logits);
         (list, t.sizes)
     }
 
     /// The geometry of [`transformer`] at f32.
-    pub(crate) fn geometry(list: &WengertList, sizes: &HashMap<VarId, SizeInfo>) -> ModelGeometry {
+    pub(crate) fn geometry(list: &WengertTape, sizes: &HashMap<VarId, SizeInfo>) -> ModelGeometry {
         derive(
             list,
             &crate::wggo_graph::build(list),
@@ -910,10 +887,9 @@ pub(crate) mod fixtures {
     }
 
     /// The tape var of the parameter called `name`.
-    pub(crate) fn param_var(list: &WengertList, name: &str) -> VarId {
-        list.ops
-            .iter()
-            .find(|op| matches!(&op.op, PrimalOp::Param(n) if n == name))
+    pub(crate) fn param_var(list: &WengertTape, name: &str) -> VarId {
+        list.iter()
+            .find(|op| matches!(op.op, PrimalOp::Param(n) if n == name))
             .map(|op| op.result)
             .unwrap_or_else(|| panic!("no parameter `{name}` in the fixture"))
     }
@@ -1017,7 +993,7 @@ mod tests {
     #[test]
     fn an_attention_call_of_unknown_shape_is_reported() {
         let (list, mut sizes) = transformer(Dims::gqa12(1), false);
-        let attn = list.ops.iter().find(|op| is_attention(&op.op)).unwrap();
+        let attn = list.iter().find(|op| is_attention(op.op)).unwrap();
         sizes.insert(attn.inputs[0], SizeInfo::Numel(2 * 12 * 16 * 64));
         let graph = build_graph(&list);
         let err = derive(&list, &graph, &sizes, 4).unwrap_err();
@@ -1030,8 +1006,8 @@ mod tests {
     #[test]
     fn untrained_buffers_are_not_model_parameters() {
         let (mut list, mut sizes) = transformer(Dims::gqa12(1), false);
-        let table = list.ops.len() as u32;
-        list.ops.push(crate::wengert::WengertOp {
+        let table = list.len() as u32;
+        list.push_op(crate::wengert::WengertOp {
             id: table,
             result: table,
             op: PrimalOp::Param("m.blocks.0.attn.rope._cos_table".into()),
@@ -1059,13 +1035,13 @@ mod tests {
         let trained: HashSet<String> = list
             .ops
             .iter()
-            .filter_map(|op| match &op.op {
+            .filter_map(|op| match op {
                 PrimalOp::Param(n) => Some(n.clone()),
                 _ => None,
             })
             .collect();
-        let eps = list.ops.len() as u32;
-        list.ops.push(crate::wengert::WengertOp {
+        let eps = list.len() as u32;
+        list.push_op(crate::wengert::WengertOp {
             id: eps,
             result: eps,
             op: PrimalOp::Param("m.blocks.0.norm.eps".into()),
@@ -1085,7 +1061,7 @@ mod tests {
                 .any(|r| r.contains("m.blocks.0.norm.eps")),
             "{err}"
         );
-        list.var_types.insert(eps, WengertType::Scalar);
+        list.set_var_type(eps, WengertType::Scalar);
         assert!(derive(&list, &graph, &sizes, 4).is_ok());
     }
 
@@ -1096,25 +1072,34 @@ mod tests {
     #[test]
     fn decomposed_attention_is_recognised_by_its_softmax() {
         let (mut list, mut sizes) = transformer(Dims::gqa12(1), false);
-        let attn_pos = list.ops.iter().position(|op| is_attention(&op.op)).unwrap();
-        let (q, k) = (list.ops[attn_pos].inputs[0], list.ops[attn_pos].inputs[1]);
-        let attn_var = list.ops[attn_pos].result;
+        let attn_pos = list.ops.iter().position(|op| is_attention(op)).unwrap();
+        let (q, k) = (list.inputs(attn_pos)[0], list.inputs(attn_pos)[1]);
+        let attn_var = list.results[attn_pos];
         // scores = q @ k (shape unknown), softmax(scores) in place of the
         // attention op's result.
-        let scores = list.ops.len() as u32;
-        list.ops.push(crate::wengert::WengertOp {
-            id: scores,
-            result: scores,
-            op: PrimalOp::Matmul,
-            inputs: vec![q, k],
-            saved_for_backward: false,
-            checkpointed: false,
-        });
-        list.ops[attn_pos].op = PrimalOp::Softmax { dim: -1 };
-        list.ops[attn_pos].inputs = vec![scores];
-        // Keep the tape topological: move the product before the softmax.
-        let product = list.ops.pop().unwrap();
-        list.ops.insert(attn_pos, product);
+        let scores = list.len() as u32;
+        list.splice_ops(
+            attn_pos,
+            1,
+            [
+                crate::wengert::WengertOp {
+                    id: scores,
+                    result: scores,
+                    op: PrimalOp::Matmul,
+                    inputs: vec![q, k],
+                    saved_for_backward: false,
+                    checkpointed: false,
+                },
+                crate::wengert::WengertOp {
+                    id: list.ids[attn_pos],
+                    result: attn_var,
+                    op: PrimalOp::Softmax { dim: -1 },
+                    inputs: vec![scores],
+                    saved_for_backward: list.saved_for_backward[attn_pos],
+                    checkpointed: list.checkpointed[attn_pos],
+                },
+            ],
+        );
         sizes.remove(&scores);
         let _ = attn_var;
         let geo = derive(&list, &build_graph(&list), &sizes, 4).expect("decomposed attention");
@@ -1140,7 +1125,7 @@ mod tests {
     #[test]
     fn a_rank_2_query_is_one_head() {
         let (list, mut sizes) = transformer(Dims::gqa12(1), false);
-        let attn = list.ops.iter().find(|op| is_attention(&op.op)).unwrap();
+        let attn = list.iter().find(|op| is_attention(op.op)).unwrap();
         sizes.insert(attn.inputs[0], SizeInfo::Shape(vec![16, 256]));
         let geo = derive(&list, &build_graph(&list), &sizes, 4).unwrap();
         let block = geo.layers.iter().find(|l| l.name == "blocks.0").unwrap();
@@ -1162,8 +1147,8 @@ mod tests {
         assert!(!tape_has_packed_attention(&unpacked));
         // The masked form is decomposed; the step's read of the batch's
         // mask is what shows it.
-        let id = unpacked.ops.len() as u32;
-        unpacked.ops.push(crate::wengert::WengertOp {
+        let id = unpacked.len() as u32;
+        unpacked.push_op(crate::wengert::WengertOp {
             id,
             result: id,
             op: PrimalOp::Passthrough("dict_get:attention_mask".into()),

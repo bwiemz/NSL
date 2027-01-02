@@ -42,6 +42,7 @@
 //! output and `out` the norm kernel's, bit for bit, in one launch.
 
 use super::elementwise::{f32_ptr, verified_ptx};
+use super::rmsnorm_dgamma::{WARPS, tree_of_eight, warp_sum};
 use super::storage::{load_as_f32, store_from_f32, variant_name, Storage};
 use crate::kernel_ir::{
     AddressSpace, BlockId, CmpOp, ConstValue, KernelIR, KirBuilder, KirConst, KirEdge, KirOp, KirTerminator, KirType,
@@ -224,6 +225,55 @@ fn block_sum(
     v
 }
 
+/// [`block_sum`] using warp butterfly + `tree_of_eight` over `WARPS` slots
+/// (`32` bytes SMEM instead of `1024`, eliminating thread 0's 256-iter loop).
+fn block_sum_warp(
+    b: &mut KirBuilder,
+    sm_warp: VarId,
+    tid32: VarId,
+    partial: VarId,
+    finish: impl FnOnce(&mut KirBuilder, VarId) -> VarId,
+) -> VarId {
+    use AddressSpace::Shared;
+    use KirType::U32;
+    let lane_mask = konst(b, U32, ConstValue::U32(31));
+    let lane = op2(b, U32, KirOp::And, tid32, lane_mask);
+    let five = konst(b, U32, ConstValue::U32(5));
+    let warp = op2(b, U32, KirOp::Shr, tid32, five);
+    let wsum = warp_sum(b, partial);
+
+    let zero = konst(b, U32, ConstValue::U32(0));
+    let put = b.new_block();
+    let sync1 = b.new_block();
+    let first = b.new_block();
+    let after = b.new_block();
+
+    let not_lane0 = cmp(b, lane, zero, CmpOp::Ne);
+    b.terminate(KirTerminator::CondBranch(not_lane0, KirEdge::to(sync1), KirEdge::to(put)));
+
+    b.set_block(put);
+    store_at(b, Shared, sm_warp, warp, wsum);
+    b.terminate(KirTerminator::Branch(KirEdge::to(sync1)));
+
+    b.set_block(sync1);
+    b.emit(KirOp::Barrier);
+    let not_first = cmp(b, tid32, zero, CmpOp::Ne);
+    b.terminate(KirTerminator::CondBranch(not_first, KirEdge::to(after), KirEdge::to(first)));
+
+    b.set_block(first);
+    let z0 = konst(b, U32, ConstValue::U32(0));
+    let total = tree_of_eight(b, sm_warp, z0, 1);
+    let res = finish(b, total);
+    store_at(b, Shared, sm_warp, z0, res);
+    b.terminate(KirTerminator::Branch(KirEdge::to(after)));
+
+    b.set_block(after);
+    b.emit(KirOp::Barrier);
+    let z_read = konst(b, U32, ConstValue::U32(0));
+    let v = load_at(b, Shared, sm_warp, z_read);
+    v
+}
+
 /// `total / cols` with `div.approx`, `cols` converted with `cvt.rn`.
 fn per_column(b: &mut KirBuilder, total: VarId, cols: VarId) -> VarId {
     let n = var(b, KirType::F32);
@@ -297,6 +347,440 @@ pub fn build_add_rmsnorm(x: Storage, o: Storage, h: Storage, out: Storage) -> Ke
 /// [`build_add_rmsnorm`] lowered to a NUL-terminated PTX module.
 pub fn ptx_add_rmsnorm(x: Storage, o: Storage, h: Storage, out: Storage) -> Vec<u8> {
     verified_ptx(build_add_rmsnorm(x, o, h, out))
+}
+
+/// Fast warp-butterfly RMSNorm (`cols <= 256 * slots` register-cached when
+/// `slots` is `Some(1..=8)`, avoiding the second global load of `inp` / `h`).
+pub fn fast_rmsnorm_name(input: Storage, output: Storage, slots: Option<u32>) -> String {
+    let base = variant_name("nsl_rmsnorm_fast", &[input], output);
+    match slots {
+        Some(s) => format!("{base}_s{s}"),
+        None => base,
+    }
+}
+
+pub fn fast_add_rmsnorm_name(
+    x: Storage,
+    o: Storage,
+    h: Storage,
+    out: Storage,
+    slots: Option<u32>,
+) -> String {
+    let base = format!(
+        "nsl_add_rmsnorm_fast_{}{}_{}{}",
+        x.letter(),
+        o.letter(),
+        h.letter(),
+        out.letter()
+    );
+    match slots {
+        Some(s) => format!("{base}_s{s}"),
+        None => base,
+    }
+}
+
+pub fn build_fast_rmsnorm(input: Storage, output: Storage, slots: Option<u32>) -> KernelIR {
+    build_fast_impl(RowSource::Load(input), output, slots)
+}
+
+pub fn build_fast_add_rmsnorm(
+    x: Storage,
+    o: Storage,
+    h: Storage,
+    out: Storage,
+    slots: Option<u32>,
+) -> KernelIR {
+    build_fast_impl(RowSource::AddResidual { x, o, h }, out, slots)
+}
+
+pub fn ptx_fast_rmsnorm(input: Storage, output: Storage, slots: Option<u32>) -> Vec<u8> {
+    verified_ptx(build_fast_rmsnorm(input, output, slots))
+}
+
+pub fn ptx_fast_add_rmsnorm(
+    x: Storage,
+    o: Storage,
+    h: Storage,
+    out: Storage,
+    slots: Option<u32>,
+) -> Vec<u8> {
+    verified_ptx(build_fast_add_rmsnorm(x, o, h, out, slots))
+}
+
+pub fn fast_warp_rmsnorm_name(input: Storage, output: Storage, warp_slots: u32) -> String {
+    format!(
+        "{}_w{warp_slots}",
+        variant_name("nsl_rmsnorm_fast", &[input], output)
+    )
+}
+
+pub fn fast_warp_add_rmsnorm_name(
+    x: Storage,
+    o: Storage,
+    h: Storage,
+    out: Storage,
+    warp_slots: u32,
+) -> String {
+    format!(
+        "nsl_add_rmsnorm_fast_{}{}_{}{}_w{warp_slots}",
+        x.letter(),
+        o.letter(),
+        h.letter(),
+        out.letter()
+    )
+}
+
+/// 1-warp-per-row (`8` warps/CTA = `256` threads/CTA, ZERO SMEM, ZERO barriers)
+/// for exact `cols == 32 * warp_slots` (`1 <= warp_slots <= 32`).
+pub fn build_fast_warp_rmsnorm(input: Storage, output: Storage, warp_slots: u32) -> KernelIR {
+    build_fast_warp_impl(RowSource::Load(input), output, warp_slots)
+}
+
+pub fn build_fast_warp_add_rmsnorm(
+    x: Storage,
+    o: Storage,
+    h: Storage,
+    out: Storage,
+    warp_slots: u32,
+) -> KernelIR {
+    build_fast_warp_impl(RowSource::AddResidual { x, o, h }, out, warp_slots)
+}
+
+fn build_fast_warp_impl(source: RowSource, output: Storage, warp_slots: u32) -> KernelIR {
+    use AddressSpace::Global;
+    use KirType::{F32, U32, U64};
+    assert!((1..=32).contains(&warp_slots), "warp_slots must be 1..=32");
+    let names: &[&str] = match source {
+        RowSource::Load(_) => NormOp::RmsNorm.params(),
+        RowSource::AddResidual { .. } => &ADD_RMSNORM_PARAMS,
+    };
+    let kernel_name = match source {
+        RowSource::Load(input) => fast_warp_rmsnorm_name(input, output, warp_slots),
+        RowSource::AddResidual { x, o, h } => fast_warp_add_rmsnorm_name(x, o, h, output, warp_slots),
+    };
+    let input = match source {
+        RowSource::Load(input) => input,
+        RowSource::AddResidual { h, .. } => h,
+    };
+    let mut b = KirBuilder::new(&kernel_name);
+    let (inp, residual) = match source {
+        RowSource::Load(input) => (b.add_param(names[0], input.ptr(), Global), None),
+        RowSource::AddResidual { x, o, h } => {
+            let xp = b.add_param(names[0], x.ptr(), Global);
+            let op_ = b.add_param(names[1], o.ptr(), Global);
+            let hp = b.add_param(names[2], h.ptr(), Global);
+            (hp, Some((xp, op_, x, o)))
+        }
+    };
+    let first_out = if residual.is_some() { 3 } else { 1 };
+    let out = b.add_param(names[first_out], output.ptr(), Global);
+    let gamma = b.add_param(names[first_out + 1], f32_ptr(), Global);
+    let at = names.len() - 3;
+    let rows = b.add_param(names[at], U64, Global);
+    let cols = b.add_param(names[at + 1], U64, Global);
+    let eps = b.add_param(names[at + 2], F32, Global);
+
+    let entry = b.new_block();
+    let work = b.new_block();
+    let exit: BlockId = b.new_block();
+
+    b.set_block(entry);
+    let bid32 = var(&mut b, U32);
+    b.emit(KirOp::BlockIdx(bid32, 0));
+    let tid32 = var(&mut b, U32);
+    b.emit(KirOp::ThreadId(tid32, 0));
+    let c3 = konst(&mut b, U32, ConstValue::U32(3));
+    let c5 = konst(&mut b, U32, ConstValue::U32(5));
+    let c31 = konst(&mut b, U32, ConstValue::U32(31));
+    let warp32 = op2(&mut b, U32, KirOp::Shr, tid32, c5);
+    let lane32 = op2(&mut b, U32, KirOp::And, tid32, c31);
+    let row_base32 = op2(&mut b, U32, KirOp::Shl, bid32, c3);
+    let row32 = op2(&mut b, U32, KirOp::Add, row_base32, warp32);
+    let row = var(&mut b, U64);
+    b.emit(KirOp::Cast(row, row32, U64));
+    let past = cmp(&mut b, row, rows, CmpOp::Ge);
+    b.terminate(KirTerminator::CondBranch(past, KirEdge::to(exit), KirEdge::to(work)));
+
+    b.set_block(work);
+    let lane = var(&mut b, U64);
+    b.emit(KirOp::Cast(lane, lane32, U64));
+    let base = op2(&mut b, U64, KirOp::Mul, row, cols);
+    let in_row = var(&mut b, input.ptr());
+    b.emit(KirOp::PtrOffset(in_row, inp, base));
+    let out_row = var(&mut b, output.ptr());
+    b.emit(KirOp::PtrOffset(out_row, out, base));
+    let residual_rows = residual.map(|(xp, op_, xs, os)| {
+        let x_row = var(&mut b, xs.ptr());
+        b.emit(KirOp::PtrOffset(x_row, xp, base));
+        let o_row = var(&mut b, os.ptr());
+        b.emit(KirOp::PtrOffset(o_row, op_, base));
+        (x_row, o_row, xs, os)
+    });
+
+    let n = warp_slots as usize;
+    let mut ks = Vec::with_capacity(n);
+    let mut h_regs = Vec::with_capacity(n);
+    let mut sq = konst(&mut b, F32, ConstValue::F32(0.0));
+    for s in 0..n {
+        let off = konst(&mut b, U64, ConstValue::U64((s as u64) * 32));
+        let k = op2(&mut b, U64, KirOp::Add, lane, off);
+        ks.push(k);
+        let x_val = match residual_rows {
+            None => load_as_f32(&mut b, in_row, k, input),
+            Some((x_row, o_row, xs, os)) => {
+                let xv = load_as_f32(&mut b, x_row, k, xs);
+                let ov = load_as_f32(&mut b, o_row, k, os);
+                let h = op2(&mut b, F32, KirOp::AddRn, xv, ov);
+                let h_round = match input {
+                    Storage::F32 => h,
+                    Storage::Bf16 => {
+                        let hb = var(&mut b, KirType::Bf16);
+                        b.emit(KirOp::Cast(hb, h, KirType::Bf16));
+                        let hw = var(&mut b, F32);
+                        b.emit(KirOp::Cast(hw, hb, F32));
+                        hw
+                    }
+                };
+                store_from_f32(&mut b, in_row, k, h, input);
+                h_round
+            }
+        };
+        h_regs.push(x_val);
+        let sq_next = var(&mut b, F32);
+        b.emit(KirOp::Fma(sq_next, x_val, x_val, sq));
+        sq = sq_next;
+    }
+    let total = warp_sum(&mut b, sq);
+    let inv = inv_std(&mut b, total, cols, eps);
+    for s in 0..n {
+        let k = ks[s];
+        let norm_v = op2(&mut b, F32, KirOp::MulRn, h_regs[s], inv);
+        let g = load_at(&mut b, Global, gamma, k);
+        let y = op2(&mut b, F32, KirOp::MulRn, norm_v, g);
+        store_from_f32(&mut b, out_row, k, y, output);
+    }
+    b.terminate(KirTerminator::Branch(KirEdge::to(exit)));
+
+    b.set_block(exit);
+    b.terminate(KirTerminator::Return);
+    b.set_workgroup_size([NORM_BLOCK, 1, 1]);
+    b.set_launch_bounds(NORM_BLOCK, None);
+    b.finalize()
+}
+
+fn build_fast_impl(source: RowSource, output: Storage, slots: Option<u32>) -> KernelIR {
+    use AddressSpace::{Global, Shared};
+    use KirType::{F32, U32, U64};
+    if let Some(s) = slots {
+        assert!((1..=8).contains(&s), "fast norm slots must be 1..=8, got {s}");
+    }
+    let names: &[&str] = match source {
+        RowSource::Load(_) => NormOp::RmsNorm.params(),
+        RowSource::AddResidual { .. } => &ADD_RMSNORM_PARAMS,
+    };
+    let kernel_name = match source {
+        RowSource::Load(input) => fast_rmsnorm_name(input, output, slots),
+        RowSource::AddResidual { x, o, h } => fast_add_rmsnorm_name(x, o, h, output, slots),
+    };
+    let input = match source {
+        RowSource::Load(input) => input,
+        RowSource::AddResidual { h, .. } => h,
+    };
+    let mut b = KirBuilder::new(&kernel_name);
+    let (inp, residual) = match source {
+        RowSource::Load(input) => (b.add_param(names[0], input.ptr(), Global), None),
+        RowSource::AddResidual { x, o, h } => {
+            let xp = b.add_param(names[0], x.ptr(), Global);
+            let op_ = b.add_param(names[1], o.ptr(), Global);
+            let hp = b.add_param(names[2], h.ptr(), Global);
+            (hp, Some((xp, op_, x, o)))
+        }
+    };
+    let first_out = if residual.is_some() { 3 } else { 1 };
+    let out = b.add_param(names[first_out], output.ptr(), Global);
+    let gamma = b.add_param(names[first_out + 1], f32_ptr(), Global);
+    let at = names.len() - 3;
+    let rows = b.add_param(names[at], U64, Global);
+    let cols = b.add_param(names[at + 1], U64, Global);
+    let eps = b.add_param(names[at + 2], F32, Global);
+    b.set_smem_layout(SmemLayout {
+        regions: vec![SmemRegion {
+            name: "swarp".to_string(),
+            bytes: WARPS * 4,
+            align: 4,
+            elem: F32,
+        }],
+        dynamic: false,
+    });
+
+    let entry = b.new_block();
+    let setup = b.new_block();
+    let exit: BlockId = b.new_block();
+
+    b.set_block(entry);
+    let row32 = var(&mut b, U32);
+    b.emit(KirOp::BlockIdx(row32, 0));
+    let row = var(&mut b, U64);
+    b.emit(KirOp::Cast(row, row32, U64));
+    let past = cmp(&mut b, row, rows, CmpOp::Ge);
+    b.terminate(KirTerminator::CondBranch(past, KirEdge::to(exit), KirEdge::to(setup)));
+
+    b.set_block(setup);
+    let tid32 = var(&mut b, U32);
+    b.emit(KirOp::ThreadId(tid32, 0));
+    let tid = var(&mut b, U64);
+    b.emit(KirOp::Cast(tid, tid32, U64));
+    let base = op2(&mut b, U64, KirOp::Mul, row, cols);
+    let in_row = var(&mut b, input.ptr());
+    b.emit(KirOp::PtrOffset(in_row, inp, base));
+    let out_row = var(&mut b, output.ptr());
+    b.emit(KirOp::PtrOffset(out_row, out, base));
+    let residual_rows = residual.map(|(xp, op_, xs, os)| {
+        let x_row = var(&mut b, xs.ptr());
+        b.emit(KirOp::PtrOffset(x_row, xp, base));
+        let o_row = var(&mut b, os.ptr());
+        b.emit(KirOp::PtrOffset(o_row, op_, base));
+        (x_row, o_row, xs, os)
+    });
+    let sm_warp = var(&mut b, KirType::Ptr(Box::new(F32), Shared));
+    b.emit(KirOp::SharedRegion { dst: sm_warp, region: 0 });
+    let zero = konst(&mut b, F32, ConstValue::F32(0.0));
+
+    if let Some(slots) = slots {
+        let n = slots as usize;
+        let last = n - 1;
+        let ks: Vec<VarId> = (0..slots)
+            .map(|s| {
+                let off = konst(&mut b, U64, ConstValue::U64(u64::from(s * NORM_BLOCK)));
+                op2(&mut b, U64, KirOp::Add, tid, off)
+            })
+            .collect();
+        let valid_last = cmp(&mut b, ks[last], cols, CmpOp::Lt);
+        let zero64 = konst(&mut b, U64, ConstValue::U64(0));
+        let k_last = var(&mut b, U64);
+        b.emit(KirOp::Select(k_last, valid_last, ks[last], zero64));
+        let idx: Vec<VarId> = (0..n)
+            .map(|s| if s == last { k_last } else { ks[s] })
+            .collect();
+
+        let mut h_regs = Vec::with_capacity(n);
+        let mut sq = zero;
+        for s in 0..n {
+            let k = idx[s];
+            let x_val = match residual_rows {
+                None => load_as_f32(&mut b, in_row, k, input),
+                Some((x_row, o_row, xs, os)) => {
+                    let xv = load_as_f32(&mut b, x_row, k, xs);
+                    let ov = load_as_f32(&mut b, o_row, k, os);
+                    let h = op2(&mut b, F32, KirOp::AddRn, xv, ov);
+                    let h_round = match input {
+                        Storage::F32 => h,
+                        Storage::Bf16 => {
+                            let hb = var(&mut b, KirType::Bf16);
+                            b.emit(KirOp::Cast(hb, h, KirType::Bf16));
+                            let hw = var(&mut b, F32);
+                            b.emit(KirOp::Cast(hw, hb, F32));
+                            hw
+                        }
+                    };
+                    if s < last {
+                        store_from_f32(&mut b, in_row, k, h, input);
+                    } else {
+                        let st_blk = b.new_block();
+                        let skip_blk = b.new_block();
+                        b.terminate(KirTerminator::CondBranch(
+                            valid_last,
+                            KirEdge::to(st_blk),
+                            KirEdge::to(skip_blk),
+                        ));
+                        b.set_block(st_blk);
+                        store_from_f32(&mut b, in_row, k, h, input);
+                        b.terminate(KirTerminator::Branch(KirEdge::to(skip_blk)));
+                        b.set_block(skip_blk);
+                    }
+                    h_round
+                }
+            };
+            h_regs.push(x_val);
+            let sq_next = var(&mut b, F32);
+            b.emit(KirOp::Fma(sq_next, x_val, x_val, sq));
+            if s == last {
+                let masked = var(&mut b, F32);
+                b.emit(KirOp::Select(masked, valid_last, sq_next, sq));
+                sq = masked;
+            } else {
+                sq = sq_next;
+            }
+        }
+        let inv = block_sum_warp(&mut b, sm_warp, tid32, sq, |b, total| inv_std(b, total, cols, eps));
+        for s in 0..n {
+            let k = idx[s];
+            let norm_v = op2(&mut b, F32, KirOp::MulRn, h_regs[s], inv);
+            let g = load_at(&mut b, Global, gamma, k);
+            let y = op2(&mut b, F32, KirOp::MulRn, norm_v, g);
+            if s < last {
+                store_from_f32(&mut b, out_row, k, y, output);
+            } else {
+                let st_blk = b.new_block();
+                let done_blk = b.new_block();
+                b.terminate(KirTerminator::CondBranch(
+                    valid_last,
+                    KirEdge::to(st_blk),
+                    KirEdge::to(done_blk),
+                ));
+                b.set_block(st_blk);
+                store_from_f32(&mut b, out_row, k, y, output);
+                b.terminate(KirTerminator::Branch(KirEdge::to(done_blk)));
+                b.set_block(done_blk);
+            }
+        }
+    } else {
+        let q = column_loop(&mut b, tid, cols, Some(zero), |b, k, acc| {
+            let x = match residual_rows {
+                None => load_as_f32(b, in_row, k, input),
+                Some((x_row, o_row, xs, os)) => {
+                    let xv = load_as_f32(b, x_row, k, xs);
+                    let ov = load_as_f32(b, o_row, k, os);
+                    let h = op2(b, F32, KirOp::AddRn, xv, ov);
+                    match input {
+                        Storage::F32 => {
+                            store_at(b, Global, in_row, k, h);
+                            h
+                        }
+                        Storage::Bf16 => {
+                            let hb = var(b, KirType::Bf16);
+                            b.emit(KirOp::Cast(hb, h, KirType::Bf16));
+                            let addr = var(b, Storage::Bf16.ptr());
+                            b.emit(KirOp::PtrOffset(addr, in_row, k));
+                            b.emit(KirOp::Store(addr, hb, Global));
+                            let hw = var(b, F32);
+                            b.emit(KirOp::Cast(hw, hb, F32));
+                            hw
+                        }
+                    }
+                }
+            };
+            let sq = op2(b, F32, KirOp::MulRn, x, x);
+            Some(op2(b, F32, KirOp::AddRn, acc.expect("acc"), sq))
+        })
+        .expect("acc");
+        let inv = block_sum_warp(&mut b, sm_warp, tid32, q, |b, total| inv_std(b, total, cols, eps));
+        column_loop(&mut b, tid, cols, None, |b, k, _| {
+            let x = load_as_f32(b, in_row, k, input);
+            let n = op2(b, F32, KirOp::MulRn, x, inv);
+            let g = load_at(b, Global, gamma, k);
+            let y = op2(b, F32, KirOp::MulRn, n, g);
+            store_from_f32(b, out_row, k, y, output);
+            None
+        });
+    }
+    b.terminate(KirTerminator::Branch(KirEdge::to(exit)));
+
+    b.set_block(exit);
+    b.terminate(KirTerminator::Return);
+    b.set_workgroup_size([NORM_BLOCK, 1, 1]);
+    b.set_launch_bounds(NORM_BLOCK, None);
+    b.finalize()
 }
 
 fn build_impl(op: NormOp, source: RowSource, output: Storage) -> KernelIR {

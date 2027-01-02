@@ -96,7 +96,10 @@ enum Observed {
 fn observe(tensor_ptr: i64) -> Observed {
     let host = crate::weight_stream::mirror_is_registered(tensor_ptr);
     let sr = crate::sr_bf16::srbf16_is_registered(tensor_ptr);
+    #[cfg(feature = "experimental-cpdt")]
     let shard = crate::zero::zero3_is_registered(tensor_ptr);
+    #[cfg(not(feature = "experimental-cpdt"))]
+    let shard = false;
     match (host, sr, shard) {
         (false, false, false) => Observed::Nowhere,
         (true, false, false) => Observed::HostMirror,

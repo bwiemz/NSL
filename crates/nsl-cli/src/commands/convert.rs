@@ -186,13 +186,35 @@ fn convert_safetensors_to_nslm(input_path: &std::path::Path, output_path: &std::
                 }
                 out
             }
-            dtype @ (safetensors::Dtype::I32 | safetensors::Dtype::I64) => {
-                // Refuses an integer f32 cannot hold, as the loaders do.
-                nsl_runtime::safetensors_io::convert_to_f32(dtype, view.data())
-                    .map_err(|e| format!("safetensors tensor '{name}': {e}"))?
-                    .iter()
-                    .flat_map(|v| v.to_le_bytes())
-                    .collect()
+            safetensors::Dtype::I32 => {
+                let raw = view.data();
+                let mut out = Vec::with_capacity(raw.len());
+                for chunk in raw.chunks_exact(4) {
+                    let v = i64::from(i32::from_le_bytes(chunk.try_into().unwrap()));
+                    let f = v as f32;
+                    if f as i128 != i128::from(v) {
+                        return Err(format!(
+                            "safetensors tensor '{name}': the integer {v} cannot be held exactly by an f32 tensor (integers up to 2^24 can)"
+                        ));
+                    }
+                    out.extend_from_slice(&f.to_le_bytes());
+                }
+                out
+            }
+            safetensors::Dtype::I64 => {
+                let raw = view.data();
+                let mut out = Vec::with_capacity(raw.len() / 2);
+                for chunk in raw.chunks_exact(8) {
+                    let v = i64::from_le_bytes(chunk.try_into().unwrap());
+                    let f = v as f32;
+                    if f as i128 != i128::from(v) {
+                        return Err(format!(
+                            "safetensors tensor '{name}': the integer {v} cannot be held exactly by an f32 tensor (integers up to 2^24 can)"
+                        ));
+                    }
+                    out.extend_from_slice(&f.to_le_bytes());
+                }
+                out
             }
             other => {
                 return Err(format!(

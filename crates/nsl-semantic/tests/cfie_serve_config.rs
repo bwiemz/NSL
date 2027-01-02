@@ -2,6 +2,8 @@
 //! `max_seq` keys and the nested `sampling:` / `speculative:` sections —
 //! and the refusal of every request nothing would honour.
 
+#![cfg(feature = "experimental-cfie")]
+
 use nsl_errors::FileId;
 use nsl_lexer::Interner;
 

@@ -1,11 +1,11 @@
 model Layer(dim: int):
-    w: Tensor = randn([dim, dim])
+    param w: Tensor = randn([dim, dim])
 
     fn forward(self, x: Tensor) -> Tensor:
         return x @ self.w
 
 model Stack(dim: int):
-    layers: [Layer; 3] = Layer(dim)
+    param layers: [Layer; 3] = Layer(dim)
 
     fn forward(self, x: Tensor) -> Tensor:
         let h = x

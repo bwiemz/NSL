@@ -5,8 +5,8 @@
 from nsl.nn.losses import mse_loss
 
 model SumBcast:
-    w: Tensor = (arange(16).reshape([4, 4])) * 0.05 - full([4, 4], 0.3)
-    v: Tensor = ones([4, 4]) * 0.1
+    param w: Tensor = (arange(16).reshape([4, 4])) * 0.05 - full([4, 4], 0.3)
+    param v: Tensor = ones([4, 4]) * 0.1
 
     fn forward(self, x: Tensor) -> Tensor:
         return x @ self.w + sum(x @ self.v)

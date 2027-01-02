@@ -122,6 +122,15 @@ pub fn kernel_name(add: bool, slots: u32) -> String {
     )
 }
 
+/// Fast warp-butterfly variant name (`cols` reduction via `warp_sum` +
+/// `tree_of_eight` instead of thread-0's 256-iteration serial loop).
+pub fn fast_kernel_name(add: bool, slots: u32) -> String {
+    format!(
+        "nsl_rmsnorm_bwd_fused{}_f32_s{slots}_fast",
+        if add { "_add" } else { "" }
+    )
+}
+
 /// The parameter names, in launch order.
 pub fn params(add: bool) -> &'static [&'static str] {
     if add {
@@ -243,6 +252,16 @@ fn region(name: &str, floats: u32) -> SmemRegion {
 /// done:   partial[c·cols + k_s] = acc_s
 /// ```
 pub fn build(add: bool, slots: u32) -> KernelIR {
+    build_impl(add, slots, false)
+}
+
+/// Warp-butterfly + `tree_of_eight` variant eliminating thread-0's
+/// 256-iteration serial shared-memory reduction per row (80 B SMEM/CTA).
+pub fn build_fast(add: bool, slots: u32) -> KernelIR {
+    build_impl(add, slots, true)
+}
+
+fn build_impl(add: bool, slots: u32, fast_warp: bool) -> KernelIR {
     use AddressSpace::{Global, Shared};
     use KirType::{F32, U32, U64};
     assert!(
@@ -250,7 +269,12 @@ pub fn build(add: bool, slots: u32) -> KernelIR {
         "rmsnorm_bwd: {slots} slots"
     );
     let names = params(add);
-    let mut b = KirBuilder::new(&kernel_name(add, slots));
+    let name = if fast_warp {
+        fast_kernel_name(add, slots)
+    } else {
+        kernel_name(add, slots)
+    };
+    let mut b = KirBuilder::new(&name);
     let dy = b.add_param(names[0], f32_ptr(), Global);
     let x = b.add_param(names[1], f32_ptr(), Global);
     let gamma = b.add_param(names[2], f32_ptr(), Global);
@@ -262,15 +286,26 @@ pub fn build(add: bool, slots: u32) -> KernelIR {
     let cols = b.add_param(names[at + 2], U64, Global);
     let eps = b.add_param(names[at + 3], F32, Global);
     let chunk_rows = b.add_param(names[at + 4], U64, Global);
-    b.set_smem_layout(SmemLayout {
-        regions: vec![
-            region("ssq", FUSED_BLOCK),
-            region("sdwx", FUSED_BLOCK),
-            region("swarp", WARPS),
-            region("bcast", 4),
-        ],
-        dynamic: false,
-    });
+    if fast_warp {
+        b.set_smem_layout(SmemLayout {
+            regions: vec![
+                region("swarp", WARPS),
+                region("swarp2", WARPS),
+                region("bcast", 4),
+            ],
+            dynamic: false,
+        });
+    } else {
+        b.set_smem_layout(SmemLayout {
+            regions: vec![
+                region("ssq", FUSED_BLOCK),
+                region("sdwx", FUSED_BLOCK),
+                region("swarp", WARPS),
+                region("bcast", 4),
+            ],
+            dynamic: false,
+        });
+    }
     let n = slots as usize;
     let last = n - 1;
 
@@ -281,9 +316,15 @@ pub fn build(add: bool, slots: u32) -> KernelIR {
     let put = b.new_block();
     let sync1 = b.new_block();
     let first = b.new_block();
-    let fold_head = b.new_block();
-    let fold_step = b.new_block();
-    let fold_done = b.new_block();
+    let fold_blocks = (!fast_warp).then(|| {
+        let fh = b.new_block();
+        let fs = b.new_block();
+        let fd = b.new_block();
+        let fi = b.add_block_param(fh, U32);
+        let t1 = b.add_block_param(fh, F32);
+        let t2 = b.add_block_param(fh, F32);
+        (fh, fs, fd, fi, t1, t2)
+    });
     let sync2 = b.new_block();
     let st_last = b.new_block();
     let cont = b.new_block();
@@ -292,9 +333,6 @@ pub fn build(add: bool, slots: u32) -> KernelIR {
     let exit = b.new_block();
     let i = b.add_block_param(row_head, U64);
     let acc: Vec<VarId> = (0..n).map(|_| b.add_block_param(row_head, F32)).collect();
-    let fi = b.add_block_param(fold_head, U32);
-    let t1 = b.add_block_param(fold_head, F32);
-    let t2 = b.add_block_param(fold_head, F32);
 
     b.set_block(entry);
     let c32 = var(&mut b, U32);
@@ -332,15 +370,28 @@ pub fn build(add: bool, slots: u32) -> KernelIR {
     let idx: Vec<VarId> = (0..n)
         .map(|s| if s == last { k_last } else { ks[s] })
         .collect();
+    let gv: Vec<VarId> = idx
+        .iter()
+        .map(|&k| load_at(&mut b, Global, gamma, k))
+        .collect();
     let shared = |b: &mut KirBuilder, r: u32| {
         let p = var(b, KirType::Ptr(Box::new(F32), Shared));
         b.emit(KirOp::SharedRegion { dst: p, region: r });
         p
     };
-    let ssq = shared(&mut b, 0);
-    let sdwx = shared(&mut b, 1);
-    let swarp = shared(&mut b, 2);
-    let bcast = shared(&mut b, 3);
+    let (ssq, sdwx, swarp, bcast) = if fast_warp {
+        let s1 = shared(&mut b, 0);
+        let s2 = shared(&mut b, 1);
+        let bc = shared(&mut b, 2);
+        (s1, s2, s1, bc)
+    } else {
+        (
+            shared(&mut b, 0),
+            shared(&mut b, 1),
+            shared(&mut b, 2),
+            shared(&mut b, 3),
+        )
+    };
     let zeros: Vec<VarId> = (0..n)
         .map(|_| konst(&mut b, F32, ConstValue::F32(0.0)))
         .collect();
@@ -376,10 +427,6 @@ pub fn build(add: bool, slots: u32) -> KernelIR {
         .iter()
         .map(|&k| load_at(&mut b, Global, dy_row, k))
         .collect();
-    let gv: Vec<VarId> = idx
-        .iter()
-        .map(|&k| load_at(&mut b, Global, gamma, k))
-        .collect();
     // The residual is read with the row, not after the barriers: its load
     // latency then overlaps the reductions (measured 2-12 us a launch at the
     // recipe shapes).
@@ -401,23 +448,41 @@ pub fn build(add: bool, slots: u32) -> KernelIR {
             (s1, s2) = (s1n, s2n);
         }
     }
-    store_at(&mut b, Shared, ssq, tid32, s1);
-    store_at(&mut b, Shared, sdwx, tid32, s2);
-    let wsum = warp_sum(&mut b, s1);
-    let zero32 = konst(&mut b, U32, ConstValue::U32(0));
-    let not_lane0 = cmp(&mut b, lane, zero32, CmpOp::Ne);
-    b.terminate(KirTerminator::CondBranch(
-        not_lane0,
-        KirEdge::to(sync1),
-        KirEdge::to(put),
-    ));
+    if fast_warp {
+        let wsum1 = warp_sum(&mut b, s1);
+        let wsum2 = warp_sum(&mut b, s2);
+        let zero32 = konst(&mut b, U32, ConstValue::U32(0));
+        let not_lane0 = cmp(&mut b, lane, zero32, CmpOp::Ne);
+        b.terminate(KirTerminator::CondBranch(
+            not_lane0,
+            KirEdge::to(sync1),
+            KirEdge::to(put),
+        ));
 
-    b.set_block(put);
-    store_at(&mut b, Shared, swarp, warp, wsum);
-    b.terminate(KirTerminator::Branch(KirEdge::to(sync1)));
+        b.set_block(put);
+        store_at(&mut b, Shared, ssq, warp, wsum1);
+        store_at(&mut b, Shared, sdwx, warp, wsum2);
+        b.terminate(KirTerminator::Branch(KirEdge::to(sync1)));
+    } else {
+        store_at(&mut b, Shared, ssq, tid32, s1);
+        store_at(&mut b, Shared, sdwx, tid32, s2);
+        let wsum = warp_sum(&mut b, s1);
+        let zero32 = konst(&mut b, U32, ConstValue::U32(0));
+        let not_lane0 = cmp(&mut b, lane, zero32, CmpOp::Ne);
+        b.terminate(KirTerminator::CondBranch(
+            not_lane0,
+            KirEdge::to(sync1),
+            KirEdge::to(put),
+        ));
+
+        b.set_block(put);
+        store_at(&mut b, Shared, swarp, warp, wsum);
+        b.terminate(KirTerminator::Branch(KirEdge::to(sync1)));
+    }
 
     b.set_block(sync1);
     b.emit(KirOp::Barrier);
+    let zero32 = konst(&mut b, U32, ConstValue::U32(0));
     let not_first = cmp(&mut b, tid32, zero32, CmpOp::Ne);
     b.terminate(KirTerminator::CondBranch(
         not_first,
@@ -425,58 +490,84 @@ pub fn build(add: bool, slots: u32) -> KernelIR {
         KirEdge::to(first),
     ));
 
-    // Thread 0: the dx kernel's serial fold, then the rinv kernel's tree.
+    // Thread 0: either the fast warp tree or the legacy serial fold.
     b.set_block(first);
-    let ntid = var(&mut b, U32);
-    b.emit(KirOp::BlockDim(ntid, 0));
-    let one32 = konst(&mut b, U32, ConstValue::U32(1));
-    b.terminate(KirTerminator::Branch(KirEdge::with(
-        fold_head,
-        vec![one32, s1, s2],
-    )));
+    if let Some((fold_head, fold_step, fold_done, fi, t1, t2)) = fold_blocks {
+        let ntid = var(&mut b, U32);
+        b.emit(KirOp::BlockDim(ntid, 0));
+        let one32 = konst(&mut b, U32, ConstValue::U32(1));
+        b.terminate(KirTerminator::Branch(KirEdge::with(
+            fold_head,
+            vec![one32, s1, s2],
+        )));
 
-    b.set_block(fold_head);
-    let fend = cmp(&mut b, fi, ntid, CmpOp::Ge);
-    b.terminate(KirTerminator::CondBranch(
-        fend,
-        KirEdge::to(fold_done),
-        KirEdge::to(fold_step),
-    ));
+        b.set_block(fold_head);
+        let fend = cmp(&mut b, fi, ntid, CmpOp::Ge);
+        b.terminate(KirTerminator::CondBranch(
+            fend,
+            KirEdge::to(fold_done),
+            KirEdge::to(fold_step),
+        ));
 
-    b.set_block(fold_step);
-    let o1 = load_at(&mut b, Shared, ssq, fi);
-    let t1n = op2(&mut b, F32, KirOp::AddRn, t1, o1);
-    let o2 = load_at(&mut b, Shared, sdwx, fi);
-    let t2n = op2(&mut b, F32, KirOp::AddRn, t2, o2);
-    let one32b = konst(&mut b, U32, ConstValue::U32(1));
-    let fi_next = op2(&mut b, U32, KirOp::Add, fi, one32b);
-    b.terminate(KirTerminator::Branch(KirEdge::with(
-        fold_head,
-        vec![fi_next, t1n, t2n],
-    )));
+        b.set_block(fold_step);
+        let o1 = load_at(&mut b, Shared, ssq, fi);
+        let t1n = op2(&mut b, F32, KirOp::AddRn, t1, o1);
+        let o2 = load_at(&mut b, Shared, sdwx, fi);
+        let t2n = op2(&mut b, F32, KirOp::AddRn, t2, o2);
+        let one32b = konst(&mut b, U32, ConstValue::U32(1));
+        let fi_next = op2(&mut b, U32, KirOp::Add, fi, one32b);
+        b.terminate(KirTerminator::Branch(KirEdge::with(
+            fold_head,
+            vec![fi_next, t1n, t2n],
+        )));
 
-    b.set_block(fold_done);
-    let m = per_column(&mut b, t1, cols);
-    let v = op2(&mut b, F32, KirOp::AddRn, m, eps);
-    let r = op1(&mut b, F32, KirOp::Rsqrt, v);
-    let cap = konst(&mut b, F32, ConstValue::F32(RINV_MAX));
-    let rc = op2(&mut b, F32, KirOp::Min, r, cap);
-    let b0 = konst(&mut b, U32, ConstValue::U32(0));
-    let b1 = konst(&mut b, U32, ConstValue::U32(1));
-    let b2 = konst(&mut b, U32, ConstValue::U32(2));
-    store_at(&mut b, Shared, bcast, b0, rc);
-    store_at(&mut b, Shared, bcast, b1, t2);
-    let tsum = tree_of_eight(&mut b, swarp, zero32, 1);
-    let nf = var(&mut b, F32);
-    b.emit(KirOp::Cast(nf, cols, F32));
-    let mean = op2(&mut b, F32, KirOp::Div, tsum, nf);
-    let shifted = op2(&mut b, F32, KirOp::AddRn, mean, eps);
-    let root = var(&mut b, F32);
-    b.emit(KirOp::Sqrt(root, shifted));
-    let onef = konst(&mut b, F32, ConstValue::F32(1.0));
-    let rinv_g = op2(&mut b, F32, KirOp::Div, onef, root);
-    store_at(&mut b, Shared, bcast, b2, rinv_g);
-    b.terminate(KirTerminator::Branch(KirEdge::to(sync2)));
+        b.set_block(fold_done);
+        let m = per_column(&mut b, t1, cols);
+        let v = op2(&mut b, F32, KirOp::AddRn, m, eps);
+        let r = op1(&mut b, F32, KirOp::Rsqrt, v);
+        let cap = konst(&mut b, F32, ConstValue::F32(RINV_MAX));
+        let rc = op2(&mut b, F32, KirOp::Min, r, cap);
+        let b0 = konst(&mut b, U32, ConstValue::U32(0));
+        let b1 = konst(&mut b, U32, ConstValue::U32(1));
+        let b2 = konst(&mut b, U32, ConstValue::U32(2));
+        store_at(&mut b, Shared, bcast, b0, rc);
+        store_at(&mut b, Shared, bcast, b1, t2);
+        let tsum = tree_of_eight(&mut b, swarp, zero32, 1);
+        let nf = var(&mut b, F32);
+        b.emit(KirOp::Cast(nf, cols, F32));
+        let mean = op2(&mut b, F32, KirOp::Div, tsum, nf);
+        let shifted = op2(&mut b, F32, KirOp::AddRn, mean, eps);
+        let root = var(&mut b, F32);
+        b.emit(KirOp::Sqrt(root, shifted));
+        let onef = konst(&mut b, F32, ConstValue::F32(1.0));
+        let rinv_g = op2(&mut b, F32, KirOp::Div, onef, root);
+        store_at(&mut b, Shared, bcast, b2, rinv_g);
+        b.terminate(KirTerminator::Branch(KirEdge::to(sync2)));
+    } else {
+        let z0 = konst(&mut b, U32, ConstValue::U32(0));
+        let t1_all = tree_of_eight(&mut b, ssq, z0, 1);
+        let t2_all = tree_of_eight(&mut b, sdwx, z0, 1);
+        let m = per_column(&mut b, t1_all, cols);
+        let v = op2(&mut b, F32, KirOp::AddRn, m, eps);
+        let r = op1(&mut b, F32, KirOp::Rsqrt, v);
+        let cap = konst(&mut b, F32, ConstValue::F32(RINV_MAX));
+        let rc = op2(&mut b, F32, KirOp::Min, r, cap);
+        let b0 = konst(&mut b, U32, ConstValue::U32(0));
+        let b1 = konst(&mut b, U32, ConstValue::U32(1));
+        let b2 = konst(&mut b, U32, ConstValue::U32(2));
+        store_at(&mut b, Shared, bcast, b0, rc);
+        store_at(&mut b, Shared, bcast, b1, t2_all);
+        let nf = var(&mut b, F32);
+        b.emit(KirOp::Cast(nf, cols, F32));
+        let mean = op2(&mut b, F32, KirOp::Div, t1_all, nf);
+        let shifted = op2(&mut b, F32, KirOp::AddRn, mean, eps);
+        let root = var(&mut b, F32);
+        b.emit(KirOp::Sqrt(root, shifted));
+        let onef = konst(&mut b, F32, ConstValue::F32(1.0));
+        let rinv_g = op2(&mut b, F32, KirOp::Div, onef, root);
+        store_at(&mut b, Shared, bcast, b2, rinv_g);
+        b.terminate(KirTerminator::Branch(KirEdge::to(sync2)));
+    }
 
     // Pass 2: dx as the dx kernel writes it, and the column sums.
     b.set_block(sync2);
@@ -567,6 +658,11 @@ pub fn build(add: bool, slots: u32) -> KernelIR {
 /// If the built kernel fails verification: a bug in this module.
 pub fn ptx(add: bool, slots: u32) -> Vec<u8> {
     verified_ptx(build(add, slots))
+}
+
+/// [`build_fast`] lowered to a NUL-terminated PTX module.
+pub fn ptx_fast(add: bool, slots: u32) -> Vec<u8> {
+    verified_ptx(build_fast(add, slots))
 }
 
 #[cfg(test)]

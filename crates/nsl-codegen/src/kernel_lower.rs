@@ -34,10 +34,13 @@
 
 use std::collections::{BTreeSet, HashMap};
 
+use nsl_ast::arena::AstArena;
 use nsl_ast::block::KernelDef;
-use nsl_ast::expr::{Expr, ExprKind, SubscriptKind};
+use nsl_ast::expr::{ExprKind, SubscriptKind};
+use nsl_ast::ExprId;
 use nsl_ast::operator::{AssignOp, BinOp, UnaryOp};
-use nsl_ast::stmt::{Block, Stmt, StmtKind};
+use nsl_ast::stmt::{Block, StmtKind};
+use nsl_ast::StmtId;
 use nsl_ast::types::TypeExprKind;
 use nsl_lexer::Interner;
 
@@ -82,6 +85,9 @@ pub(crate) fn stmt_kind_name(kind: &StmtKind) -> &'static str {
         StmtKind::DatatypeDef(_) => "datatype definition",
         StmtKind::ServeBlock(_) => "serve block",
         StmtKind::Decorated { .. } => "decorated statement",
+        StmtKind::Fail(_) => "fail statement",
+        StmtKind::Provide { .. } => "provide block",
+        StmtKind::WithGrad { .. } => "with grad block",
         StmtKind::Expr(_) => "expression statement",
     }
 }
@@ -112,6 +118,9 @@ pub(crate) fn expr_kind_name(kind: &ExprKind) -> &'static str {
         ExprKind::IfExpr { .. } => "if expression",
         ExprKind::Range { .. } => "range expression",
         ExprKind::Paren(_) => "parenthesized expression",
+        ExprKind::TryPropagate(_) => "propagation expression",
+        ExprKind::Catch { .. } => "catch expression",
+        ExprKind::Coalesce { .. } => "coalesce expression",
         ExprKind::Error => "parse-error expression",
     }
 }
@@ -237,16 +246,18 @@ fn is_aggregate_type_name(name: &str) -> bool {
 /// Tensor/Param/Buffer parameters become `Ptr(element_type, Global)`.
 /// Named scalar types (int, float, etc.) become their scalar KIR type.
 /// Parameters without type annotations default to `Ptr(F32, Global)`.
-pub fn build_param_type_map(kernel: &KernelDef, interner: &Interner) -> HashMap<String, KirType> {
+pub fn build_param_type_map(
+    arena: &AstArena,
+    kernel: &KernelDef,
+    interner: &Interner,
+) -> HashMap<String, KirType> {
     let mut map = HashMap::new();
 
-    for param in &kernel.params {
+    for param in arena.params(kernel.params) {
         let pname = interner.resolve(param.name.0).unwrap_or("_p").to_string();
-        let kir_type = if let Some(type_ann) = &param.type_ann {
-            match &type_ann.kind {
-                TypeExprKind::Tensor { dtype, .. }
-                | TypeExprKind::Param { dtype, .. }
-                | TypeExprKind::Buffer { dtype, .. } => {
+        let kir_type = if let Some(type_ann) = param.type_ann {
+            match arena.type_kind(type_ann) {
+                TypeExprKind::Tensor { dtype, .. } => {
                     let dtype_str = interner.resolve(dtype.0).unwrap_or("f32");
                     let elem = dtype_str_to_kir(dtype_str);
                     KirType::Ptr(Box::new(elem), AddressSpace::Global)
@@ -285,101 +296,154 @@ pub fn build_param_type_map(kernel: &KernelDef, interner: &Interner) -> HashMap<
 // @autotune constant substitution
 // ---------------------------------------------------------------------------
 
-/// Clone `kernel` with every `Ident` whose name appears in `constants`
+/// Return `kernel` with every `Ident` whose name appears in `constants`
 /// replaced by that `IntLiteral`. `@autotune` generates one variant per
 /// parameter combination (e.g. BLOCK_SIZE=128, TILE_SIZE=32) this way, and
 /// the module-level constant a kernel body names becomes a literal before
 /// lowering, so an unsubstituted one is still the "unknown identifier"
 /// refusal below.
 pub fn substitute_constants(
+    arena: &mut AstArena,
     kernel: &KernelDef,
     interner: &Interner,
     constants: &HashMap<String, i64>,
 ) -> KernelDef {
     let mut kernel = kernel.clone();
     if !constants.is_empty() {
-        substitute_block_constants(&mut kernel.body, interner, constants);
+        kernel.body = substitute_block_constants(arena, kernel.body, interner, constants);
     }
     kernel
 }
 
-fn substitute_block_constants(block: &mut Block, interner: &Interner, constants: &HashMap<String, i64>) {
-    for stmt in &mut block.stmts {
-        substitute_stmt_constants(stmt, interner, constants);
+fn substitute_block_constants(
+    arena: &mut AstArena,
+    block: Block,
+    interner: &Interner,
+    constants: &HashMap<String, i64>,
+) -> Block {
+    let stmt_ids: Vec<StmtId> = arena.stmts(block.stmts).to_vec();
+    let mut new_stmts = Vec::with_capacity(stmt_ids.len());
+    for stmt_id in stmt_ids {
+        new_stmts.push(substitute_stmt_constants(arena, stmt_id, interner, constants));
     }
+    let stmts = arena.alloc_stmts(new_stmts);
+    Block { stmts, span: block.span }
 }
 
-fn substitute_stmt_constants(stmt: &mut Stmt, interner: &Interner, constants: &HashMap<String, i64>) {
-    match &mut stmt.kind {
-        StmtKind::VarDecl { value: Some(expr), .. } => {
-            substitute_expr_constants(expr, interner, constants);
+fn substitute_stmt_constants(
+    arena: &mut AstArena,
+    stmt_id: StmtId,
+    interner: &Interner,
+    constants: &HashMap<String, i64>,
+) -> StmtId {
+    let span = arena.stmt_span(stmt_id);
+    let new_kind = match arena.stmt_kind(stmt_id).clone() {
+        StmtKind::VarDecl { is_const, pattern, type_ann, value: Some(expr) } => {
+            let new_expr = substitute_expr_constants(arena, expr, interner, constants);
+            StmtKind::VarDecl { is_const, pattern, type_ann, value: Some(new_expr) }
         }
-        StmtKind::Expr(expr) => substitute_expr_constants(expr, interner, constants),
-        StmtKind::Assign { target, value, .. } => {
-            substitute_expr_constants(target, interner, constants);
-            substitute_expr_constants(value, interner, constants);
+        StmtKind::Expr(expr) => {
+            let new_expr = substitute_expr_constants(arena, expr, interner, constants);
+            StmtKind::Expr(new_expr)
+        }
+        StmtKind::Assign { target, op, value } => {
+            let target = substitute_expr_constants(arena, target, interner, constants);
+            let value = substitute_expr_constants(arena, value, interner, constants);
+            StmtKind::Assign { target, op, value }
         }
         StmtKind::If { condition, then_block, elif_clauses, else_block } => {
-            substitute_expr_constants(condition, interner, constants);
-            substitute_block_constants(then_block, interner, constants);
-            for (elif_cond, elif_block) in elif_clauses {
-                substitute_expr_constants(elif_cond, interner, constants);
-                substitute_block_constants(elif_block, interner, constants);
+            let condition = substitute_expr_constants(arena, condition, interner, constants);
+            let then_block = substitute_block_constants(arena, then_block, interner, constants);
+            let elifs: Vec<(ExprId, Block)> = arena.elifs(elif_clauses).to_vec();
+            let mut new_elifs = Vec::with_capacity(elifs.len());
+            for (elif_cond, elif_block) in elifs {
+                let c = substitute_expr_constants(arena, elif_cond, interner, constants);
+                let b = substitute_block_constants(arena, elif_block, interner, constants);
+                new_elifs.push((c, b));
             }
-            if let Some(else_blk) = else_block {
-                substitute_block_constants(else_blk, interner, constants);
-            }
+            let elif_clauses = arena.alloc_elifs(new_elifs);
+            let else_block = else_block.map(|b| substitute_block_constants(arena, b, interner, constants));
+            StmtKind::If { condition, then_block, elif_clauses, else_block }
         }
-        StmtKind::For { iterable, body, .. } => {
-            substitute_expr_constants(iterable, interner, constants);
-            substitute_block_constants(body, interner, constants);
+        StmtKind::For { pattern, iterable, body } => {
+            let iterable = substitute_expr_constants(arena, iterable, interner, constants);
+            let body = substitute_block_constants(arena, body, interner, constants);
+            StmtKind::For { pattern, iterable, body }
         }
         StmtKind::While { condition, body } => {
-            substitute_expr_constants(condition, interner, constants);
-            substitute_block_constants(body, interner, constants);
+            let condition = substitute_expr_constants(arena, condition, interner, constants);
+            let body = substitute_block_constants(arena, body, interner, constants);
+            StmtKind::While { condition, body }
         }
-        StmtKind::Return(Some(expr)) => substitute_expr_constants(expr, interner, constants),
-        _ => {}
-    }
+        StmtKind::Return(Some(expr)) => {
+            let expr = substitute_expr_constants(arena, expr, interner, constants);
+            StmtKind::Return(Some(expr))
+        }
+        _ => return stmt_id,
+    };
+    arena.alloc_stmt(new_kind, span)
 }
 
-fn substitute_expr_constants(expr: &mut Expr, interner: &Interner, constants: &HashMap<String, i64>) {
-    match &mut expr.kind {
+fn substitute_expr_constants(
+    arena: &mut AstArena,
+    expr_id: ExprId,
+    interner: &Interner,
+    constants: &HashMap<String, i64>,
+) -> ExprId {
+    let span = arena.expr_span(expr_id);
+    let new_kind = match arena.expr_kind(expr_id).clone() {
         ExprKind::Ident(sym) => {
             if let Some(name) = interner.resolve(sym.0)
                 && let Some(&value) = constants.get(name)
             {
-                expr.kind = ExprKind::IntLiteral(value);
+                ExprKind::IntLiteral(value)
+            } else {
+                return expr_id;
             }
         }
-        ExprKind::BinaryOp { left, right, .. } => {
-            substitute_expr_constants(left, interner, constants);
-            substitute_expr_constants(right, interner, constants);
+        ExprKind::BinaryOp { left, op, right } => {
+            let left = substitute_expr_constants(arena, left, interner, constants);
+            let right = substitute_expr_constants(arena, right, interner, constants);
+            ExprKind::BinaryOp { left, op, right }
         }
-        ExprKind::UnaryOp { operand, .. } => substitute_expr_constants(operand, interner, constants),
-        ExprKind::Paren(inner) => substitute_expr_constants(inner, interner, constants),
+        ExprKind::UnaryOp { op, operand } => {
+            let operand = substitute_expr_constants(arena, operand, interner, constants);
+            ExprKind::UnaryOp { op, operand }
+        }
+        ExprKind::Paren(inner) => {
+            let inner = substitute_expr_constants(arena, inner, interner, constants);
+            ExprKind::Paren(inner)
+        }
         ExprKind::Call { callee, args } => {
-            substitute_expr_constants(callee, interner, constants);
-            for arg in args {
-                substitute_expr_constants(&mut arg.value, interner, constants);
+            let callee = substitute_expr_constants(arena, callee, interner, constants);
+            let arg_vec: Vec<nsl_ast::expr::Arg> = arena.args(args).to_vec();
+            let mut new_args = Vec::with_capacity(arg_vec.len());
+            for mut arg in arg_vec {
+                arg.value = substitute_expr_constants(arena, arg.value, interner, constants);
+                new_args.push(arg);
             }
+            let args = arena.alloc_args(new_args);
+            ExprKind::Call { callee, args }
         }
         ExprKind::Subscript { object, index } => {
-            substitute_expr_constants(object, interner, constants);
-            if let SubscriptKind::Index(idx_expr) = index.as_mut() {
-                substitute_expr_constants(idx_expr, interner, constants);
-            }
+            let object = substitute_expr_constants(arena, object, interner, constants);
+            let index = match arena.subscript(index).clone() {
+                SubscriptKind::Index(idx_expr) => {
+                    let idx_expr = substitute_expr_constants(arena, idx_expr, interner, constants);
+                    arena.alloc_subscript(SubscriptKind::Index(idx_expr))
+                }
+                _ => index,
+            };
+            ExprKind::Subscript { object, index }
         }
-        ExprKind::Range { start, end, .. } => {
-            if let Some(s) = start {
-                substitute_expr_constants(s, interner, constants);
-            }
-            if let Some(e) = end {
-                substitute_expr_constants(e, interner, constants);
-            }
+        ExprKind::Range { start, end, inclusive } => {
+            let start = start.map(|s| substitute_expr_constants(arena, s, interner, constants));
+            let end = end.map(|e| substitute_expr_constants(arena, e, interner, constants));
+            ExprKind::Range { start, end, inclusive }
         }
-        _ => {} // Literals and other leaf nodes: no substitution needed
-    }
+        _ => return expr_id,
+    };
+    arena.alloc_expr(new_kind, span)
 }
 
 // ---------------------------------------------------------------------------
@@ -389,6 +453,7 @@ fn substitute_expr_constants(expr: &mut Expr, interner: &Interner, constants: &H
 /// Lower a KernelDef AST node into a verified KernelIR.
 ///
 /// Parameters:
+/// - `arena`: the AST arena holding the kernel's nodes
 /// - `kernel`: the parsed kernel AST
 /// - `interner`: string interner for resolving symbol names
 /// - `_target`: the GPU target (the lowering is target-neutral; the caller
@@ -398,6 +463,7 @@ fn substitute_expr_constants(expr: &mut Expr, interner: &Interner, constants: &H
 /// `backend_ptx::lower_kir_to_ptx`), or a `CodegenError` refusal when the
 /// kernel body uses a construct outside the supported set.
 pub fn lower_kernel_to_ir(
+    arena: &AstArena,
     kernel: &KernelDef,
     interner: &Interner,
     _target: GpuTarget,
@@ -408,12 +474,12 @@ pub fn lower_kernel_to_ir(
         .to_string();
 
     // Build type map from AST type annotations
-    let param_type_map = build_param_type_map(kernel, interner);
+    let param_type_map = build_param_type_map(arena, kernel, interner);
 
     let mut lowerer = KernelLowerer::new(&name);
 
     // Map kernel parameters to KirParams using their AST types.
-    for param in &kernel.params {
+    for param in arena.params(kernel.params) {
         let pname = interner.resolve(param.name.0).unwrap_or("_p").to_string();
         let kir_type = param_type_map
             .get(&pname)
@@ -437,7 +503,7 @@ pub fn lower_kernel_to_ir(
     lowerer.set_block(entry);
 
     // Lower body statements
-    lower_block(&mut lowerer, &kernel.body, interner)?;
+    lower_block(&mut lowerer, arena, &kernel.body, interner)?;
 
     // Terminate the current block if the body did not (a trailing `return`
     // or `break` already did).
@@ -466,32 +532,39 @@ pub fn lower_kernel_to_ir(
 
 /// [`lower_kernel_to_ir`] after [`substitute_constants`].
 pub fn lower_kernel_to_ir_with_constants(
+    arena: &AstArena,
     kernel: &KernelDef,
     interner: &Interner,
     target: GpuTarget,
     constants: &HashMap<String, i64>,
 ) -> Result<KernelIR, CodegenError> {
     if constants.is_empty() {
-        return lower_kernel_to_ir(kernel, interner, target);
+        return lower_kernel_to_ir(arena, kernel, interner, target);
     }
-    let kernel = substitute_constants(kernel, interner, constants);
-    lower_kernel_to_ir(&kernel, interner, target)
+    let mut local_arena = arena.clone();
+    let kernel = substitute_constants(&mut local_arena, kernel, interner, constants);
+    lower_kernel_to_ir(&local_arena, &kernel, interner, target)
 }
 
 /// The CUDA path in one call: AST → KIR → null-terminated PTX. What
 /// `KernelCompiler::compile` was before roadmap A2 step 3.
-pub fn compile_kernel_ptx(kernel: &KernelDef, interner: &Interner) -> Result<Vec<u8>, CodegenError> {
-    let ir = lower_kernel_to_ir(kernel, interner, GpuTarget::Cuda)?;
+pub fn compile_kernel_ptx(
+    arena: &AstArena,
+    kernel: &KernelDef,
+    interner: &Interner,
+) -> Result<Vec<u8>, CodegenError> {
+    let ir = lower_kernel_to_ir(arena, kernel, interner, GpuTarget::Cuda)?;
     Ok(crate::backend_ptx::lower_kir_to_ptx(&ir))
 }
 
 /// [`compile_kernel_ptx`] with `@autotune` constants substituted first.
 pub fn compile_kernel_ptx_with_constants(
+    arena: &AstArena,
     kernel: &KernelDef,
     interner: &Interner,
     constants: &HashMap<String, i64>,
 ) -> Result<Vec<u8>, CodegenError> {
-    let ir = lower_kernel_to_ir_with_constants(kernel, interner, GpuTarget::Cuda, constants)?;
+    let ir = lower_kernel_to_ir_with_constants(arena, kernel, interner, GpuTarget::Cuda, constants)?;
     Ok(crate::backend_ptx::lower_kir_to_ptx(&ir))
 }
 
@@ -588,10 +661,10 @@ impl KernelLowerer {
 
     /// The locals assigned anywhere inside `blocks` that are in scope now —
     /// the values a join or a loop header must carry.
-    fn carried_locals(&self, blocks: &[&Block], interner: &Interner) -> Vec<String> {
+    fn carried_locals(&self, arena: &AstArena, blocks: &[&Block], interner: &Interner) -> Vec<String> {
         let mut assigned = BTreeSet::new();
         for b in blocks {
-            assigned_names(b, interner, &mut assigned);
+            assigned_names(arena, b, interner, &mut assigned);
         }
         assigned
             .into_iter()
@@ -651,25 +724,25 @@ fn is_integer(ty: &KirType) -> bool {
 
 /// Every plain-identifier assignment target in `block`, recursing into
 /// nested `if` arms and loop bodies.
-fn assigned_names(block: &Block, interner: &Interner, out: &mut BTreeSet<String>) {
-    for stmt in &block.stmts {
-        match &stmt.kind {
+fn assigned_names(arena: &AstArena, block: &Block, interner: &Interner, out: &mut BTreeSet<String>) {
+    for &stmt_id in arena.stmts(block.stmts) {
+        match arena.stmt_kind(stmt_id) {
             StmtKind::Assign { target, .. } => {
-                if let ExprKind::Ident(sym) = &target.kind {
+                if let ExprKind::Ident(sym) = arena.expr_kind(*target) {
                     out.insert(interner.resolve(sym.0).unwrap_or("_").to_string());
                 }
             }
             StmtKind::If { then_block, elif_clauses, else_block, .. } => {
-                assigned_names(then_block, interner, out);
-                for (_, b) in elif_clauses {
-                    assigned_names(b, interner, out);
+                assigned_names(arena, then_block, interner, out);
+                for (_, b) in arena.elifs(*elif_clauses) {
+                    assigned_names(arena, b, interner, out);
                 }
                 if let Some(b) = else_block {
-                    assigned_names(b, interner, out);
+                    assigned_names(arena, b, interner, out);
                 }
             }
             StmtKind::For { body, .. } | StmtKind::While { body, .. } => {
-                assigned_names(body, interner, out);
+                assigned_names(arena, body, interner, out);
             }
             _ => {}
         }
@@ -679,19 +752,20 @@ fn assigned_names(block: &Block, interner: &Interner, out: &mut BTreeSet<String>
 /// Lower a block of statements.
 fn lower_block(
     lowerer: &mut KernelLowerer,
+    arena: &AstArena,
     block: &Block,
     interner: &Interner,
 ) -> Result<(), CodegenError> {
-    for stmt in &block.stmts {
+    for &stmt_id in arena.stmts(block.stmts) {
         if lowerer.terminated {
             return Err(lowerer
                 .refuse(
                     "a statement after `break`, `continue` or `return`",
                     "it can never run; remove it or move it before the jump",
                 )
-                .with_span_if_unset(stmt.span));
+                .with_span_if_unset(arena.stmt_span(stmt_id)));
         }
-        lower_stmt(lowerer, stmt, interner)?;
+        lower_stmt(lowerer, arena, stmt_id, interner)?;
     }
     Ok(())
 }
@@ -699,18 +773,25 @@ fn lower_block(
 /// Lower one kernel statement; an error raised beneath it leaves here
 /// pointing at the innermost statement or expression being lowered
 /// (`CodegenError::with_span_if_unset`, as in the Cranelift dispatchers).
-fn lower_stmt(lowerer: &mut KernelLowerer, stmt: &Stmt, interner: &Interner) -> Result<(), CodegenError> {
-    lower_stmt_dispatch(lowerer, stmt, interner).map_err(|e| e.with_span_if_unset(stmt.span))
+fn lower_stmt(
+    lowerer: &mut KernelLowerer,
+    arena: &AstArena,
+    stmt_id: StmtId,
+    interner: &Interner,
+) -> Result<(), CodegenError> {
+    lower_stmt_dispatch(lowerer, arena, stmt_id, interner)
+        .map_err(|e| e.with_span_if_unset(arena.stmt_span(stmt_id)))
 }
 
 fn lower_stmt_dispatch(
     lowerer: &mut KernelLowerer,
-    stmt: &Stmt,
+    arena: &AstArena,
+    stmt_id: StmtId,
     interner: &Interner,
 ) -> Result<(), CodegenError> {
-    match &stmt.kind {
+    match arena.stmt_kind(stmt_id) {
         StmtKind::VarDecl { pattern, value, type_ann, .. } => {
-            let nsl_ast::pattern::PatternKind::Ident(sym) = &pattern.kind else {
+            let nsl_ast::pattern::PatternKind::Ident(sym) = arena.pattern_kind(*pattern) else {
                 return Err(lowerer.refuse(
                     "destructuring `let` pattern",
                     "kernel locals must bind a single name, e.g. `let i = thread_id()`",
@@ -723,11 +804,11 @@ fn lower_stmt_dispatch(
                     "kernel locals must be initialized at declaration, e.g. `let i = thread_id()`",
                 ));
             };
-            let (mut var_id, mut ty) = lower_expr(lowerer, expr, interner)?;
+            let (mut var_id, mut ty) = lower_expr(lowerer, arena, *expr, interner)?;
             // `let x: f32 = 0` declares the local's type; the initializer
             // converts to it.
             if let Some(ann) = type_ann
-                && let TypeExprKind::Named(tsym) = &ann.kind
+                && let TypeExprKind::Named(tsym) = arena.type_kind(*ann)
             {
                 let declared = dtype_str_to_kir(interner.resolve(tsym.0).unwrap_or("f32"));
                 var_id = lowerer.cast_to(var_id, &ty, &declared)?;
@@ -739,15 +820,15 @@ fn lower_stmt_dispatch(
         }
         StmtKind::Expr(expr) => {
             // Expression statement (e.g., function call like sync_threads())
-            lower_expr(lowerer, expr, interner)?;
+            lower_expr(lowerer, arena, *expr, interner)?;
             Ok(())
         }
-        StmtKind::Assign { target, op, value } => lower_assign(lowerer, target, *op, value, interner),
+        StmtKind::Assign { target, op, value } => lower_assign(lowerer, arena, *target, *op, *value, interner),
         StmtKind::If { condition, then_block, elif_clauses, else_block } => {
-            lower_if(lowerer, condition, then_block, elif_clauses, else_block.as_ref(), interner)
+            lower_if(lowerer, arena, *condition, then_block, arena.elifs(*elif_clauses), else_block.as_ref(), interner)
         }
-        StmtKind::For { pattern, iterable, body } => lower_for(lowerer, pattern, iterable, body, interner),
-        StmtKind::While { condition, body } => lower_while(lowerer, condition, body, interner),
+        StmtKind::For { pattern, iterable, body } => lower_for(lowerer, arena, *pattern, *iterable, body, interner),
+        StmtKind::While { condition, body } => lower_while(lowerer, arena, *condition, body, interner),
         StmtKind::Break => {
             let Some(lp) = lowerer.loops.last() else {
                 return Err(lowerer.refuse("`break` outside a loop", KERNEL_SUPPORTED_HINT));
@@ -797,13 +878,14 @@ fn advance_induction(lowerer: &mut KernelLowerer, var: &str, step: i64) -> Resul
 /// element store through a pointer parameter.
 fn lower_assign(
     lowerer: &mut KernelLowerer,
-    target: &Expr,
+    arena: &AstArena,
+    target: ExprId,
     op: AssignOp,
-    value: &Expr,
+    value: ExprId,
     interner: &Interner,
 ) -> Result<(), CodegenError> {
     let bin = op.binary();
-    match &target.kind {
+    match arena.expr_kind(target) {
         ExprKind::Ident(sym) => {
             let name = interner.resolve(sym.0).unwrap_or("_").to_string();
             let Some(&cur) = lowerer.var_map.get(&name) else {
@@ -830,7 +912,7 @@ fn lower_assign(
                     "the loop advances it; copy it into another local to change it",
                 ));
             }
-            let (v, vty) = lower_expr(lowerer, value, interner)?;
+            let (v, vty) = lower_expr(lowerer, arena, value, interner)?;
             let (v, vty) = match bin {
                 Some(b) => lower_binop(lowerer, b, cur, declared.clone(), v, vty)?,
                 None => (v, vty),
@@ -840,7 +922,7 @@ fn lower_assign(
             Ok(())
         }
         ExprKind::Subscript { object, index } => {
-            let ExprKind::Ident(osym) = &object.kind else {
+            let ExprKind::Ident(osym) = arena.expr_kind(*object) else {
                 return Err(lowerer.refuse(
                     "a store through a non-identifier subscript base",
                     "only direct stores into a kernel parameter or local, \
@@ -862,14 +944,14 @@ fn lower_assign(
                 ));
             };
             let elem_ty = *elem;
-            let SubscriptKind::Index(idx_expr) = index.as_ref() else {
+            let SubscriptKind::Index(idx_expr) = arena.subscript(*index) else {
                 return Err(lowerer.refuse(
                     "slice / multi-dimensional store target",
                     "only single-element stores, e.g. `out[i] = v`, are supported",
                 ));
             };
-            let addr = lower_element_address(lowerer, base, &elem_ty, space, idx_expr, interner)?;
-            let (v, vty) = lower_expr(lowerer, value, interner)?;
+            let addr = lower_element_address(lowerer, arena, base, &elem_ty, space, *idx_expr, interner)?;
+            let (v, vty) = lower_expr(lowerer, arena, value, interner)?;
             let (v, vty) = match bin {
                 Some(b) => {
                     let cur = lowerer.builder.new_typed_var(elem_ty.clone());
@@ -893,20 +975,21 @@ fn lower_assign(
 /// `&base[idx]`: the index lowered to the `U32` offset `PtrOffset` takes.
 fn lower_element_address(
     lowerer: &mut KernelLowerer,
+    arena: &AstArena,
     base: VarId,
     elem_ty: &KirType,
     space: AddressSpace,
-    idx_expr: &Expr,
+    idx_expr: ExprId,
     interner: &Interner,
 ) -> Result<VarId, CodegenError> {
-    let (offset, oty) = lower_expr(lowerer, idx_expr, interner)?;
+    let (offset, oty) = lower_expr(lowerer, arena, idx_expr, interner)?;
     if !is_integer(&oty) {
         return Err(lowerer
             .refuse(
                 &format!("an index of type {oty:?}"),
                 "element indices are integers, e.g. `thread_id()` or `i + 1`",
             )
-            .with_span_if_unset(idx_expr.span));
+            .with_span_if_unset(arena.expr_span(idx_expr)));
     }
     let offset = lowerer.cast_to(offset, &oty, &KirType::U32)?;
     let addr = lowerer
@@ -922,26 +1005,27 @@ fn lower_element_address(
 /// its value of it.
 fn lower_if(
     lowerer: &mut KernelLowerer,
-    cond: &Expr,
+    arena: &AstArena,
+    cond: ExprId,
     then_block: &Block,
-    elif_clauses: &[(Expr, Block)],
+    elif_clauses: &[(ExprId, Block)],
     else_block: Option<&Block>,
     interner: &Interner,
 ) -> Result<(), CodegenError> {
     let mut arm_blocks: Vec<&Block> = vec![then_block];
     arm_blocks.extend(elif_clauses.iter().map(|(_, b)| b));
     arm_blocks.extend(else_block);
-    let carried = lowerer.carried_locals(&arm_blocks, interner);
+    let carried = lowerer.carried_locals(arena, &arm_blocks, interner);
 
     let join = lowerer.builder.new_block();
     let join_params = lowerer.add_params_for(join, &carried);
     let before = lowerer.var_map.clone();
 
-    let mut conds: Vec<(&Expr, &Block)> = vec![(cond, then_block)];
-    conds.extend(elif_clauses.iter().map(|(c, b)| (c, b)));
+    let mut conds: Vec<(ExprId, &Block)> = vec![(cond, then_block)];
+    conds.extend(elif_clauses.iter().map(|(c, b)| (*c, b)));
 
     for (c, body) in conds {
-        let (cv, cty) = lower_expr(lowerer, c, interner)?;
+        let (cv, cty) = lower_expr(lowerer, arena, c, interner)?;
         if cty != KirType::Bool {
             return Err(lowerer
                 .refuse(
@@ -949,7 +1033,7 @@ fn lower_if(
                     "kernel `if` / `elif` conditions must be comparisons (< <= > >= == !=), \
                      e.g. `if i < n:`",
                 )
-                .with_span_if_unset(c.span));
+                .with_span_if_unset(arena.expr_span(c)));
         }
         let arm = lowerer.builder.new_block();
         let next = lowerer.builder.new_block();
@@ -957,7 +1041,7 @@ fn lower_if(
 
         lowerer.set_block(arm);
         lowerer.var_map = before.clone();
-        lower_block(lowerer, body, interner)?;
+        lower_block(lowerer, arena, body, interner)?;
         if !lowerer.terminated {
             let e = lowerer.edge(join, &carried);
             lowerer.terminate(KirTerminator::Branch(e));
@@ -968,7 +1052,7 @@ fn lower_if(
     }
 
     if let Some(body) = else_block {
-        lower_block(lowerer, body, interner)?;
+        lower_block(lowerer, arena, body, interner)?;
     }
     if !lowerer.terminated {
         let e = lowerer.edge(join, &carried);
@@ -986,11 +1070,12 @@ fn lower_if(
 /// parameters (so `break` can leave with its own values).
 fn lower_while(
     lowerer: &mut KernelLowerer,
-    cond: &Expr,
+    arena: &AstArena,
+    cond: ExprId,
     body: &Block,
     interner: &Interner,
 ) -> Result<(), CodegenError> {
-    let carried = lowerer.carried_locals(&[body], interner);
+    let carried = lowerer.carried_locals(arena, &[body], interner);
     let header = lowerer.builder.new_block();
     let header_params = lowerer.add_params_for(header, &carried);
     let entry_edge = lowerer.edge(header, &carried);
@@ -999,14 +1084,14 @@ fn lower_while(
     lowerer.set_block(header);
     lowerer.bind(&carried, &header_params);
     let at_header = lowerer.var_map.clone();
-    let (cv, cty) = lower_expr(lowerer, cond, interner)?;
+    let (cv, cty) = lower_expr(lowerer, arena, cond, interner)?;
     if cty != KirType::Bool {
         return Err(lowerer
             .refuse(
                 "a `while` condition that is not a comparison",
                 "kernel `while` conditions must be comparisons (< <= > >= == !=)",
             )
-            .with_span_if_unset(cond.span));
+            .with_span_if_unset(arena.expr_span(cond)));
     }
     let body_block = lowerer.builder.new_block();
     let exit = lowerer.builder.new_block();
@@ -1017,7 +1102,7 @@ fn lower_while(
     lowerer.loops.push(LoopCtx { header, exit, carried: carried.clone(), induction: None });
     lowerer.set_block(body_block);
     lowerer.var_map = at_header.clone();
-    let lowered = lower_block(lowerer, body, interner);
+    let lowered = lower_block(lowerer, arena, body, interner);
     lowerer.loops.pop();
     lowered?;
     if !lowerer.terminated {
@@ -1036,24 +1121,25 @@ fn lower_while(
 /// assigns follow it, as in `while`. `j` is scoped to the loop.
 fn lower_for(
     lowerer: &mut KernelLowerer,
-    pattern: &nsl_ast::pattern::Pattern,
-    iterable: &Expr,
+    arena: &AstArena,
+    pattern: nsl_ast::PatternId,
+    iterable: ExprId,
     body: &Block,
     interner: &Interner,
 ) -> Result<(), CodegenError> {
-    let nsl_ast::pattern::PatternKind::Ident(sym) = &pattern.kind else {
+    let nsl_ast::pattern::PatternKind::Ident(sym) = arena.pattern_kind(pattern) else {
         return Err(lowerer.refuse(
             "a `for` loop over a destructuring pattern",
             "kernel loops bind one name, e.g. `for j in range(0, n):`",
         ));
     };
     let var = interner.resolve(sym.0).unwrap_or("_j").to_string();
-    let (start, end, step, inclusive) = range_bounds(lowerer, iterable, interner)?;
+    let (start, end, step, inclusive) = range_bounds(lowerer, arena, iterable, interner)?;
 
     // Bounds are evaluated once, before the loop, in the index type.
-    let (end_v, end_ty) = lower_expr(lowerer, end, interner)?;
+    let (end_v, end_ty) = lower_expr(lowerer, arena, end, interner)?;
     let (start_v, start_ty) = match start {
-        Some(s) => lower_expr(lowerer, s, interner)?,
+        Some(s) => lower_expr(lowerer, arena, s, interner)?,
         None => (lowerer.emit_const(&KirType::U32, 0)?, KirType::U32),
     };
     if !is_integer(&end_ty) || !is_integer(&start_ty) {
@@ -1062,13 +1148,13 @@ fn lower_for(
                 "a `range(...)` with non-integer bounds",
                 "loop bounds are integers, e.g. `range(0, n)`",
             )
-            .with_span_if_unset(iterable.span));
+            .with_span_if_unset(arena.expr_span(iterable)));
     }
     let idx_ty = promote_types(start_ty.clone(), end_ty.clone());
     let start_v = lowerer.cast_to(start_v, &start_ty, &idx_ty)?;
     let end_v = lowerer.cast_to(end_v, &end_ty, &idx_ty)?;
 
-    let carried = lowerer.carried_locals(&[body], interner);
+    let carried = lowerer.carried_locals(arena, &[body], interner);
     if carried.contains(&var) {
         return Err(lowerer.refuse(
             &format!("assignment to the loop variable `{var}` inside its `for` loop"),
@@ -1112,7 +1198,7 @@ fn lower_for(
     });
     lowerer.set_block(body_block);
     lowerer.var_map = at_header.clone();
-    let lowered = lower_block(lowerer, body, interner);
+    let lowered = lower_block(lowerer, arena, body, interner);
     lowerer.loops.pop();
     lowered?;
     if !lowerer.terminated {
@@ -1140,29 +1226,31 @@ fn lower_for(
 /// The bounds of a `for` iterable: `range(end)`, `range(start, end)`,
 /// `range(start, end, step)` with a literal non-zero step, or `a..b` /
 /// `a..=b`. Returns (start, end, step, inclusive).
-fn range_bounds<'a>(
+fn range_bounds(
     lowerer: &KernelLowerer,
-    iterable: &'a Expr,
+    arena: &AstArena,
+    iterable: ExprId,
     interner: &Interner,
-) -> Result<(Option<&'a Expr>, &'a Expr, i64, bool), CodegenError> {
-    match &iterable.kind {
+) -> Result<(Option<ExprId>, ExprId, i64, bool), CodegenError> {
+    match arena.expr_kind(iterable) {
         ExprKind::Call { callee, args }
-            if matches!(&callee.kind, ExprKind::Ident(s) if interner.resolve(s.0) == Some("range"))
-                && args.iter().all(|a| a.name.is_none()) =>
+            if matches!(arena.expr_kind(*callee), ExprKind::Ident(s) if interner.resolve(s.0) == Some("range"))
+                && arena.args(*args).iter().all(|a| a.name.is_none()) =>
         {
+            let args = arena.args(*args);
             match args.len() {
-                1 => Ok((None, &args[0].value, 1, false)),
-                2 => Ok((Some(&args[0].value), &args[1].value, 1, false)),
+                1 => Ok((None, args[0].value, 1, false)),
+                2 => Ok((Some(args[0].value), args[1].value, 1, false)),
                 3 => {
-                    let step = literal_int(&args[2].value);
+                    let step = literal_int(arena, args[2].value);
                     match step {
                         Some(0) | None => Err(lowerer
                             .refuse(
                                 "a `range(...)` step that is not a non-zero integer literal",
                                 "write the step as a literal, e.g. `range(0, n, 2)` or `range(n, 0, -1)`",
                             )
-                            .with_span_if_unset(args[2].value.span)),
-                        Some(s) => Ok((Some(&args[0].value), &args[1].value, s, false)),
+                            .with_span_if_unset(arena.expr_span(args[2].value))),
+                        Some(s) => Ok((Some(args[0].value), args[1].value, s, false)),
                     }
                 }
                 _ => Err(lowerer.refuse(
@@ -1172,7 +1260,7 @@ fn range_bounds<'a>(
             }
         }
         ExprKind::Range { start, end: Some(end), inclusive } => {
-            Ok((start.as_deref(), end, 1, *inclusive))
+            Ok((*start, *end, 1, *inclusive))
         }
         _ => Err(lowerer.refuse(
             "a `for` loop over something other than `range(...)`",
@@ -1182,11 +1270,11 @@ fn range_bounds<'a>(
 }
 
 /// `3`, `-3`, `(3)` as an integer, if `expr` is that literal.
-fn literal_int(expr: &Expr) -> Option<i64> {
-    match &expr.kind {
+fn literal_int(arena: &AstArena, expr: ExprId) -> Option<i64> {
+    match arena.expr_kind(expr) {
         ExprKind::IntLiteral(v) => Some(*v),
-        ExprKind::Paren(inner) => literal_int(inner),
-        ExprKind::UnaryOp { op: UnaryOp::Neg, operand } => literal_int(operand).map(|v| -v),
+        ExprKind::Paren(inner) => literal_int(arena, *inner),
+        ExprKind::UnaryOp { op: UnaryOp::Neg, operand } => literal_int(arena, *operand).map(|v| -v),
         _ => None,
     }
 }
@@ -1209,18 +1297,21 @@ fn literal_int(expr: &Expr) -> Option<i64> {
 /// - Unary neg: preserves operand type (an unsigned operand is made signed first)
 fn lower_expr(
     lowerer: &mut KernelLowerer,
-    expr: &Expr,
+    arena: &AstArena,
+    expr: ExprId,
     interner: &Interner,
 ) -> Result<(VarId, KirType), CodegenError> {
-    lower_expr_dispatch(lowerer, expr, interner).map_err(|e| e.with_span_if_unset(expr.span))
+    lower_expr_dispatch(lowerer, arena, expr, interner)
+        .map_err(|e| e.with_span_if_unset(arena.expr_span(expr)))
 }
 
 fn lower_expr_dispatch(
     lowerer: &mut KernelLowerer,
-    expr: &Expr,
+    arena: &AstArena,
+    expr: ExprId,
     interner: &Interner,
 ) -> Result<(VarId, KirType), CodegenError> {
-    match &expr.kind {
+    match arena.expr_kind(expr) {
         ExprKind::IntLiteral(val) => {
             if *val < 0 || *val > u32::MAX as i64 {
                 return Err(lowerer.refuse(
@@ -1261,15 +1352,17 @@ fn lower_expr_dispatch(
             }
         }
         ExprKind::BinaryOp { left, op, right } => {
-            let (a, a_ty) = lower_expr(lowerer, left, interner)?;
-            let (b, b_ty) = lower_expr(lowerer, right, interner)?;
+            let (a, a_ty) = lower_expr(lowerer, arena, *left, interner)?;
+            let (b, b_ty) = lower_expr(lowerer, arena, *right, interner)?;
             lower_binop(lowerer, *op, a, a_ty, b, b_ty)
         }
-        ExprKind::Call { callee, args } => lower_builtin_call(lowerer, callee, args, interner),
+        ExprKind::Call { callee, args } => {
+            lower_builtin_call(lowerer, arena, *callee, arena.args(*args), interner)
+        }
         ExprKind::Subscript { object, index } => {
             // a[idx] -> PtrOffset + Load; the loaded value's type is the
             // pointer's pointee.
-            let ExprKind::Ident(osym) = &object.kind else {
+            let ExprKind::Ident(osym) = arena.expr_kind(*object) else {
                 return Err(lowerer.refuse(
                     "subscript of a non-identifier expression",
                     "only direct indexing of a kernel parameter or local, \
@@ -1291,19 +1384,19 @@ fn lower_expr_dispatch(
                 ));
             };
             let elem_ty = *elem;
-            let SubscriptKind::Index(idx_expr) = index.as_ref() else {
+            let SubscriptKind::Index(idx_expr) = arena.subscript(*index) else {
                 return Err(lowerer.refuse(
                     "slice / multi-dimensional subscript",
                     "only single-element indexing, e.g. `a[i]`, is supported",
                 ));
             };
-            let addr = lower_element_address(lowerer, base, &elem_ty, space, idx_expr, interner)?;
+            let addr = lower_element_address(lowerer, arena, base, &elem_ty, space, *idx_expr, interner)?;
             let val = lowerer.builder.new_typed_var(elem_ty.clone());
             lowerer.builder.emit(KirOp::Load(val, addr, space));
             Ok((val, elem_ty))
         }
         ExprKind::UnaryOp { op, operand } => {
-            let (src, src_ty) = lower_expr(lowerer, operand, interner)?;
+            let (src, src_ty) = lower_expr(lowerer, arena, *operand, interner)?;
             match op {
                 UnaryOp::Neg => {
                     // PTX has no unsigned `neg`; an unsigned operand is
@@ -1339,7 +1432,7 @@ fn lower_expr_dispatch(
         }
         // `(a + b) * 0.5` — parentheses are pure grouping; lower the inner
         // expression directly.
-        ExprKind::Paren(inner) => lower_expr(lowerer, inner, interner),
+        ExprKind::Paren(inner) => lower_expr(lowerer, arena, *inner, interner),
         other => Err(lowerer.refuse(
             &format!("{} expression", expr_kind_name(other)),
             KERNEL_SUPPORTED_HINT,
@@ -1434,21 +1527,22 @@ fn lower_binop(
 /// kernel blocks; an optional literal dimension argument selects y / z.
 fn lower_builtin_call(
     lowerer: &mut KernelLowerer,
-    callee: &Expr,
+    arena: &AstArena,
+    callee: ExprId,
     args: &[nsl_ast::expr::Arg],
     interner: &Interner,
 ) -> Result<(VarId, KirType), CodegenError> {
     const BUILTINS: &str = "only direct calls to the kernel builtins thread_id(), \
         thread_id_y(), block_id(), block_id_y(), block_dim(), global_id(), \
         sync_threads() are supported";
-    let ExprKind::Ident(sym) = &callee.kind else {
+    let ExprKind::Ident(sym) = arena.expr_kind(callee) else {
         return Err(lowerer.refuse("an indirect or method call", BUILTINS));
     };
     let name = interner.resolve(sym.0).unwrap_or("");
     let dim = |lowerer: &KernelLowerer| -> Result<u8, CodegenError> {
         match args {
             [] => Ok(0),
-            [a] if a.name.is_none() => match literal_int(&a.value) {
+            [a] if a.name.is_none() => match literal_int(arena, a.value) {
                 Some(d @ 0..=2) => Ok(d as u8),
                 _ => Err(lowerer.refuse(
                     &format!("`{name}` with a dimension that is not 0, 1 or 2"),
@@ -1524,13 +1618,17 @@ fn lower_builtin_call(
 #[cfg(test)]
 mod tests {
     use super::*;
+    use nsl_ast::arena::AstArena;
     use nsl_ast::block::KernelDef;
     use nsl_ast::decl::Param;
-    use nsl_ast::expr::{Expr, ExprKind};
-    use nsl_ast::pattern::{Pattern, PatternKind};
-    use nsl_ast::stmt::{Block, Stmt, StmtKind};
-    use nsl_ast::types::{DimExpr, TypeExpr, TypeExprKind};
-    use nsl_ast::NodeId;
+    use nsl_ast::expr::{ExprKind, SubscriptKind};
+use nsl_ast::{ArgSlice, ExprId};
+    use nsl_ast::operator::BinOp;
+    use nsl_ast::pattern::PatternKind;
+    use nsl_ast::stmt::{Block, StmtKind};
+use nsl_ast::StmtId;
+    use nsl_ast::types::{DimExpr, TypeExprKind};
+use nsl_ast::TypeExprId;
     use nsl_errors::Span;
     use string_interner::StringInterner;
 
@@ -1546,75 +1644,108 @@ mod tests {
         }
     }
 
-    fn make_empty_kernel(interner: &mut Interner) -> KernelDef {
+    fn empty_block(arena: &mut AstArena) -> Block {
+        let stmts = arena.alloc_stmts([]);
+        Block { stmts, span: dummy_span() }
+    }
+
+    fn make_subscript_ident(
+        arena: &mut AstArena,
+        obj_sym: nsl_ast::Symbol,
+        idx_sym: nsl_ast::Symbol,
+    ) -> ExprId {
+        let obj = arena.alloc_expr(ExprKind::Ident(obj_sym), dummy_span());
+        let idx = arena.alloc_expr(ExprKind::Ident(idx_sym), dummy_span());
+        let sub = arena.alloc_subscript(SubscriptKind::Index(idx));
+        arena.alloc_expr(
+            ExprKind::Subscript { object: obj, index: sub },
+            dummy_span(),
+        )
+    }
+
+    fn make_global_id_decl(
+        arena: &mut AstArena,
+        interner: &mut Interner,
+        idx_sym: nsl_ast::Symbol,
+    ) -> StmtId {
+        let gid_sym = nsl_ast::Symbol(interner.get_or_intern("global_id"));
+        let callee = arena.alloc_expr(ExprKind::Ident(gid_sym), dummy_span());
+        let call = arena.alloc_expr(
+            ExprKind::Call { callee, args: ArgSlice::empty() },
+            dummy_span(),
+        );
+        let pat = arena.alloc_pattern(PatternKind::Ident(idx_sym), dummy_span());
+        arena.alloc_stmt(
+            StmtKind::VarDecl {
+                is_const: false,
+                pattern: pat,
+                type_ann: None,
+                value: Some(call),
+            },
+            dummy_span(),
+        )
+    }
+
+    fn make_empty_kernel(arena: &mut AstArena, interner: &mut Interner) -> KernelDef {
         let name_sym = nsl_ast::Symbol(interner.get_or_intern("test_kernel"));
         KernelDef {
             name: name_sym,
-            params: Vec::new(),
+            params: arena.alloc_params([]),
             return_type: None,
-            body: Block {
-                stmts: Vec::new(),
-                span: dummy_span(),
-            },
-            decorators: Vec::new(),
+            body: empty_block(arena),
+            decorators: arena.alloc_decorators([]),
             span: dummy_span(),
         }
     }
 
-    fn make_kernel_with_params(interner: &mut Interner) -> KernelDef {
+    fn make_kernel_with_params(arena: &mut AstArena, interner: &mut Interner) -> KernelDef {
         let name_sym = nsl_ast::Symbol(interner.get_or_intern("add_kernel"));
         let p_a = nsl_ast::Symbol(interner.get_or_intern("a"));
         let p_b = nsl_ast::Symbol(interner.get_or_intern("b"));
-        KernelDef {
-            name: name_sym,
-            params: vec![
-                Param {
-                    name: p_a,
-                    type_ann: None,
-                    default: None,
-                    is_variadic: false,
-                    span: dummy_span(),
-                },
-                Param {
-                    name: p_b,
-                    type_ann: None,
-                    default: None,
-                    is_variadic: false,
-                    span: dummy_span(),
-                },
-            ],
-            return_type: None,
-            body: Block {
-                stmts: Vec::new(),
+        let params = arena.alloc_params([
+            Param {
+                name: p_a,
+                type_ann: None,
+                default: None,
+                is_variadic: false,
                 span: dummy_span(),
             },
-            decorators: Vec::new(),
+            Param {
+                name: p_b,
+                type_ann: None,
+                default: None,
+                is_variadic: false,
+                span: dummy_span(),
+            },
+        ]);
+        KernelDef {
+            name: name_sym,
+            params,
+            return_type: None,
+            body: empty_block(arena),
+            decorators: arena.alloc_decorators([]),
             span: dummy_span(),
         }
     }
 
     /// Helper to create a tensor type annotation with the given dtype.
-    fn make_tensor_type_ann(interner: &mut Interner, dtype_str: &str) -> TypeExpr {
+    fn make_tensor_type_ann(arena: &mut AstArena, interner: &mut Interner, dtype_str: &str) -> TypeExprId {
         let dtype_sym = nsl_ast::Symbol(interner.get_or_intern(dtype_str));
-        TypeExpr {
-            kind: TypeExprKind::Tensor {
-                shape: vec![DimExpr::Concrete(1024)],
+        let shape = arena.alloc_dims([DimExpr::Concrete(1024)]);
+        arena.alloc_type(
+            TypeExprKind::Tensor {
+                shape,
                 dtype: dtype_sym,
                 device: None,
             },
-            span: dummy_span(),
-            id: NodeId::next(),
-        }
+            dummy_span(),
+        )
     }
 
     /// Helper to create a named (scalar) type annotation.
-    fn make_named_type_ann(interner: &mut Interner, name: &str) -> TypeExpr {
+    fn make_named_type_ann(arena: &mut AstArena, interner: &mut Interner, name: &str) -> TypeExprId {
         let sym = nsl_ast::Symbol(interner.get_or_intern(name));
-        TypeExpr {
-            kind: TypeExprKind::Named(sym),
-            span: dummy_span(),
-            id: NodeId::next(),
-        }
+        arena.alloc_type(TypeExprKind::Named(sym), dummy_span())
     }
 
     // -----------------------------------------------------------------------
@@ -1681,47 +1812,31 @@ mod tests {
 
     #[test]
     fn test_param_type_map_tensor_f64() {
+        let mut arena = AstArena::new();
         let mut interner = make_interner();
         let name_sym = nsl_ast::Symbol(interner.get_or_intern("f64_kernel"));
         let p_a = nsl_ast::Symbol(interner.get_or_intern("a"));
         let p_b = nsl_ast::Symbol(interner.get_or_intern("b"));
         let p_out = nsl_ast::Symbol(interner.get_or_intern("out"));
+        let ta = make_tensor_type_ann(&mut arena, &mut interner, "f64");
+        let tb = make_tensor_type_ann(&mut arena, &mut interner, "i32");
+        let tout = make_tensor_type_ann(&mut arena, &mut interner, "f64");
+        let params = arena.alloc_params([
+            Param { name: p_a, type_ann: Some(ta), default: None, is_variadic: false, span: dummy_span() },
+            Param { name: p_b, type_ann: Some(tb), default: None, is_variadic: false, span: dummy_span() },
+            Param { name: p_out, type_ann: Some(tout), default: None, is_variadic: false, span: dummy_span() },
+        ]);
 
         let kernel = KernelDef {
             name: name_sym,
-            params: vec![
-                Param {
-                    name: p_a,
-                    type_ann: Some(make_tensor_type_ann(&mut interner, "f64")),
-                    default: None,
-                    is_variadic: false,
-                    span: dummy_span(),
-                },
-                Param {
-                    name: p_b,
-                    type_ann: Some(make_tensor_type_ann(&mut interner, "i32")),
-                    default: None,
-                    is_variadic: false,
-                    span: dummy_span(),
-                },
-                Param {
-                    name: p_out,
-                    type_ann: Some(make_tensor_type_ann(&mut interner, "f64")),
-                    default: None,
-                    is_variadic: false,
-                    span: dummy_span(),
-                },
-            ],
+            params,
             return_type: None,
-            body: Block {
-                stmts: Vec::new(),
-                span: dummy_span(),
-            },
-            decorators: Vec::new(),
+            body: empty_block(&mut arena),
+            decorators: arena.alloc_decorators([]),
             span: dummy_span(),
         };
 
-        let type_map = build_param_type_map(&kernel, &interner);
+        let type_map = build_param_type_map(&arena, &kernel, &interner);
 
         assert_eq!(
             type_map["a"],
@@ -1739,29 +1854,29 @@ mod tests {
 
     #[test]
     fn test_param_type_map_scalar() {
+        let mut arena = AstArena::new();
         let mut interner = make_interner();
         let name_sym = nsl_ast::Symbol(interner.get_or_intern("scalar_kernel"));
         let p_n = nsl_ast::Symbol(interner.get_or_intern("n"));
+        let tn = make_named_type_ann(&mut arena, &mut interner, "int");
+        let params = arena.alloc_params([Param {
+            name: p_n,
+            type_ann: Some(tn),
+            default: None,
+            is_variadic: false,
+            span: dummy_span(),
+        }]);
 
         let kernel = KernelDef {
             name: name_sym,
-            params: vec![Param {
-                name: p_n,
-                type_ann: Some(make_named_type_ann(&mut interner, "int")),
-                default: None,
-                is_variadic: false,
-                span: dummy_span(),
-            }],
+            params,
             return_type: None,
-            body: Block {
-                stmts: Vec::new(),
-                span: dummy_span(),
-            },
-            decorators: Vec::new(),
+            body: empty_block(&mut arena),
+            decorators: arena.alloc_decorators([]),
             span: dummy_span(),
         };
 
-        let type_map = build_param_type_map(&kernel, &interner);
+        let type_map = build_param_type_map(&arena, &kernel, &interner);
         assert_eq!(type_map["n"], KirType::I32);
     }
 
@@ -1773,30 +1888,29 @@ mod tests {
     #[test]
     fn test_param_type_map_bare_aggregate_names_are_pointers() {
         for ty in ["Tensor", "Param", "Buffer"] {
+            let mut arena = AstArena::new();
             let mut interner = make_interner();
             let name_sym = nsl_ast::Symbol(interner.get_or_intern("bare_kernel"));
             let p_data = nsl_ast::Symbol(interner.get_or_intern("data"));
-            let type_ann = make_named_type_ann(&mut interner, ty);
+            let type_ann = make_named_type_ann(&mut arena, &mut interner, ty);
+            let params = arena.alloc_params([Param {
+                name: p_data,
+                type_ann: Some(type_ann),
+                default: None,
+                is_variadic: false,
+                span: dummy_span(),
+            }]);
 
             let kernel = KernelDef {
                 name: name_sym,
-                params: vec![Param {
-                    name: p_data,
-                    type_ann: Some(type_ann),
-                    default: None,
-                    is_variadic: false,
-                    span: dummy_span(),
-                }],
+                params,
                 return_type: None,
-                body: Block {
-                    stmts: Vec::new(),
-                    span: dummy_span(),
-                },
-                decorators: Vec::new(),
+                body: empty_block(&mut arena),
+                decorators: arena.alloc_decorators([]),
                 span: dummy_span(),
             };
 
-            let type_map = build_param_type_map(&kernel, &interner);
+            let type_map = build_param_type_map(&arena, &kernel, &interner);
             assert_eq!(
                 type_map["data"],
                 KirType::Ptr(Box::new(KirType::F32), AddressSpace::Global),
@@ -1822,9 +1936,10 @@ mod tests {
 
     #[test]
     fn test_param_type_map_no_annotation_defaults_f32() {
+        let mut arena = AstArena::new();
         let mut interner = make_interner();
-        let kernel = make_kernel_with_params(&mut interner);
-        let type_map = build_param_type_map(&kernel, &interner);
+        let kernel = make_kernel_with_params(&mut arena, &mut interner);
+        let type_map = build_param_type_map(&arena, &kernel, &interner);
 
         // No type annotation -> Ptr(F32, Global) default
         assert_eq!(
@@ -1844,6 +1959,7 @@ mod tests {
     #[test]
     fn test_type_propagation_f64_subscript() {
         // Kernel with f64 tensors: a[idx] + b[idx] should produce f64
+        let mut arena = AstArena::new();
         let mut interner = make_interner();
         let _name_sym = nsl_ast::Symbol(interner.get_or_intern("f64_add"));
         let a_sym = nsl_ast::Symbol(interner.get_or_intern("a"));
@@ -1851,47 +1967,16 @@ mod tests {
         let idx_sym = nsl_ast::Symbol(interner.get_or_intern("idx"));
 
         // Build: a[idx] + b[idx]
-        let a_idx = Expr {
-            kind: ExprKind::Subscript {
-                object: Box::new(Expr {
-                    kind: ExprKind::Ident(a_sym),
-                    span: dummy_span(),
-                    id: NodeId::next(),
-                }),
-                index: Box::new(SubscriptKind::Index(Expr {
-                    kind: ExprKind::Ident(idx_sym),
-                    span: dummy_span(),
-                    id: NodeId::next(),
-                })),
-            },
-            span: dummy_span(),
-            id: NodeId::next(),
-        };
-        let b_idx = Expr {
-            kind: ExprKind::Subscript {
-                object: Box::new(Expr {
-                    kind: ExprKind::Ident(b_sym),
-                    span: dummy_span(),
-                    id: NodeId::next(),
-                }),
-                index: Box::new(SubscriptKind::Index(Expr {
-                    kind: ExprKind::Ident(idx_sym),
-                    span: dummy_span(),
-                    id: NodeId::next(),
-                })),
-            },
-            span: dummy_span(),
-            id: NodeId::next(),
-        };
-        let add_expr = Expr {
-            kind: ExprKind::BinaryOp {
-                left: Box::new(a_idx),
+        let a_idx = make_subscript_ident(&mut arena, a_sym, idx_sym);
+        let b_idx = make_subscript_ident(&mut arena, b_sym, idx_sym);
+        let add_expr = arena.alloc_expr(
+            ExprKind::BinaryOp {
+                left: a_idx,
                 op: BinOp::Add,
-                right: Box::new(b_idx),
+                right: b_idx,
             },
-            span: dummy_span(),
-            id: NodeId::next(),
-        };
+            dummy_span(),
+        );
 
         let mut lowerer = KernelLowerer::new("test");
         // Set up type map: a and b are Ptr(F64, Global)
@@ -1920,7 +2005,7 @@ mod tests {
         let entry = lowerer.builder.new_block();
         lowerer.builder.set_block(entry);
 
-        let (_, result_ty) = lower_expr(&mut lowerer, &add_expr, &interner)
+        let (_, result_ty) = lower_expr(&mut lowerer, &arena, add_expr, &interner)
             .expect("typed add expression must lower");
         assert_eq!(
             result_ty,
@@ -1933,52 +2018,22 @@ mod tests {
     fn test_mixed_type_promotion_in_expr() {
         // a is Ptr(I32), b is Ptr(F32)
         // a[idx] + b[idx] should promote to F32
+        let mut arena = AstArena::new();
         let mut interner = make_interner();
         let a_sym = nsl_ast::Symbol(interner.get_or_intern("a"));
         let b_sym = nsl_ast::Symbol(interner.get_or_intern("b"));
         let idx_sym = nsl_ast::Symbol(interner.get_or_intern("idx"));
 
-        let a_idx = Expr {
-            kind: ExprKind::Subscript {
-                object: Box::new(Expr {
-                    kind: ExprKind::Ident(a_sym),
-                    span: dummy_span(),
-                    id: NodeId::next(),
-                }),
-                index: Box::new(SubscriptKind::Index(Expr {
-                    kind: ExprKind::Ident(idx_sym),
-                    span: dummy_span(),
-                    id: NodeId::next(),
-                })),
-            },
-            span: dummy_span(),
-            id: NodeId::next(),
-        };
-        let b_idx = Expr {
-            kind: ExprKind::Subscript {
-                object: Box::new(Expr {
-                    kind: ExprKind::Ident(b_sym),
-                    span: dummy_span(),
-                    id: NodeId::next(),
-                }),
-                index: Box::new(SubscriptKind::Index(Expr {
-                    kind: ExprKind::Ident(idx_sym),
-                    span: dummy_span(),
-                    id: NodeId::next(),
-                })),
-            },
-            span: dummy_span(),
-            id: NodeId::next(),
-        };
-        let add_expr = Expr {
-            kind: ExprKind::BinaryOp {
-                left: Box::new(a_idx),
+        let a_idx = make_subscript_ident(&mut arena, a_sym, idx_sym);
+        let b_idx = make_subscript_ident(&mut arena, b_sym, idx_sym);
+        let add_expr = arena.alloc_expr(
+            ExprKind::BinaryOp {
+                left: a_idx,
                 op: BinOp::Add,
-                right: Box::new(b_idx),
+                right: b_idx,
             },
-            span: dummy_span(),
-            id: NodeId::next(),
-        };
+            dummy_span(),
+        );
 
         let mut lowerer = KernelLowerer::new("test");
         let a_var = lowerer
@@ -2004,7 +2059,7 @@ mod tests {
         let entry = lowerer.builder.new_block();
         lowerer.builder.set_block(entry);
 
-        let (_, result_ty) = lower_expr(&mut lowerer, &add_expr, &interner)
+        let (_, result_ty) = lower_expr(&mut lowerer, &arena, add_expr, &interner)
             .expect("typed add expression must lower");
         assert_eq!(result_ty, KirType::F32, "I32 + F32 should promote to F32");
     }
@@ -2015,9 +2070,10 @@ mod tests {
 
     #[test]
     fn test_lower_empty_kernel() {
+        let mut arena = AstArena::new();
         let mut interner = make_interner();
-        let kernel = make_empty_kernel(&mut interner);
-        let ir = lower_kernel_to_ir(&kernel, &interner, GpuTarget::Cuda)
+        let kernel = make_empty_kernel(&mut arena, &mut interner);
+        let ir = lower_kernel_to_ir(&arena, &kernel, &interner, GpuTarget::Cuda)
             .expect("portable-subset kernel must lower");
 
         assert_eq!(ir.name, "test_kernel");
@@ -2028,9 +2084,10 @@ mod tests {
 
     #[test]
     fn test_lower_params() {
+        let mut arena = AstArena::new();
         let mut interner = make_interner();
-        let kernel = make_kernel_with_params(&mut interner);
-        let ir = lower_kernel_to_ir(&kernel, &interner, GpuTarget::Cuda)
+        let kernel = make_kernel_with_params(&mut arena, &mut interner);
+        let ir = lower_kernel_to_ir(&arena, &kernel, &interner, GpuTarget::Cuda)
             .expect("portable-subset kernel must lower");
 
         assert_eq!(ir.name, "add_kernel");
@@ -2046,39 +2103,28 @@ mod tests {
 
     #[test]
     fn test_lower_f64_params() {
+        let mut arena = AstArena::new();
         let mut interner = make_interner();
         let name_sym = nsl_ast::Symbol(interner.get_or_intern("f64_kernel"));
         let p_a = nsl_ast::Symbol(interner.get_or_intern("a"));
         let p_out = nsl_ast::Symbol(interner.get_or_intern("out"));
+        let ta = make_tensor_type_ann(&mut arena, &mut interner, "f64");
+        let tout = make_tensor_type_ann(&mut arena, &mut interner, "f64");
+        let params = arena.alloc_params([
+            Param { name: p_a, type_ann: Some(ta), default: None, is_variadic: false, span: dummy_span() },
+            Param { name: p_out, type_ann: Some(tout), default: None, is_variadic: false, span: dummy_span() },
+        ]);
 
         let kernel = KernelDef {
             name: name_sym,
-            params: vec![
-                Param {
-                    name: p_a,
-                    type_ann: Some(make_tensor_type_ann(&mut interner, "f64")),
-                    default: None,
-                    is_variadic: false,
-                    span: dummy_span(),
-                },
-                Param {
-                    name: p_out,
-                    type_ann: Some(make_tensor_type_ann(&mut interner, "f64")),
-                    default: None,
-                    is_variadic: false,
-                    span: dummy_span(),
-                },
-            ],
+            params,
             return_type: None,
-            body: Block {
-                stmts: Vec::new(),
-                span: dummy_span(),
-            },
-            decorators: Vec::new(),
+            body: empty_block(&mut arena),
+            decorators: arena.alloc_decorators([]),
             span: dummy_span(),
         };
 
-        let ir = lower_kernel_to_ir(&kernel, &interner, GpuTarget::Cuda)
+        let ir = lower_kernel_to_ir(&arena, &kernel, &interner, GpuTarget::Cuda)
             .expect("portable-subset kernel must lower");
 
         assert_eq!(
@@ -2093,59 +2139,44 @@ mod tests {
 
     #[test]
     fn test_lower_basic_ops() {
+        let mut arena = AstArena::new();
         let mut interner = make_interner();
         let name_sym = nsl_ast::Symbol(interner.get_or_intern("arith_kernel"));
         let x_sym = nsl_ast::Symbol(interner.get_or_intern("x"));
 
         // Build: let x = 1.0 + 2.0
-        let left = Expr {
-            kind: ExprKind::FloatLiteral(1.0),
-            span: dummy_span(),
-            id: NodeId::next(),
-        };
-        let right = Expr {
-            kind: ExprKind::FloatLiteral(2.0),
-            span: dummy_span(),
-            id: NodeId::next(),
-        };
-        let add_expr = Expr {
-            kind: ExprKind::BinaryOp {
-                left: Box::new(left),
+        let left = arena.alloc_expr(ExprKind::FloatLiteral(1.0), dummy_span());
+        let right = arena.alloc_expr(ExprKind::FloatLiteral(2.0), dummy_span());
+        let add_expr = arena.alloc_expr(
+            ExprKind::BinaryOp {
+                left,
                 op: BinOp::Add,
-                right: Box::new(right),
+                right,
             },
-            span: dummy_span(),
-            id: NodeId::next(),
-        };
-
-        let var_decl = Stmt {
-            kind: StmtKind::VarDecl {
+            dummy_span(),
+        );
+        let pat = arena.alloc_pattern(PatternKind::Ident(x_sym), dummy_span());
+        let var_decl = arena.alloc_stmt(
+            StmtKind::VarDecl {
                 is_const: false,
-                pattern: Pattern {
-                    kind: PatternKind::Ident(x_sym),
-                    span: dummy_span(),
-                    id: NodeId::next(),
-                },
+                pattern: pat,
                 type_ann: None,
                 value: Some(add_expr),
             },
-            span: dummy_span(),
-            id: NodeId::next(),
-        };
+            dummy_span(),
+        );
+        let stmts = arena.alloc_stmts([var_decl]);
 
         let kernel = KernelDef {
             name: name_sym,
-            params: Vec::new(),
+            params: arena.alloc_params([]),
             return_type: None,
-            body: Block {
-                stmts: vec![var_decl],
-                span: dummy_span(),
-            },
-            decorators: Vec::new(),
+            body: Block { stmts, span: dummy_span() },
+            decorators: arena.alloc_decorators([]),
             span: dummy_span(),
         };
 
-        let ir = lower_kernel_to_ir(&kernel, &interner, GpuTarget::Cuda)
+        let ir = lower_kernel_to_ir(&arena, &kernel, &interner, GpuTarget::Cuda)
             .expect("portable-subset kernel must lower");
 
         // Should have ops: Const(1.0), Const(2.0), Add
@@ -2158,43 +2189,30 @@ mod tests {
 
     #[test]
     fn test_feature_tracking() {
+        let mut arena = AstArena::new();
         let mut interner = make_interner();
         let name_sym = nsl_ast::Symbol(interner.get_or_intern("sync_kernel"));
         let sync_sym = nsl_ast::Symbol(interner.get_or_intern("sync_threads"));
 
         // Build: sync_threads()
-        let call_expr = Expr {
-            kind: ExprKind::Call {
-                callee: Box::new(Expr {
-                    kind: ExprKind::Ident(sync_sym),
-                    span: dummy_span(),
-                    id: NodeId::next(),
-                }),
-                args: Vec::new(),
-            },
-            span: dummy_span(),
-            id: NodeId::next(),
-        };
-
-        let expr_stmt = Stmt {
-            kind: StmtKind::Expr(call_expr),
-            span: dummy_span(),
-            id: NodeId::next(),
-        };
+        let callee = arena.alloc_expr(ExprKind::Ident(sync_sym), dummy_span());
+        let call_expr = arena.alloc_expr(
+            ExprKind::Call { callee, args: ArgSlice::empty() },
+            dummy_span(),
+        );
+        let expr_stmt = arena.alloc_stmt(StmtKind::Expr(call_expr), dummy_span());
+        let stmts = arena.alloc_stmts([expr_stmt]);
 
         let kernel = KernelDef {
             name: name_sym,
-            params: Vec::new(),
+            params: arena.alloc_params([]),
             return_type: None,
-            body: Block {
-                stmts: vec![expr_stmt],
-                span: dummy_span(),
-            },
-            decorators: Vec::new(),
+            body: Block { stmts, span: dummy_span() },
+            decorators: arena.alloc_decorators([]),
             span: dummy_span(),
         };
 
-        let ir = lower_kernel_to_ir(&kernel, &interner, GpuTarget::Cuda)
+        let ir = lower_kernel_to_ir(&arena, &kernel, &interner, GpuTarget::Cuda)
             .expect("portable-subset kernel must lower");
 
         // sync_threads() should set SHARED_MEMORY feature
@@ -2217,6 +2235,7 @@ mod tests {
         // relying on the old fabrication path that minted an uninitialized
         // placeholder for unknown identifiers. Unknown identifiers now refuse
         // (deferral-must-refuse), so the test declares `idx` properly.
+        let mut arena = AstArena::new();
         let mut interner = make_interner();
         let name_sym = nsl_ast::Symbol(interner.get_or_intern("local_infer_kernel"));
         let a_sym_param = nsl_ast::Symbol(interner.get_or_intern("a"));
@@ -2224,85 +2243,40 @@ mod tests {
         let x_sym = nsl_ast::Symbol(interner.get_or_intern("x"));
 
         // Build: let idx = global_id()
-        let global_id_call = Expr {
-            kind: ExprKind::Call {
-                callee: Box::new(Expr {
-                    kind: ExprKind::Ident(nsl_ast::Symbol(interner.get_or_intern("global_id"))),
-                    span: dummy_span(),
-                    id: NodeId::next(),
-                }),
-                args: Vec::new(),
-            },
-            span: dummy_span(),
-            id: NodeId::next(),
-        };
-        let idx_decl = Stmt {
-            kind: StmtKind::VarDecl {
-                is_const: false,
-                pattern: Pattern {
-                    kind: PatternKind::Ident(idx_sym),
-                    span: dummy_span(),
-                    id: NodeId::next(),
-                },
-                type_ann: None,
-                value: Some(global_id_call),
-            },
-            span: dummy_span(),
-            id: NodeId::next(),
-        };
+        let idx_decl = make_global_id_decl(&mut arena, &mut interner, idx_sym);
 
         // Build: let x = a[idx]
-        let a_subscript = Expr {
-            kind: ExprKind::Subscript {
-                object: Box::new(Expr {
-                    kind: ExprKind::Ident(a_sym_param),
-                    span: dummy_span(),
-                    id: NodeId::next(),
-                }),
-                index: Box::new(SubscriptKind::Index(Expr {
-                    kind: ExprKind::Ident(idx_sym),
-                    span: dummy_span(),
-                    id: NodeId::next(),
-                })),
-            },
-            span: dummy_span(),
-            id: NodeId::next(),
-        };
-
-        let var_decl = Stmt {
-            kind: StmtKind::VarDecl {
+        let a_subscript = make_subscript_ident(&mut arena, a_sym_param, idx_sym);
+        let pat_x = arena.alloc_pattern(PatternKind::Ident(x_sym), dummy_span());
+        let var_decl = arena.alloc_stmt(
+            StmtKind::VarDecl {
                 is_const: false,
-                pattern: Pattern {
-                    kind: PatternKind::Ident(x_sym),
-                    span: dummy_span(),
-                    id: NodeId::next(),
-                },
+                pattern: pat_x,
                 type_ann: None,
                 value: Some(a_subscript),
             },
+            dummy_span(),
+        );
+        let ta = make_tensor_type_ann(&mut arena, &mut interner, "f64");
+        let params = arena.alloc_params([Param {
+            name: a_sym_param,
+            type_ann: Some(ta),
+            default: None,
+            is_variadic: false,
             span: dummy_span(),
-            id: NodeId::next(),
-        };
+        }]);
+        let stmts = arena.alloc_stmts([idx_decl, var_decl]);
 
         let kernel = KernelDef {
             name: name_sym,
-            params: vec![Param {
-                name: a_sym_param,
-                type_ann: Some(make_tensor_type_ann(&mut interner, "f64")),
-                default: None,
-                is_variadic: false,
-                span: dummy_span(),
-            }],
+            params,
             return_type: None,
-            body: Block {
-                stmts: vec![idx_decl, var_decl],
-                span: dummy_span(),
-            },
-            decorators: Vec::new(),
+            body: Block { stmts, span: dummy_span() },
+            decorators: arena.alloc_decorators([]),
             span: dummy_span(),
         };
 
-        let ir = lower_kernel_to_ir(&kernel, &interner, GpuTarget::Cuda)
+        let ir = lower_kernel_to_ir(&arena, &kernel, &interner, GpuTarget::Cuda)
             .expect("portable-subset kernel must lower");
 
         // The load from a[idx] should produce an F64 value.
@@ -2328,6 +2302,7 @@ mod tests {
     fn test_f64_kernel_ptx_uses_f64_ops() {
         // Build an F64 kernel: a[idx] + b[idx] -> out[idx]
         // Verify the PTX output uses .f64 operations.
+        let mut arena = AstArena::new();
         let mut interner = make_interner();
         let name_sym = nsl_ast::Symbol(interner.get_or_intern("add_f64"));
         let a_sym = nsl_ast::Symbol(interner.get_or_intern("a"));
@@ -2338,129 +2313,48 @@ mod tests {
         // Build body:
         //   let idx = global_id()
         //   let val = a[idx] + b[idx]
-        // (We don't implement store via statement yet, so test just the typed expressions)
-
-        let global_id_call = Expr {
-            kind: ExprKind::Call {
-                callee: Box::new(Expr {
-                    kind: ExprKind::Ident(nsl_ast::Symbol(interner.get_or_intern("global_id"))),
-                    span: dummy_span(),
-                    id: NodeId::next(),
-                }),
-                args: Vec::new(),
-            },
-            span: dummy_span(),
-            id: NodeId::next(),
-        };
-
-        let idx_decl = Stmt {
-            kind: StmtKind::VarDecl {
-                is_const: false,
-                pattern: Pattern {
-                    kind: PatternKind::Ident(idx_sym),
-                    span: dummy_span(),
-                    id: NodeId::next(),
-                },
-                type_ann: None,
-                value: Some(global_id_call),
-            },
-            span: dummy_span(),
-            id: NodeId::next(),
-        };
-
-        let a_idx = Expr {
-            kind: ExprKind::Subscript {
-                object: Box::new(Expr {
-                    kind: ExprKind::Ident(a_sym),
-                    span: dummy_span(),
-                    id: NodeId::next(),
-                }),
-                index: Box::new(SubscriptKind::Index(Expr {
-                    kind: ExprKind::Ident(idx_sym),
-                    span: dummy_span(),
-                    id: NodeId::next(),
-                })),
-            },
-            span: dummy_span(),
-            id: NodeId::next(),
-        };
-        let b_idx = Expr {
-            kind: ExprKind::Subscript {
-                object: Box::new(Expr {
-                    kind: ExprKind::Ident(b_sym),
-                    span: dummy_span(),
-                    id: NodeId::next(),
-                }),
-                index: Box::new(SubscriptKind::Index(Expr {
-                    kind: ExprKind::Ident(idx_sym),
-                    span: dummy_span(),
-                    id: NodeId::next(),
-                })),
-            },
-            span: dummy_span(),
-            id: NodeId::next(),
-        };
-        let add_expr = Expr {
-            kind: ExprKind::BinaryOp {
-                left: Box::new(a_idx),
+        let idx_decl = make_global_id_decl(&mut arena, &mut interner, idx_sym);
+        let a_idx = make_subscript_ident(&mut arena, a_sym, idx_sym);
+        let b_idx = make_subscript_ident(&mut arena, b_sym, idx_sym);
+        let add_expr = arena.alloc_expr(
+            ExprKind::BinaryOp {
+                left: a_idx,
                 op: BinOp::Add,
-                right: Box::new(b_idx),
+                right: b_idx,
             },
-            span: dummy_span(),
-            id: NodeId::next(),
-        };
-
+            dummy_span(),
+        );
         let val_sym = nsl_ast::Symbol(interner.get_or_intern("val"));
-        let val_decl = Stmt {
-            kind: StmtKind::VarDecl {
+        let val_pat = arena.alloc_pattern(PatternKind::Ident(val_sym), dummy_span());
+        let val_decl = arena.alloc_stmt(
+            StmtKind::VarDecl {
                 is_const: false,
-                pattern: Pattern {
-                    kind: PatternKind::Ident(val_sym),
-                    span: dummy_span(),
-                    id: NodeId::next(),
-                },
+                pattern: val_pat,
                 type_ann: None,
                 value: Some(add_expr),
             },
-            span: dummy_span(),
-            id: NodeId::next(),
-        };
+            dummy_span(),
+        );
+        let ta = make_tensor_type_ann(&mut arena, &mut interner, "f64");
+        let tb = make_tensor_type_ann(&mut arena, &mut interner, "f64");
+        let tout = make_tensor_type_ann(&mut arena, &mut interner, "f64");
+        let params = arena.alloc_params([
+            Param { name: a_sym, type_ann: Some(ta), default: None, is_variadic: false, span: dummy_span() },
+            Param { name: b_sym, type_ann: Some(tb), default: None, is_variadic: false, span: dummy_span() },
+            Param { name: out_sym, type_ann: Some(tout), default: None, is_variadic: false, span: dummy_span() },
+        ]);
+        let stmts = arena.alloc_stmts([idx_decl, val_decl]);
 
         let kernel = KernelDef {
             name: name_sym,
-            params: vec![
-                Param {
-                    name: a_sym,
-                    type_ann: Some(make_tensor_type_ann(&mut interner, "f64")),
-                    default: None,
-                    is_variadic: false,
-                    span: dummy_span(),
-                },
-                Param {
-                    name: b_sym,
-                    type_ann: Some(make_tensor_type_ann(&mut interner, "f64")),
-                    default: None,
-                    is_variadic: false,
-                    span: dummy_span(),
-                },
-                Param {
-                    name: out_sym,
-                    type_ann: Some(make_tensor_type_ann(&mut interner, "f64")),
-                    default: None,
-                    is_variadic: false,
-                    span: dummy_span(),
-                },
-            ],
+            params,
             return_type: None,
-            body: Block {
-                stmts: vec![idx_decl, val_decl],
-                span: dummy_span(),
-            },
-            decorators: Vec::new(),
+            body: Block { stmts, span: dummy_span() },
+            decorators: arena.alloc_decorators([]),
             span: dummy_span(),
         };
 
-        let ir = lower_kernel_to_ir(&kernel, &interner, GpuTarget::Cuda)
+        let ir = lower_kernel_to_ir(&arena, &kernel, &interner, GpuTarget::Cuda)
             .expect("portable-subset kernel must lower");
         let ptx_bytes = crate::backend_ptx::lower_kir_to_ptx(&ir);
         let ptx = String::from_utf8_lossy(&ptx_bytes[..ptx_bytes.len() - 1]).to_string();
@@ -2486,126 +2380,54 @@ mod tests {
     fn test_mixed_precision_kernel_ptx() {
         // a is Tensor<[1024], i32>, b is Tensor<[1024], f32>
         // a[idx] + b[idx] should produce cvt (cast) + add.f32
+        let mut arena = AstArena::new();
         let mut interner = make_interner();
         let name_sym = nsl_ast::Symbol(interner.get_or_intern("mixed_add"));
         let a_sym = nsl_ast::Symbol(interner.get_or_intern("a"));
         let b_sym = nsl_ast::Symbol(interner.get_or_intern("b"));
         let idx_sym = nsl_ast::Symbol(interner.get_or_intern("idx"));
 
-        let global_id_call = Expr {
-            kind: ExprKind::Call {
-                callee: Box::new(Expr {
-                    kind: ExprKind::Ident(nsl_ast::Symbol(interner.get_or_intern("global_id"))),
-                    span: dummy_span(),
-                    id: NodeId::next(),
-                }),
-                args: Vec::new(),
-            },
-            span: dummy_span(),
-            id: NodeId::next(),
-        };
-
-        let idx_decl = Stmt {
-            kind: StmtKind::VarDecl {
-                is_const: false,
-                pattern: Pattern {
-                    kind: PatternKind::Ident(idx_sym),
-                    span: dummy_span(),
-                    id: NodeId::next(),
-                },
-                type_ann: None,
-                value: Some(global_id_call),
-            },
-            span: dummy_span(),
-            id: NodeId::next(),
-        };
-
-        let a_idx = Expr {
-            kind: ExprKind::Subscript {
-                object: Box::new(Expr {
-                    kind: ExprKind::Ident(a_sym),
-                    span: dummy_span(),
-                    id: NodeId::next(),
-                }),
-                index: Box::new(SubscriptKind::Index(Expr {
-                    kind: ExprKind::Ident(idx_sym),
-                    span: dummy_span(),
-                    id: NodeId::next(),
-                })),
-            },
-            span: dummy_span(),
-            id: NodeId::next(),
-        };
-        let b_idx = Expr {
-            kind: ExprKind::Subscript {
-                object: Box::new(Expr {
-                    kind: ExprKind::Ident(b_sym),
-                    span: dummy_span(),
-                    id: NodeId::next(),
-                }),
-                index: Box::new(SubscriptKind::Index(Expr {
-                    kind: ExprKind::Ident(idx_sym),
-                    span: dummy_span(),
-                    id: NodeId::next(),
-                })),
-            },
-            span: dummy_span(),
-            id: NodeId::next(),
-        };
-        let add_expr = Expr {
-            kind: ExprKind::BinaryOp {
-                left: Box::new(a_idx),
+        let idx_decl = make_global_id_decl(&mut arena, &mut interner, idx_sym);
+        let a_idx = make_subscript_ident(&mut arena, a_sym, idx_sym);
+        let b_idx = make_subscript_ident(&mut arena, b_sym, idx_sym);
+        let add_expr = arena.alloc_expr(
+            ExprKind::BinaryOp {
+                left: a_idx,
                 op: BinOp::Add,
-                right: Box::new(b_idx),
+                right: b_idx,
             },
-            span: dummy_span(),
-            id: NodeId::next(),
-        };
+            dummy_span(),
+        );
 
         let val_sym = nsl_ast::Symbol(interner.get_or_intern("val"));
-        let val_decl = Stmt {
-            kind: StmtKind::VarDecl {
+        let val_pat = arena.alloc_pattern(PatternKind::Ident(val_sym), dummy_span());
+        let val_decl = arena.alloc_stmt(
+            StmtKind::VarDecl {
                 is_const: false,
-                pattern: Pattern {
-                    kind: PatternKind::Ident(val_sym),
-                    span: dummy_span(),
-                    id: NodeId::next(),
-                },
+                pattern: val_pat,
                 type_ann: None,
                 value: Some(add_expr),
             },
-            span: dummy_span(),
-            id: NodeId::next(),
-        };
+            dummy_span(),
+        );
+        let ta = make_tensor_type_ann(&mut arena, &mut interner, "i32");
+        let tb = make_tensor_type_ann(&mut arena, &mut interner, "f32");
+        let params = arena.alloc_params([
+            Param { name: a_sym, type_ann: Some(ta), default: None, is_variadic: false, span: dummy_span() },
+            Param { name: b_sym, type_ann: Some(tb), default: None, is_variadic: false, span: dummy_span() },
+        ]);
+        let stmts = arena.alloc_stmts([idx_decl, val_decl]);
 
         let kernel = KernelDef {
             name: name_sym,
-            params: vec![
-                Param {
-                    name: a_sym,
-                    type_ann: Some(make_tensor_type_ann(&mut interner, "i32")),
-                    default: None,
-                    is_variadic: false,
-                    span: dummy_span(),
-                },
-                Param {
-                    name: b_sym,
-                    type_ann: Some(make_tensor_type_ann(&mut interner, "f32")),
-                    default: None,
-                    is_variadic: false,
-                    span: dummy_span(),
-                },
-            ],
+            params,
             return_type: None,
-            body: Block {
-                stmts: vec![idx_decl, val_decl],
-                span: dummy_span(),
-            },
-            decorators: Vec::new(),
+            body: Block { stmts, span: dummy_span() },
+            decorators: arena.alloc_decorators([]),
             span: dummy_span(),
         };
 
-        let ir = lower_kernel_to_ir(&kernel, &interner, GpuTarget::Cuda)
+        let ir = lower_kernel_to_ir(&arena, &kernel, &interner, GpuTarget::Cuda)
             .expect("portable-subset kernel must lower");
         let ptx_bytes = crate::backend_ptx::lower_kir_to_ptx(&ir);
         let ptx = String::from_utf8_lossy(&ptx_bytes[..ptx_bytes.len() - 1]).to_string();
@@ -2669,7 +2491,7 @@ mod tests {
 
     /// Parse NSL source and return the first `kernel` definition found
     /// (bare or decorated), together with the interner.
-    fn parse_first_kernel(src: &str) -> (KernelDef, Interner) {
+    fn parse_first_kernel(src: &str) -> (AstArena, KernelDef, Interner) {
         let mut interner = make_interner();
         let (tokens, lex_diags) = nsl_lexer::tokenize(src, nsl_errors::FileId(0), &mut interner);
         let errs: Vec<_> = lex_diags
@@ -2684,12 +2506,13 @@ mod tests {
             .filter(|d| matches!(d.level, nsl_errors::Level::Error))
             .collect();
         assert!(errs.is_empty(), "parse errors: {errs:?}");
-        for stmt in &parsed.module.stmts {
-            match &stmt.kind {
-                StmtKind::KernelDef(k) => return (k.clone(), interner),
+        let arena = parsed.module.arena;
+        for &stmt_id in arena.stmts(parsed.module.stmts) {
+            match arena.stmt_kind(stmt_id) {
+                StmtKind::KernelDef(k) => return (arena.clone(), *k, interner),
                 StmtKind::Decorated { stmt: inner, .. } => {
-                    if let StmtKind::KernelDef(k) = &inner.kind {
-                        return (k.clone(), interner);
+                    if let StmtKind::KernelDef(k) = arena.stmt_kind(*inner) {
+                        return (arena.clone(), *k, interner);
                     }
                 }
                 _ => {}
@@ -2700,8 +2523,8 @@ mod tests {
 
     /// Lower the first kernel in `src`, expecting a refusal; returns the message.
     fn lower_err(src: &str) -> String {
-        let (kernel, interner) = parse_first_kernel(src);
-        match lower_kernel_to_ir(&kernel, &interner, GpuTarget::Cuda) {
+        let (arena, kernel, interner) = parse_first_kernel(src);
+        match lower_kernel_to_ir(&arena, &kernel, &interner, GpuTarget::Cuda) {
             Ok(_) => panic!("expected refusal, but kernel lowered successfully"),
             Err(e) => e.to_string(),
         }
@@ -2710,15 +2533,15 @@ mod tests {
     /// Lower the first kernel in `src`, expecting success; returns the
     /// verified IR.
     fn lower_ok(src: &str) -> KernelIR {
-        let (kernel, interner) = parse_first_kernel(src);
-        lower_kernel_to_ir(&kernel, &interner, GpuTarget::Cuda)
+        let (arena, kernel, interner) = parse_first_kernel(src);
+        lower_kernel_to_ir(&arena, &kernel, &interner, GpuTarget::Cuda)
             .unwrap_or_else(|e| panic!("valid kernel must lower: {e}"))
     }
 
     /// Compile the first kernel in `src` to PTX text, expecting success.
     fn ptx_ok(src: &str) -> String {
-        let (kernel, interner) = parse_first_kernel(src);
-        let bytes = compile_kernel_ptx(&kernel, &interner)
+        let (arena, kernel, interner) = parse_first_kernel(src);
+        let bytes = compile_kernel_ptx(&arena, &kernel, &interner)
             .unwrap_or_else(|e| panic!("valid kernel must compile: {e}"));
         assert_eq!(bytes.last(), Some(&0), "PTX must be null-terminated");
         String::from_utf8_lossy(&bytes[..bytes.len() - 1]).to_string()
@@ -2754,17 +2577,17 @@ mod tests {
     fn test_autotune_constant_substitution_still_compiles() {
         // A module-level constant substituted by @autotune must compile...
         let src = "kernel scaled(a, out):\n    let i = thread_id()\n    out[i] = a[i] * BLOCK\n";
-        let (kernel, interner) = parse_first_kernel(src);
+        let (arena, kernel, interner) = parse_first_kernel(src);
         let mut constants = HashMap::new();
         constants.insert("BLOCK".to_string(), 4i64);
-        let bytes = compile_kernel_ptx_with_constants(&kernel, &interner, &constants)
+        let bytes = compile_kernel_ptx_with_constants(&arena, &kernel, &interner, &constants)
             .expect("constant-substituted kernel must compile");
         assert!(!bytes.is_empty());
 
         // ...and the same kernel WITHOUT the substitution must refuse loudly
         // (this is exactly the unknown-module-const fabrication the old code
         // papered over with a dummy register).
-        let err = compile_kernel_ptx(&kernel, &interner)
+        let err = compile_kernel_ptx(&arena, &kernel, &interner)
             .expect_err("unknown ident must refuse")
             .to_string();
         assert!(err.contains("BLOCK"), "err: {err}");
@@ -2774,10 +2597,10 @@ mod tests {
     #[test]
     fn test_autotune_substitution_reaches_loop_bounds() {
         let src = "kernel tiled(a, out):\n    let i = thread_id()\n    let acc = 0.0\n    for j in range(0, TILE):\n        acc = acc + a[i * TILE + j]\n    out[i] = acc\n";
-        let (kernel, interner) = parse_first_kernel(src);
+        let (arena, kernel, interner) = parse_first_kernel(src);
         let mut constants = HashMap::new();
         constants.insert("TILE".to_string(), 8i64);
-        compile_kernel_ptx_with_constants(&kernel, &interner, &constants)
+        compile_kernel_ptx_with_constants(&arena, &kernel, &interner, &constants)
             .expect("TILE is substituted in the range bound and the index");
     }
 
@@ -2857,10 +2680,10 @@ mod tests {
         assert!(ptx.contains("setp.lt.u32"), "PTX:\n{ptx}");
         // Entry edge and back edge both target the header.
         assert_eq!(ptx.matches("bra BB1;").count(), 2, "PTX:\n{ptx}");
-        let (kernel, interner) = parse_first_kernel(
+        let (arena, kernel, interner) = parse_first_kernel(
             "kernel rowsum(a, out):\n    let i = thread_id()\n    let acc = 0.0\n    for j in range(0, 4):\n        acc = acc + a[i * 4 + j]\n    out[i] = acc\n",
         );
-        let ir = lower_kernel_to_ir(&kernel, &interner, GpuTarget::Cuda).unwrap();
+        let ir = lower_kernel_to_ir(&arena, &kernel, &interner, GpuTarget::Cuda).unwrap();
         let header = ir.blocks.iter().find(|b| b.params.len() == 2).expect("header j, acc");
         assert_eq!(header.params[0].ty, KirType::U32);
         assert_eq!(header.params[1].ty, KirType::F32);
@@ -3069,8 +2892,8 @@ mod tests {
         // `**` on line 3 col 14 of the source; the error points at the
         // operator expression, not at the whole assignment.
         let src = "kernel bad_pow(a, out):\n    let i = thread_id()\n    out[i] = a[i] ** 2.0\n";
-        let (kernel, interner) = parse_first_kernel(src);
-        let err = lower_kernel_to_ir(&kernel, &interner, GpuTarget::Cuda).unwrap_err();
+        let (arena, kernel, interner) = parse_first_kernel(src);
+        let err = lower_kernel_to_ir(&arena, &kernel, &interner, GpuTarget::Cuda).unwrap_err();
         let span = err.span.expect("spanned");
         let line_start = src.rfind("out[i] = ").unwrap();
         let col = span.start.0 as usize - line_start;

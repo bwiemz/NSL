@@ -267,7 +267,9 @@ fn normalize_operators(input: &str) -> Result<String, String> {
                 | TokenKind::DoubleSlashEq
                 | TokenKind::PercentEq
                 | TokenKind::Pipe
-                | TokenKind::Arrow => true,
+                | TokenKind::Arrow
+                | TokenKind::QuestionQuestion
+                | TokenKind::FatArrow => true,
                 _ => false,
             };
 
@@ -313,6 +315,7 @@ fn ends_operand(kind: &TokenKind) -> bool {
             | TokenKind::RightParen
             | TokenKind::RightBracket
             | TokenKind::RightBrace
+            | TokenKind::Question
     )
 }
 
@@ -334,6 +337,7 @@ fn closes_or_punctuates(kind: &TokenKind) -> bool {
             | TokenKind::Colon
             | TokenKind::Semicolon
             | TokenKind::Dot
+            | TokenKind::Question
     )
 }
 

@@ -1,5 +1,6 @@
 //! M34: Context parallelism codegen — @context_parallel extraction.
 
+use nsl_ast::arena::AstArena;
 use nsl_ast::decl::Decorator;
 use nsl_ast::expr::ExprKind;
 use nsl_ast::Symbol;
@@ -10,17 +11,19 @@ pub struct ContextParallelInfo {
 }
 
 pub fn extract_context_parallel_decorator<'a>(
+    arena: &AstArena,
     decorators: &[Decorator],
     resolve_sym: &dyn Fn(Symbol) -> &'a str,
 ) -> Option<ContextParallelInfo> {
     for deco in decorators {
-        if deco.name.len() == 1 && resolve_sym(deco.name[0]) == "context_parallel" {
+        let names = arena.symbols(deco.name);
+        if names.len() == 1 && resolve_sym(names[0]) == "context_parallel" {
             let mut ring_size: usize = 0;
-            if let Some(ref args) = deco.args {
-                for arg in args {
+            if let Some(args) = deco.args {
+                for arg in arena.args(args) {
                     if let Some(name_sym) = arg.name
                         && resolve_sym(name_sym) == "ring_size"
-                        && let ExprKind::IntLiteral(v) = &arg.value.kind
+                        && let ExprKind::IntLiteral(v) = arena.expr_kind(arg.value)
                     {
                         // M34 v1: accept ring_size >= 1 (semantic
                         // identity for r=1). The semantic layer at
@@ -47,6 +50,7 @@ mod tests {
 
     #[test]
     fn test_extract_empty() {
-        assert!(extract_context_parallel_decorator(&[], &|_| "").is_none());
+        let arena = AstArena::new();
+        assert!(extract_context_parallel_decorator(&arena, &[], &|_| "").is_none());
     }
 }

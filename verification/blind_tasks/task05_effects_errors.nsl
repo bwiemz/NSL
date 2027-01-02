@@ -1,0 +1,6 @@
+# Negative test: pure function (`needs { }`) calling `print` (`Io`) must fail E0401
+fn bad_pure(x: float) -> float needs { }:
+    print(x)
+    return x + 1.0
+
+print(bad_pure(2.0))

@@ -45,10 +45,10 @@
 # `--source-ad` the train step does not run the decorated kernel.
 
 model TinyAttn:
-    w_norm: Tensor = 1.0 + 0.25 * tensor_sin(arange(0.0, 32.0) * 0.9)
-    wq: Tensor = 0.3 * tensor_sin(arange(0.0, 1024.0) * 0.37).reshape([32, 32])
-    wk: Tensor = 0.3 * tensor_sin(arange(0.0, 1024.0) * 0.53 + 1.0).reshape([32, 32])
-    wv: Tensor = 0.3 * tensor_sin(arange(0.0, 1024.0) * 0.71 + 2.0).reshape([32, 32])
+    param w_norm: Tensor = 1.0 + 0.25 * tensor_sin(arange(0.0, 32.0) * 0.9)
+    param wq: Tensor = 0.3 * tensor_sin(arange(0.0, 1024.0) * 0.37).reshape([32, 32])
+    param wk: Tensor = 0.3 * tensor_sin(arange(0.0, 1024.0) * 0.53 + 1.0).reshape([32, 32])
+    param wv: Tensor = 0.3 * tensor_sin(arange(0.0, 1024.0) * 0.71 + 2.0).reshape([32, 32])
 
     @flash_attention(head_dim=32)
     fn forward(self, x: Tensor) -> Tensor:

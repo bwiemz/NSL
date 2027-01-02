@@ -1,6 +1,6 @@
+pub mod arena;
 pub mod block;
 pub mod decl;
-/// Milestone A: the one walk that finds every decorator with its host.
 pub mod decorator_walk;
 pub mod expr;
 pub mod operator;
@@ -9,19 +9,28 @@ pub mod stmt;
 pub mod types;
 pub mod visitor;
 
-use serde::{Deserialize, Serialize};
 use std::sync::atomic::{AtomicU32, Ordering};
 
 pub use nsl_errors::Span;
+use serde::{Deserialize, Serialize};
 
-/// Interned string symbol. Wraps string_interner::DefaultSymbol with Serialize.
+pub use arena::{
+    ArgSlice, AstArena, AstSlice, CallbackSlice, CompGeneratorSlice, DatatypeMethodSlice,
+    DecoratorSlice, DimSlice, ElifSlice, EndpointSlice, EnumVariantSlice, ExprId, ExprSlice,
+    FStringPartSlice, ImportItemSlice, KeyValueSlice, LambdaParamSlice, MatchArmSlice,
+    ModelMemberSlice, PairExprSlice, ParamSlice, PatternId, PatternSlice, ServeConfigSlice,
+    ServeSubBlockSlice, StmtId, StmtSlice, StrId, StrSlice, StructFieldSlice, SubscriptId,
+    SubscriptSlice, SymbolSlice, TrainSectionSlice, TypeExprId, TypeExprSlice,
+};
+
+/// Interned string symbol. Wraps `string_interner::DefaultSymbol` with `Serialize`.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
 pub struct Symbol(pub string_interner::DefaultSymbol);
 
 impl Serialize for Symbol {
     fn serialize<S: serde::Serializer>(&self, serializer: S) -> Result<S::Ok, S::Error> {
-        // Serialize as the raw usize index
-        serializer.serialize_u32(string_interner::Symbol::to_usize(self.0) as u32)
+        use string_interner::Symbol as _;
+        serializer.serialize_u64(self.0.to_usize() as u64)
     }
 }
 
@@ -31,7 +40,7 @@ impl From<string_interner::DefaultSymbol> for Symbol {
     }
 }
 
-/// Unique identifier for each AST node.
+/// Unique ID for AST nodes (used for side-tables like inferred types).
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Serialize, Deserialize)]
 pub struct NodeId(pub u32);
 
@@ -47,9 +56,21 @@ impl NodeId {
     }
 }
 
-/// The root of an NSL source file.
+/// A parsed NSL source file (a module) backed by a flat [`AstArena`].
 #[derive(Debug, Clone, Serialize)]
 pub struct Module {
-    pub stmts: Vec<stmt::Stmt>,
+    pub arena: AstArena,
+    pub stmts: StmtSlice,
     pub span: Span,
+}
+
+impl Module {
+    pub fn new(arena: AstArena, stmts: StmtSlice, span: Span) -> Self {
+        Self { arena, stmts, span }
+    }
+
+    #[inline]
+    pub fn stmts(&self) -> &[StmtId] {
+        self.arena.stmts(self.stmts)
+    }
 }

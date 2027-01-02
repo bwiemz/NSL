@@ -45,6 +45,12 @@ pub extern "C" fn nsl_storage_dt_fallback_count() -> i64 {
 /// `precision="bf16"`); f32 unless declared.
 static ACTIVATION_STORAGE: std::sync::atomic::AtomicU16 = std::sync::atomic::AtomicU16::new(DTYPE_F32);
 
+/// True when `train precision="bf16"` activated BF16 activation storage.
+#[cfg_attr(not(feature = "cuda"), allow(dead_code))]
+pub(crate) fn bf16_activations_active() -> bool {
+    ACTIVATION_STORAGE.load(Ordering::Relaxed) == DTYPE_BF16
+}
+
 /// Declare the program's activation storage. Compiled `main` calls it, beside
 /// the matmul configuration, only for a `precision="bf16"` program, and the
 /// banner it prints is what a harness checks to know the arm it measured

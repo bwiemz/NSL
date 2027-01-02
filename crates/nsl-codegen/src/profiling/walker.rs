@@ -8,12 +8,13 @@
 use std::collections::{HashMap, HashSet};
 
 use nsl_ast::{
+    arena::AstArena,
     block::{TrainBlock, TrainSection},
     decl::{FnDef, ModelDef, ModelMember},
-    expr::{Arg, Expr, ExprKind},
+    expr::{Arg, ExprKind},
     operator::BinOp,
-    stmt::{Block, Stmt, StmtKind},
-    Module, Symbol,
+    stmt::{Block, StmtKind},
+    ExprId, Module, StmtId, Symbol,
 };
 use nsl_errors::Span;
 use nsl_lexer::Interner;
@@ -71,7 +72,7 @@ pub fn walk_ops(
     match &entry {
         EntryKind::Auto => {
             if let Some(tb) = find_train_block(module) {
-                ctx.walk_train_block(tb);
+                ctx.walk_train_block(&tb);
             } else if let Some(f) = find_sole_top_fn(module) {
                 ctx.walk_block(&f.body);
             } else {
@@ -81,7 +82,7 @@ pub fn walk_ops(
         EntryKind::Train => {
             let tb = find_train_block(module)
                 .ok_or_else(|| "entry=train: no train block in module".to_string())?;
-            ctx.walk_train_block(tb);
+            ctx.walk_train_block(&tb);
         }
         EntryKind::Function(name) => {
             let f = find_fn_by_name(module, interner, name)
@@ -114,7 +115,8 @@ impl<'a> WalkCtx<'a> {
     // --- block / stmt / expr descent -----------------------------------------
 
     fn walk_train_block(&mut self, tb: &TrainBlock) {
-        for section in &tb.sections {
+        let sections = self.module.arena.train_sections(tb.sections);
+        for section in sections {
             if let TrainSection::Step { body, .. } = section {
                 self.walk_block(body);
             }
@@ -122,34 +124,34 @@ impl<'a> WalkCtx<'a> {
     }
 
     fn walk_block(&mut self, block: &Block) {
-        for s in &block.stmts {
+        for &s in self.module.arena.stmts(block.stmts) {
             self.walk_stmt(s);
         }
     }
 
-    fn walk_stmt(&mut self, stmt: &Stmt) {
-        match &stmt.kind {
+    fn walk_stmt(&mut self, stmt: StmtId) {
+        match *self.module.arena.stmt_kind(stmt) {
             StmtKind::VarDecl { value: Some(e), .. } => self.walk_expr(e),
             StmtKind::Return(Some(e)) | StmtKind::Expr(e) => self.walk_expr(e),
             StmtKind::Assign { value, .. } => self.walk_expr(value),
             StmtKind::If { condition, then_block, elif_clauses, else_block } => {
                 self.walk_expr(condition);
-                self.walk_block(then_block);
-                for (c, b) in elif_clauses {
-                    self.walk_expr(c);
-                    self.walk_block(b);
+                self.walk_block(&then_block);
+                for &(elif_cond, elif_body) in self.module.arena.elifs(elif_clauses) {
+                    self.walk_expr(elif_cond);
+                    self.walk_block(&elif_body);
                 }
                 if let Some(eb) = else_block {
-                    self.walk_block(eb);
+                    self.walk_block(&eb);
                 }
             }
             StmtKind::For { iterable, body, .. } => {
                 self.walk_expr(iterable);
-                self.walk_block(body);
+                self.walk_block(&body);
             }
             StmtKind::While { condition, body } => {
                 self.walk_expr(condition);
-                self.walk_block(body);
+                self.walk_block(&body);
             }
             StmtKind::Decorated { stmt: inner, .. } => self.walk_stmt(inner),
             _ => {}
@@ -158,13 +160,13 @@ impl<'a> WalkCtx<'a> {
 
     /// Walk an expression, recursively visiting sub-expressions and, when
     /// the expression itself is a dispatchable op, emitting an `OpCost`.
-    fn walk_expr(&mut self, expr: &Expr) {
+    fn walk_expr(&mut self, expr: ExprId) {
         // First, recognize the current expression's top-level op.
         self.try_emit_op(expr);
 
         // Then always descend into sub-expressions so chained/nested calls
         // are captured too.
-        match &expr.kind {
+        match *self.module.arena.expr_kind(expr) {
             ExprKind::BinaryOp { left, right, .. } => {
                 self.walk_expr(left);
                 self.walk_expr(right);
@@ -177,8 +179,8 @@ impl<'a> WalkCtx<'a> {
             ExprKind::MemberAccess { object, .. } => self.walk_expr(object),
             ExprKind::Call { callee, args } => {
                 self.walk_expr(callee);
-                for a in args {
-                    self.walk_expr(&a.value);
+                for a in self.module.arena.args(args) {
+                    self.walk_expr(a.value);
                 }
             }
             ExprKind::Paren(e) => self.walk_expr(e),
@@ -188,7 +190,9 @@ impl<'a> WalkCtx<'a> {
                 self.walk_expr(else_expr);
             }
             ExprKind::TupleLiteral(xs) | ExprKind::ListLiteral(xs) => {
-                for e in xs { self.walk_expr(e); }
+                for &e in self.module.arena.exprs(xs) {
+                    self.walk_expr(e);
+                }
             }
             _ => {}
         }
@@ -197,14 +201,15 @@ impl<'a> WalkCtx<'a> {
     // --- op recognition ------------------------------------------------------
 
     /// If `expr` looks like a recognized tensor op call, push an `OpCost`.
-    fn try_emit_op(&mut self, expr: &Expr) {
-        match &expr.kind {
+    fn try_emit_op(&mut self, expr: ExprId) {
+        match *self.module.arena.expr_kind(expr) {
             ExprKind::BinaryOp { left, op: BinOp::MatMul, right } => {
                 self.emit_matmul(expr, Some(left), Some(right));
             }
             ExprKind::Call { callee, args } => {
                 if let Some(name) = self.callee_name(callee) {
-                    self.emit_named_call(expr, &name, args, callee);
+                    let args_slice = self.module.arena.args(args);
+                    self.emit_named_call(expr, &name, args_slice, callee);
                 } else {
                     // Unresolvable callee — best-effort unknown marker.
                     self.emit_unknown(expr, "<dyn>");
@@ -214,11 +219,11 @@ impl<'a> WalkCtx<'a> {
         }
     }
 
-    fn emit_named_call(&mut self, expr: &Expr, name: &str, args: &[Arg], callee: &Expr) {
+    fn emit_named_call(&mut self, expr: ExprId, name: &str, args: &[Arg], callee: ExprId) {
         match name {
             "matmul" => {
-                let a = args.first().map(|a| &a.value);
-                let b = args.get(1).map(|a| &a.value);
+                let a = args.first().map(|a| a.value);
+                let b = args.get(1).map(|a| a.value);
                 self.emit_matmul(expr, a, b);
             }
             "flash_attn" | "flash_attention" => self.emit_flash_attention(expr),
@@ -233,7 +238,7 @@ impl<'a> WalkCtx<'a> {
             other => {
                 // Some calls might be model methods accessed via obj.foo — if
                 // callee is a MemberAccess, try inlining. Otherwise emit unknown.
-                if matches!(&callee.kind, ExprKind::MemberAccess { .. }) {
+                if matches!(*self.module.arena.expr_kind(callee), ExprKind::MemberAccess { .. }) {
                     if !self.try_inline_model_method(expr, callee, other) {
                         self.emit_unknown(expr, other);
                     }
@@ -246,7 +251,7 @@ impl<'a> WalkCtx<'a> {
 
     // --- per-op emitters -----------------------------------------------------
 
-    fn emit_matmul(&mut self, expr: &Expr, a: Option<&Expr>, b: Option<&Expr>) {
+    fn emit_matmul(&mut self, expr: ExprId, a: Option<ExprId>, b: Option<ExprId>) {
         let out_shape = self.expr_shape(expr);
         let a_shape = a.and_then(|e| self.expr_shape(e));
         let b_shape = b.and_then(|e| self.expr_shape(e));
@@ -287,7 +292,7 @@ impl<'a> WalkCtx<'a> {
         );
     }
 
-    fn emit_flash_attention(&mut self, expr: &Expr) {
+    fn emit_flash_attention(&mut self, expr: ExprId) {
         let out = self.expr_shape(expr);
         match out.as_deref() {
             Some(d) if d.len() == 4 => {
@@ -299,7 +304,7 @@ impl<'a> WalkCtx<'a> {
         }
     }
 
-    fn emit_softmax(&mut self, expr: &Expr) {
+    fn emit_softmax(&mut self, expr: ExprId) {
         let out = self.expr_shape(expr);
         match out.as_deref() {
             Some(d) if !d.is_empty() => {
@@ -312,7 +317,7 @@ impl<'a> WalkCtx<'a> {
         }
     }
 
-    fn emit_norm(&mut self, expr: &Expr, kind: &str) {
+    fn emit_norm(&mut self, expr: ExprId, kind: &str) {
         let out = self.expr_shape(expr);
         match out.as_deref() {
             Some(d) if d.len() >= 2 => {
@@ -330,7 +335,7 @@ impl<'a> WalkCtx<'a> {
         }
     }
 
-    fn emit_embedding(&mut self, expr: &Expr) {
+    fn emit_embedding(&mut self, expr: ExprId) {
         let out = self.expr_shape(expr);
         match out.as_deref() {
             Some(d) if d.len() == 3 => {
@@ -342,13 +347,13 @@ impl<'a> WalkCtx<'a> {
         }
     }
 
-    fn emit_unknown(&mut self, expr: &Expr, name: &str) {
+    fn emit_unknown(&mut self, expr: ExprId, name: &str) {
         self.push_op(expr, &format!("unknown:{name}"), 0, 0, 0, vec![], shape_str(self.expr_shape(expr).as_deref()), "unknown op");
     }
 
     fn push_op(
         &mut self,
-        expr: &Expr,
+        expr: ExprId,
         name: &str,
         flops: u64,
         bytes_read: u64,
@@ -359,7 +364,7 @@ impl<'a> WalkCtx<'a> {
     ) {
         let ai = arithmetic_intensity(flops, bytes_read, bytes_written);
         let classification = classify_op(ai, self.gpu.crossover(self.dtype_bytes as usize));
-        let loc = format_loc(expr.span, note);
+        let loc = format_loc(self.module.arena.expr_span(expr), note);
         let estimated_time_us = estimate_time_us(flops, bytes_read, bytes_written, self.gpu, self.dtype);
         self.ops.push(OpCost {
             name: name.to_string(),
@@ -373,37 +378,37 @@ impl<'a> WalkCtx<'a> {
             classification,
             fused: false,
             estimated_time_us,
-            origin_node: Some(expr.id),
+            origin_node: Some(self.module.arena.expr_id(expr)),
         });
     }
 
     // --- shape resolution ----------------------------------------------------
 
-    fn expr_shape(&self, expr: &Expr) -> Option<Vec<u64>> {
-        let ty = self.type_map.get(&expr.id)?;
+    fn expr_shape(&self, expr: ExprId) -> Option<Vec<u64>> {
+        let ty = self.type_map.get(&self.module.arena.expr_id(expr))?;
         let (shape, _dt, _dev) = ty.as_tensor_parts()?;
         resolve_shape(shape, self.interner, self.env)
     }
 
     // --- callee name / model inlining ---------------------------------------
 
-    fn callee_name(&self, callee: &Expr) -> Option<String> {
-        match &callee.kind {
-            ExprKind::Ident(sym) => Some(sym_str(self.interner, *sym)),
-            ExprKind::MemberAccess { member, .. } => Some(sym_str(self.interner, *member)),
+    fn callee_name(&self, callee: ExprId) -> Option<String> {
+        match *self.module.arena.expr_kind(callee) {
+            ExprKind::Ident(sym) => Some(sym_str(self.interner, sym)),
+            ExprKind::MemberAccess { member, .. } => Some(sym_str(self.interner, member)),
             _ => None,
         }
     }
 
     /// Try to resolve `obj.method(...)` to a `ModelDef`'s method and walk its
     /// body. Returns true if inlined.
-    fn try_inline_model_method(&mut self, _call_expr: &Expr, callee: &Expr, method_name: &str) -> bool {
+    fn try_inline_model_method(&mut self, _call_expr: ExprId, callee: ExprId, method_name: &str) -> bool {
         // callee should be `obj.method`. Figure out `obj`'s type → Model name.
-        let obj = match &callee.kind {
-            ExprKind::MemberAccess { object, .. } => object.as_ref(),
+        let obj = match *self.module.arena.expr_kind(callee) {
+            ExprKind::MemberAccess { object, .. } => object,
             _ => return false,
         };
-        let Some(ty) = self.type_map.get(&obj.id) else { return false; };
+        let Some(ty) = self.type_map.get(&self.module.arena.expr_id(obj)) else { return false; };
         let model_name = match ty.strip_borrow() {
             Type::Model { name, .. } => sym_str(self.interner, *name),
             _ => return false,
@@ -418,13 +423,12 @@ impl<'a> WalkCtx<'a> {
             return false;
         };
         // Prefer forward_train when we're in train entry mode and user called "forward".
-        let Some(method) = find_model_method(model, self.interner, method_name) else {
+        let Some(method) = find_model_method(&self.module.arena, model, self.interner, method_name) else {
             return false;
         };
 
         self.visited.insert(key);
-        let body = method.body.clone();
-        self.walk_block(&body);
+        self.walk_block(&method.body);
         true
     }
 }
@@ -516,20 +520,20 @@ fn format_loc(span: Span, note: &str) -> String {
 // Entry-point lookup helpers
 // ---------------------------------------------------------------------------
 
-fn find_train_block(module: &Module) -> Option<&TrainBlock> {
-    for s in &module.stmts {
-        let st = unwrap_decorated_stmt(s);
-        if let StmtKind::TrainBlock(tb) = &st.kind {
+fn find_train_block(module: &Module) -> Option<TrainBlock> {
+    for &s in module.stmts() {
+        let st = unwrap_decorated_stmt(&module.arena, s);
+        if let StmtKind::TrainBlock(tb) = *module.arena.stmt_kind(st) {
             return Some(tb);
         }
     }
     None
 }
 
-fn find_fn_by_name<'a>(module: &'a Module, interner: &Interner, name: &str) -> Option<&'a FnDef> {
-    for s in &module.stmts {
-        let st = unwrap_decorated_stmt(s);
-        if let StmtKind::FnDef(f) = &st.kind
+fn find_fn_by_name(module: &Module, interner: &Interner, name: &str) -> Option<FnDef> {
+    for &s in module.stmts() {
+        let st = unwrap_decorated_stmt(&module.arena, s);
+        if let StmtKind::FnDef(f) = *module.arena.stmt_kind(st)
             && sym_str(interner, f.name) == name
         {
             return Some(f);
@@ -538,11 +542,11 @@ fn find_fn_by_name<'a>(module: &'a Module, interner: &Interner, name: &str) -> O
     None
 }
 
-fn find_sole_top_fn(module: &Module) -> Option<&FnDef> {
-    let mut found: Option<&FnDef> = None;
-    for s in &module.stmts {
-        let st = unwrap_decorated_stmt(s);
-        if let StmtKind::FnDef(f) = &st.kind {
+fn find_sole_top_fn(module: &Module) -> Option<FnDef> {
+    let mut found: Option<FnDef> = None;
+    for &s in module.stmts() {
+        let st = unwrap_decorated_stmt(&module.arena, s);
+        if let StmtKind::FnDef(f) = *module.arena.stmt_kind(st) {
             if found.is_some() {
                 return None;
             }
@@ -552,10 +556,10 @@ fn find_sole_top_fn(module: &Module) -> Option<&FnDef> {
     found
 }
 
-fn find_model_by_name<'a>(module: &'a Module, interner: &Interner, name: &str) -> Option<&'a ModelDef> {
-    for s in &module.stmts {
-        let st = unwrap_decorated_stmt(s);
-        if let StmtKind::ModelDef(m) = &st.kind
+fn find_model_by_name(module: &Module, interner: &Interner, name: &str) -> Option<ModelDef> {
+    for &s in module.stmts() {
+        let st = unwrap_decorated_stmt(&module.arena, s);
+        if let StmtKind::ModelDef(m) = *module.arena.stmt_kind(st)
             && sym_str(interner, m.name) == name
         {
             return Some(m);
@@ -564,12 +568,17 @@ fn find_model_by_name<'a>(module: &'a Module, interner: &Interner, name: &str) -
     None
 }
 
-fn find_model_method<'a>(model: &'a ModelDef, interner: &Interner, name: &str) -> Option<&'a FnDef> {
+fn find_model_method(
+    arena: &AstArena,
+    model: ModelDef,
+    interner: &Interner,
+    name: &str,
+) -> Option<FnDef> {
     let mut forward_train = None;
     let mut forward = None;
     let mut exact = None;
-    for m in &model.members {
-        if let ModelMember::Method(f, _) = m {
+    for m in arena.model_members(model.members) {
+        if let ModelMember::Method(f, _) = *m {
             let n = sym_str(interner, f.name);
             if n == name { exact = Some(f); }
             if n == "forward_train" { forward_train = Some(f); }
@@ -584,11 +593,11 @@ fn find_model_method<'a>(model: &'a ModelDef, interner: &Interner, name: &str) -
     }
 }
 
-fn unwrap_decorated_stmt(s: &Stmt) -> &Stmt {
-    match &s.kind {
-        StmtKind::Decorated { stmt: inner, .. } => unwrap_decorated_stmt(inner),
-        _ => s,
+fn unwrap_decorated_stmt(arena: &AstArena, mut s: StmtId) -> StmtId {
+    while let StmtKind::Decorated { stmt: inner, .. } = *arena.stmt_kind(s) {
+        s = inner;
     }
+    s
 }
 
 // ---------------------------------------------------------------------------

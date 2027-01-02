@@ -24,9 +24,13 @@ use cranelift_codegen::Context;
 use cranelift_frontend::{FunctionBuilder, FunctionBuilderContext};
 use cranelift_module::{DataDescription, DataId, FuncId, Linkage, Module};
 
-use nsl_ast::expr::{Expr, ExprKind, LambdaParam};
+use nsl_ast::arena::AstArena;
+use nsl_ast::expr::ExprKind;
+use nsl_ast::{ExprId, LambdaParamSlice};
 use nsl_ast::operator::BinOp;
-use nsl_ast::stmt::{Block, Stmt, StmtKind};
+use nsl_ast::PatternId;
+use nsl_ast::stmt::{Block, StmtKind};
+use nsl_ast::StmtId;
 use nsl_ast::visitor::{walk_block, walk_expr, walk_stmt, Visitor};
 use nsl_ast::{NodeId, Symbol};
 use nsl_semantic::types::Type;
@@ -78,37 +82,37 @@ fn held(ty: &Type) -> Held {
 
 /// Whether the value of `expr` may be what `name` holds, or hold it. An
 /// operator's result is new.
-fn hands_back(expr: &Expr, name: Symbol) -> bool {
+fn hands_back(arena: &AstArena, expr: ExprId, name: Symbol) -> bool {
     struct HandsBack {
         name: Symbol,
         found: bool,
     }
     impl Visitor for HandsBack {
-        fn visit_expr(&mut self, expr: &Expr) {
-            match &expr.kind {
+        fn visit_expr(&mut self, arena: &AstArena, expr: ExprId) {
+            match arena.expr_kind(expr) {
                 ExprKind::Ident(name) => self.found |= *name == self.name,
                 // `and` and `or` give one of their operands.
-                ExprKind::BinaryOp { op: BinOp::And | BinOp::Or, .. } => walk_expr(self, expr),
+                ExprKind::BinaryOp { op: BinOp::And | BinOp::Or, .. } => walk_expr(self, arena, expr),
                 ExprKind::BinaryOp { .. } | ExprKind::UnaryOp { .. } => {}
-                _ => walk_expr(self, expr),
+                _ => walk_expr(self, arena, expr),
             }
         }
     }
     let mut scan = HandsBack { name, found: false };
-    scan.visit_expr(expr);
+    scan.visit_expr(arena, expr);
     scan.found
 }
 
 /// The names a lambda reads that were bound outside it, in the order first
 /// read, each with the expression that first reads it. (Names that turn out
 /// to be functions or builtins are among them.)
-fn free_names(params: &[LambdaParam], body: &Expr) -> Vec<(Symbol, NodeId)> {
+fn free_names(arena: &AstArena, params: LambdaParamSlice, body: ExprId) -> Vec<(Symbol, NodeId)> {
     let mut scan = FreeNames {
-        scopes: vec![params.iter().map(|p| p.name).collect()],
+        scopes: vec![arena.lambda_params(params).iter().map(|p| p.name).collect()],
         seen: HashSet::new(),
         found: Vec::new(),
     };
-    scan.visit_expr(body);
+    scan.visit_expr(arena, body);
     scan.found
 }
 
@@ -120,9 +124,9 @@ struct FreeNames {
 }
 
 impl FreeNames {
-    fn bind(&mut self, pattern: &nsl_ast::pattern::Pattern) {
+    fn bind(&mut self, arena: &AstArena, pattern: PatternId) {
         if let Some(scope) = self.scopes.last_mut() {
-            collect_pattern_syms(pattern, scope);
+            collect_pattern_syms(arena, pattern, scope);
         }
     }
 
@@ -134,41 +138,41 @@ impl FreeNames {
 }
 
 impl Visitor for FreeNames {
-    fn visit_block(&mut self, block: &Block) {
-        self.scoped(|this| walk_block(this, block));
+    fn visit_block(&mut self, arena: &AstArena, block: &Block) {
+        self.scoped(|this| walk_block(this, arena, block));
     }
 
-    fn visit_stmt(&mut self, stmt: &Stmt) {
-        match &stmt.kind {
+    fn visit_stmt(&mut self, arena: &AstArena, stmt: StmtId) {
+        match arena.stmt_kind(stmt) {
             StmtKind::VarDecl { pattern, value, .. } => {
-                if let Some(value) = value {
-                    self.visit_expr(value);
+                if let Some(value) = *value {
+                    self.visit_expr(arena, value);
                 }
-                self.bind(pattern);
+                self.bind(arena, *pattern);
             }
             StmtKind::For { pattern, iterable, body } => {
-                self.visit_expr(iterable);
+                self.visit_expr(arena, *iterable);
                 self.scoped(|this| {
-                    this.bind(pattern);
-                    this.visit_block(body);
+                    this.bind(arena, *pattern);
+                    this.visit_block(arena, body);
                 });
             }
             StmtKind::WhileLet { pattern, expr, body } => {
-                self.visit_expr(expr);
+                self.visit_expr(arena, *expr);
                 self.scoped(|this| {
-                    this.bind(pattern);
-                    this.visit_block(body);
+                    this.bind(arena, *pattern);
+                    this.visit_block(arena, body);
                 });
             }
             StmtKind::Match { subject, arms } => {
-                self.visit_expr(subject);
-                for arm in arms {
+                self.visit_expr(arena, *subject);
+                for arm in arena.match_arms(*arms) {
                     self.scoped(|this| {
-                        this.bind(&arm.pattern);
-                        if let Some(guard) = &arm.guard {
-                            this.visit_expr(guard);
+                        this.bind(arena, arm.pattern);
+                        if let Some(guard) = arm.guard {
+                            this.visit_expr(arena, guard);
                         }
-                        this.visit_block(&arm.body);
+                        this.visit_block(arena, &arm.body);
                     });
                 }
             }
@@ -178,50 +182,50 @@ impl Visitor for FreeNames {
                     scope.insert(def.name);
                 }
             }
-            _ => walk_stmt(self, stmt),
+            _ => walk_stmt(self, arena, stmt),
         }
     }
 
-    fn visit_expr(&mut self, expr: &Expr) {
-        match &expr.kind {
+    fn visit_expr(&mut self, arena: &AstArena, expr: ExprId) {
+        match arena.expr_kind(expr) {
             ExprKind::Ident(sym) => {
                 if !self.scopes.iter().any(|scope| scope.contains(sym)) && self.seen.insert(*sym) {
-                    self.found.push((*sym, expr.id));
+                    self.found.push((*sym, arena.expr_id(expr)));
                 }
             }
             ExprKind::Lambda { params, body } => self.scoped(|this| {
                 if let Some(scope) = this.scopes.last_mut() {
-                    scope.extend(params.iter().map(|p| p.name));
+                    scope.extend(arena.lambda_params(*params).iter().map(|p| p.name));
                 }
-                this.visit_expr(body);
+                this.visit_expr(arena, *body);
             }),
             ExprKind::ListComp { element, generators } => self.scoped(|this| {
-                for generator in generators {
-                    this.visit_expr(&generator.iterable);
-                    this.bind(&generator.pattern);
-                    for condition in &generator.conditions {
-                        this.visit_expr(condition);
+                for generator in arena.comp_gens(*generators) {
+                    this.visit_expr(arena, generator.iterable);
+                    this.bind(arena, generator.pattern);
+                    for &condition in arena.exprs(generator.conditions) {
+                        this.visit_expr(arena, condition);
                     }
                 }
-                this.visit_expr(element);
+                this.visit_expr(arena, *element);
             }),
-            _ => walk_expr(self, expr),
+            _ => walk_expr(self, arena, expr),
         }
     }
 }
 
 /// Whether every `return` in a function body returns a lambda written right
 /// there, so that a caller holds the only reference to what it gets.
-pub(crate) fn returns_new_closures(body: &Block) -> bool {
+pub(crate) fn returns_new_closures(arena: &AstArena, body: &Block) -> bool {
     struct Returns {
         lambdas: usize,
         others: usize,
     }
     impl Visitor for Returns {
-        fn visit_stmt(&mut self, stmt: &Stmt) {
-            match &stmt.kind {
+        fn visit_stmt(&mut self, arena: &AstArena, stmt: StmtId) {
+            match arena.stmt_kind(stmt) {
                 StmtKind::Return(value) => {
-                    if value.as_ref().is_some_and(is_lambda) {
+                    if value.is_some_and(|e| is_lambda(arena, e)) {
                         self.lambdas += 1;
                     } else {
                         self.others += 1;
@@ -230,25 +234,25 @@ pub(crate) fn returns_new_closures(body: &Block) -> bool {
                 StmtKind::FnDef(_) => return,
                 _ => {}
             }
-            walk_stmt(self, stmt);
+            walk_stmt(self, arena, stmt);
         }
 
-        fn visit_expr(&mut self, expr: &Expr) {
+        fn visit_expr(&mut self, arena: &AstArena, expr: ExprId) {
             // A `return` inside a lambda is the lambda's.
-            if !matches!(expr.kind, ExprKind::Lambda { .. }) {
-                walk_expr(self, expr);
+            if !matches!(arena.expr_kind(expr), ExprKind::Lambda { .. }) {
+                walk_expr(self, arena, expr);
             }
         }
     }
-    fn is_lambda(expr: &Expr) -> bool {
-        match &expr.kind {
-            ExprKind::Paren(inner) => is_lambda(inner),
+    fn is_lambda(arena: &AstArena, expr: ExprId) -> bool {
+        match arena.expr_kind(expr) {
+            ExprKind::Paren(inner) => is_lambda(arena, *inner),
             ExprKind::Lambda { .. } => true,
             _ => false,
         }
     }
     let mut returns = Returns { lambdas: 0, others: 0 };
-    returns.visit_block(body);
+    returns.visit_block(arena, body);
     returns.lambdas > 0 && returns.others == 0
 }
 
@@ -256,14 +260,14 @@ impl Compiler<'_> {
     /// Whether `expr` makes a closure that nothing else holds: a lambda, or a
     /// call to a function that only returns lambdas. Used where the closure is
     /// not bound to a name, so that it can be released after its one use.
-    pub(crate) fn expr_is_new_closure(&self, state: &FuncState, expr: &Expr) -> bool {
-        match &expr.kind {
+    pub(crate) fn expr_is_new_closure(&self, state: &FuncState, expr: ExprId) -> bool {
+        match *self.arena.expr_kind(expr) {
             ExprKind::Paren(inner) => self.expr_is_new_closure(state, inner),
             ExprKind::Lambda { .. } => true,
-            ExprKind::Call { callee, .. } => match &callee.kind {
+            ExprKind::Call { callee, .. } => match *self.arena.expr_kind(callee) {
                 ExprKind::Ident(sym) => {
-                    !state.live_fn_bindings.contains_key(sym)
-                        && self.registry.new_closure_fns.contains(self.resolve_sym(*sym))
+                    !state.live_fn_bindings.contains_key(&sym)
+                        && self.registry.new_closure_fns.contains(self.resolve_sym(sym))
                 }
                 _ => false,
             },
@@ -277,11 +281,11 @@ impl Compiler<'_> {
     fn lambda_captures(
         &self,
         state: &FuncState,
-        params: &[LambdaParam],
-        body: &Expr,
+        params: LambdaParamSlice,
+        body: ExprId,
     ) -> Vec<(Held, Symbol, cl_types::Type)> {
         let mut captures = Vec::new();
-        for (sym, read) in free_names(params, body) {
+        for (sym, read) in free_names(&self.arena, params, body) {
             let Some(&(_, cl_type)) = state.variables.get(&sym) else {
                 continue;
             };
@@ -307,9 +311,9 @@ impl Compiler<'_> {
     pub(crate) fn tensors_held_by_lambda(
         &self,
         state: &FuncState,
-        expr: &Expr,
+        expr: ExprId,
     ) -> Option<HashSet<Symbol>> {
-        match &expr.kind {
+        match *self.arena.expr_kind(expr) {
             ExprKind::Paren(inner) => self.tensors_held_by_lambda(state, inner),
             ExprKind::Lambda { params, body } => Some(
                 self.lambda_captures(state, params, body)
@@ -492,14 +496,12 @@ impl Compiler<'_> {
         builder: &mut FunctionBuilder,
         state: &mut FuncState,
         lambda_id: NodeId,
-        params: &[LambdaParam],
-        body: &Expr,
+        params: LambdaParamSlice,
+        body: ExprId,
     ) -> Result<Value, CodegenError> {
         let lambda_name = format!("__nsl_lambda_{}", self.next_func_index());
 
         let captures = self.lambda_captures(state, params, body);
-        // The body would not know the value is a loader, and would read it as
-        // the list its type says (`len(loader)` returned garbage).
         if let Some(sym) = captures.iter().map(|c| c.1).find(|sym| state.dataloader_symbols.contains(sym)) {
             return Err(CodegenError::new(format!(
                 "a lambda cannot capture the data loader `{}`; use the loader in the function that creates it",
@@ -507,21 +509,16 @@ impl Compiler<'_> {
             )));
         }
 
-        // Build the Cranelift signature from the checker's Function type —
-        // the SAME source every indirect call site lowers from. Hardcoding
-        // I64 here (the pre-2026-07-29 behavior) put float parameters in the
-        // wrong register class: the call site passed F64 in an XMM register
-        // while this function read an integer register — silent wrong values.
         let (checker_params, ret) = match self.node_type(lambda_id).clone() {
             Type::Function { params, ret, .. } => (params, *ret),
-            _ => (Vec::new(), self.node_type(body.id).clone()),
+            _ => (Vec::new(), self.node_type(self.arena.expr_id(body)).clone()),
         };
         let returns_value = !matches!(ret, Type::Void);
         let mut sig = self.module.make_signature();
         sig.call_conv = self.call_conv;
 
         let mut param_info = Vec::new();
-        for (i, param) in params.iter().enumerate() {
+        for (i, param) in self.arena.lambda_params(params).iter().enumerate() {
             let cl_type = checker_params
                 .get(i)
                 .map(nsl_type_to_cl)
@@ -529,10 +526,7 @@ impl Compiler<'_> {
             sig.params.push(AbiParam::new(cl_type));
             param_info.push((param.name, cl_type));
         }
-        // The value being called.
         sig.params.push(AbiParam::new(pointer_type()));
-        // Return type: the checker derives the Function ret from the body, so
-        // this matches what indirect call sites expect. Nothing is 0.
         let ret_type = if returns_value { nsl_type_to_cl(&ret) } else { cl_types::I64 };
         sig.returns.push(AbiParam::new(ret_type));
 
@@ -547,7 +541,7 @@ impl Compiler<'_> {
             func_id,
             sig,
             params: param_info,
-            body: body.clone(),
+            body,
             returns_value,
             captures: captures.iter().map(|&(_, sym, cl_type)| (sym, cl_type)).collect(),
         });
@@ -580,7 +574,9 @@ impl Compiler<'_> {
             if held == Held::Handle {
                 // A result typed as a tensor is returned with a reference
                 // of its own.
-                if self.node_type(body.id).holds_handles() && hands_back(body, sym) {
+                if self.node_type(self.arena.expr_id(body)).holds_handles()
+                    && hands_back(&self.arena, body, sym)
+                {
                     // What the closure hands back may be this, and may
                     // outlive it: a reference that is never given up.
                     self.compile_call_by_name(builder, "nsl_value_retain", &[value])?;
@@ -651,17 +647,17 @@ impl Compiler<'_> {
                 state.register_fn_binding(sym);
             }
 
-            let body = lambda.body.clone();
-            let stmt = Stmt {
-                span: body.span,
-                id: NodeId(u32::MAX),
-                kind: if lambda.returns_value {
+            let body = lambda.body;
+            let body_span = self.arena.expr_span(body);
+            let stmt = self.arena.to_mut().alloc_stmt(
+                if lambda.returns_value {
                     StmtKind::Return(Some(body))
                 } else {
                     StmtKind::Expr(body)
                 },
-            };
-            self.compile_stmt(&mut builder, &mut state, &stmt)?;
+                body_span,
+            );
+            self.compile_stmt(&mut builder, &mut state, stmt)?;
 
             let current = state.current_block.unwrap_or(entry);
             if !is_block_filled(&builder, current) {
@@ -689,24 +685,25 @@ impl Compiler<'_> {
 mod tests {
     use super::*;
 
-    fn parse(source: &str) -> (Vec<Stmt>, nsl_lexer::Interner) {
+    fn parse(source: &str) -> (nsl_ast::Module, nsl_lexer::Interner) {
         let mut interner = nsl_lexer::Interner::new();
         let (tokens, errors) = nsl_lexer::tokenize(source, nsl_errors::FileId(0), &mut interner);
         assert!(errors.is_empty(), "{errors:?}");
         let parsed = nsl_parser::parse(&tokens, &mut interner);
         assert!(parsed.diagnostics.is_empty(), "{:?}", parsed.diagnostics);
-        (parsed.module.stmts, interner)
+        (parsed.module, interner)
     }
 
     fn free_in(source: &str) -> Vec<String> {
-        let (stmts, interner) = parse(source);
-        let StmtKind::VarDecl { value: Some(value), .. } = &stmts[0].kind else {
+        let (module, interner) = parse(source);
+        let stmts = module.stmts();
+        let StmtKind::VarDecl { value: Some(value), .. } = *module.arena.stmt_kind(stmts[0]) else {
             panic!("expected a let");
         };
-        let ExprKind::Lambda { params, body } = &value.kind else {
+        let ExprKind::Lambda { params, body } = *module.arena.expr_kind(value) else {
             panic!("expected a lambda");
         };
-        free_names(params, body)
+        free_names(&module.arena, params, body)
             .into_iter()
             .map(|(sym, _)| interner.resolve(sym.0).unwrap().to_string())
             .collect()
@@ -728,11 +725,12 @@ mod tests {
     #[test]
     fn a_factory_returns_only_lambdas() {
         let factory = |body: &str| {
-            let (stmts, _) = parse(&format!("fn f(x):\n{body}"));
-            let StmtKind::FnDef(def) = &stmts[0].kind else {
+            let (module, _) = parse(&format!("fn f(x):\n{body}"));
+            let stmts = module.stmts();
+            let StmtKind::FnDef(def) = module.arena.stmt_kind(stmts[0]) else {
                 panic!("expected a fn");
             };
-            returns_new_closures(&def.body)
+            returns_new_closures(&module.arena, &def.body)
         };
         assert!(factory("    return |y| y + x\n"));
         assert!(factory("    if x:\n        return (|y| y)\n    return |y| y + x\n"));

@@ -24,7 +24,7 @@ impl<'a> TypeChecker<'a> {
     /// the declarations of the module are collected, before any statement is
     /// checked: the root scope then holds the builtins, the imports and the
     /// declared functions and types.
-    pub(crate) fn collect_program_names(&mut self, stmts: &[Stmt]) {
+    pub(crate) fn collect_program_names(&mut self, stmts: &[StmtId]) {
         self.program_names = self.scopes.names(ScopeId::ROOT).collect();
         self.declared_names = self
             .program_names
@@ -34,13 +34,15 @@ impl<'a> TypeChecker<'a> {
                 self.scopes.lookup(ScopeId::ROOT, *sym).is_some_and(|(_, info)| !info.is_builtin)
             })
             .collect();
-        let mut stmts: Vec<&Stmt> = stmts.iter().collect();
-        while let Some(stmt) = stmts.pop() {
-            match &stmt.kind {
-                StmtKind::Decorated { stmt, .. } => stmts.push(stmt),
+        let mut worklist: Vec<StmtId> = stmts.to_vec();
+        while let Some(stmt) = worklist.pop() {
+            match *self.arena.stmt_kind(stmt) {
+                StmtKind::Decorated { stmt, .. } => worklist.push(stmt),
                 StmtKind::EnumDef(def) => {
-                    self.program_names.extend(def.variants.iter().map(|v| v.name));
-                    self.declared_names.extend(def.variants.iter().map(|v| v.name));
+                    for v in self.arena.enum_variants(def.variants) {
+                        self.program_names.insert(v.name);
+                        self.declared_names.insert(v.name);
+                    }
                 }
                 StmtKind::KernelDef(kernel) => {
                     self.program_names.insert(kernel.name);

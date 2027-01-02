@@ -1,0 +1,25 @@
+from nsl.nn.norms import RMSNorm
+from nsl.nn.layers import Linear
+
+model ResMLP(dim: int, hidden: int):
+    param norm: RMSNorm = RMSNorm(dim)
+    param fc1: Linear = Linear(dim, hidden)
+    param fc2: Linear = Linear(hidden, dim)
+    buffer scale_buf: Tensor<[1], f32> = full([1], 1.0)
+
+    fn forward(self, x: Tensor) -> Tensor:
+        let h = self.norm.forward(x)
+        let u = silu(self.fc1.forward(h))
+        return x + self.fc2.forward(u) * self.scale_buf
+
+let m = ResMLP(4, 8)
+let x = ones([2, 4])
+let y1 = m.forward(x)
+
+model_save(m, "task03_model.nslm")
+let m2 = ResMLP(4, 8)
+model_load(m2, "task03_model.nslm")
+let y2 = m2.forward(x)
+
+assert_close(y1, y2, 0.0001, 0.0001)
+print("TASK03_PASS")

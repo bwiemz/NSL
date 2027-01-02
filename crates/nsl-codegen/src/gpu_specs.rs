@@ -480,14 +480,111 @@ pub fn default_gpu() -> &'static GpuSpec {
 /// tuning result measured on one GPU was indistinguishable from — and reused
 /// verbatim as — a result for any other. The identity has to come from the
 /// driver for the key to mean anything.
+#[cfg(feature = "cuda")]
+unsafe fn select_cuda_device_ordinal() -> i32 {
+    use cudarc::driver::sys::*;
+    if let Some(k) = std::env::var("NSL_CUDA_DEVICE")
+        .ok()
+        .and_then(|v| v.parse::<i32>().ok())
+    {
+        return k.max(0);
+    }
+    if std::env::var("NSL_TP_SHM_PATH").is_err() {
+        return 0;
+    }
+    let Some(rank) = std::env::var("NSL_LOCAL_RANK")
+        .ok()
+        .and_then(|v| v.parse::<i32>().ok())
+    else {
+        return 0;
+    };
+    let mut count: i32 = 0;
+    if unsafe { cuDeviceGetCount(&mut count) } != CUresult::CUDA_SUCCESS || count <= 0 {
+        return 0;
+    }
+    rank.max(0) % count
+}
+
+#[cfg(feature = "cuda")]
+unsafe fn cuda_device_marketing_name(device: cudarc::driver::sys::CUdevice) -> Option<String> {
+    use cudarc::driver::sys::*;
+    let mut buf = [0i8; 128];
+    if unsafe { cuDeviceGetName(buf.as_mut_ptr(), buf.len() as i32, device) }
+        != CUresult::CUDA_SUCCESS
+    {
+        return None;
+    }
+    let cstr = unsafe { std::ffi::CStr::from_ptr(buf.as_ptr()) };
+    let mut name = cstr.to_str().ok()?.trim().to_string();
+    for prefix in ["NVIDIA ", "GeForce ", "Tesla "] {
+        if let Some(rest) = name.strip_prefix(prefix) {
+            name = rest.to_string();
+        }
+    }
+    if name.is_empty() { None } else { Some(name) }
+}
+
+#[cfg(all(feature = "cuda", feature = "experimental-csha"))]
+pub(crate) fn probe_cuda_device_name() -> Option<String> {
+    use cudarc::driver::sys::*;
+    unsafe {
+        if cuInit(0) != CUresult::CUDA_SUCCESS {
+            return None;
+        }
+        let mut count: i32 = 0;
+        if cuDeviceGetCount(&mut count) != CUresult::CUDA_SUCCESS || count == 0 {
+            return None;
+        }
+        let ordinal = select_cuda_device_ordinal();
+        let mut device: CUdevice = 0;
+        if cuDeviceGet(&mut device, ordinal) != CUresult::CUDA_SUCCESS {
+            return None;
+        }
+        cuda_device_marketing_name(device)
+    }
+}
+
+#[cfg(feature = "cuda")]
+fn probe_cuda_device_identity() -> Option<nsl_abi::wire::device_identity::CudaDeviceIdentity> {
+    use cudarc::driver::sys::*;
+    unsafe {
+        if cuInit(0) != CUresult::CUDA_SUCCESS {
+            return None;
+        }
+        let ordinal = select_cuda_device_ordinal();
+        let mut device: CUdevice = 0;
+        if cuDeviceGet(&mut device, ordinal) != CUresult::CUDA_SUCCESS {
+            return None;
+        }
+        let name = cuda_device_marketing_name(device)?;
+        let attr = |a| -> Option<u32> {
+            let mut v: i32 = 0;
+            if cuDeviceGetAttribute(&mut v, a, device) != CUresult::CUDA_SUCCESS || v < 0 {
+                return None;
+            }
+            Some(v as u32)
+        };
+        let major = attr(CUdevice_attribute::CU_DEVICE_ATTRIBUTE_COMPUTE_CAPABILITY_MAJOR)?;
+        let minor = attr(CUdevice_attribute::CU_DEVICE_ATTRIBUTE_COMPUTE_CAPABILITY_MINOR)?;
+        let sm_count = attr(CUdevice_attribute::CU_DEVICE_ATTRIBUTE_MULTIPROCESSOR_COUNT)?;
+        let mut driver: i32 = 0;
+        if cuDriverGetVersion(&mut driver) != CUresult::CUDA_SUCCESS || driver < 0 {
+            return None;
+        }
+        Some(nsl_abi::wire::device_identity::CudaDeviceIdentity {
+            name,
+            sm_version: major * 10 + minor,
+            sm_count,
+            driver_version: driver as u32,
+        })
+    }
+}
+
 pub fn local_device_identity() -> Option<&'static nsl_abi::wire::device_identity::CudaDeviceIdentity> {
     static IDENTITY: std::sync::OnceLock<Option<nsl_abi::wire::device_identity::CudaDeviceIdentity>> =
         std::sync::OnceLock::new();
     #[cfg(feature = "cuda")]
-    let probe = nsl_runtime::cuda_device_identity;
-    // Without `cuda` the runtime is not linked into the compiler and there
-    // is no device to probe (roadmap A3, step 5) — the same `None` the
-    // runtime's non-cuda stub returned.
+    let probe = probe_cuda_device_identity;
     #[cfg(not(feature = "cuda"))]
     let probe = || None;
     IDENTITY.get_or_init(probe).as_ref()

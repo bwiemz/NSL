@@ -65,7 +65,7 @@ pub fn run_pre_pass_only(
     // Build a Compiler and run only the pre-pass logic (mirrors the body of
     // `entry_points::run_profile_pre_pass`, which is private).
     let type_map = analysis.type_map;
-    let mut compiler = crate::compiler::Compiler::new(&interner, &type_map, opts)
+    let mut compiler = crate::compiler::Compiler::new(&parsed.module.arena, &interner, &type_map, opts)
         .map_err(|e| format!("Compiler::new failed: {}", e.message))?;
 
     let mut prediction_map_len = 0usize;
@@ -110,15 +110,21 @@ pub fn run_pre_pass_only(
             class_values: Default::default(),
             scopes: nsl_semantic::scope::ScopeMap::new(),
             ownership_info: std::collections::HashMap::new(),
+            #[cfg(feature = "experimental-wrga")]
             wrga_configs: Vec::new(),
+            #[cfg(feature = "experimental-wrga")]
             freeze_configs: Vec::new(),
+            #[cfg(feature = "experimental-wrga")]
             adapter_configs: Vec::new(),
+            #[cfg(feature = "experimental-csha")]
             csha_configs: Vec::new(),
             weight_index_map: std::collections::HashMap::new(),
             checkpoint_policies: std::collections::HashMap::new(),
             fused_ce_configs: Vec::new(),
+            #[cfg(feature = "experimental-cpkd")]
             fused_kl_ce_configs: Vec::new(),
             pca_configs: Vec::new(),
+            fn_effects: Default::default(),
         };
         // walk_ops may fail on trivial test inputs (no fn/train block).  The
         // production path is non-fatal; mirror that so the source-text
@@ -207,7 +213,7 @@ pub fn try_flash_sm_for_compile_target(target: &str) -> Result<u32, String> {
     let mut interner = Interner::new();
     let (tokens, _lex_diags) = nsl_lexer::tokenize(src, FileId(0), &mut interner);
     let parsed = nsl_parser::parse(&tokens, &mut interner);
-    let stmts = parsed.module.stmts.clone();
+    let stmts = parsed.module.stmts();
 
     let type_map: TypeMap = TypeMap::new();
 
@@ -219,11 +225,11 @@ pub fn try_flash_sm_for_compile_target(target: &str) -> Result<u32, String> {
         ..Default::default()
     };
 
-    let mut compiler = crate::compiler::Compiler::new(&interner, &type_map, &opts)
+    let mut compiler = crate::compiler::Compiler::new(&parsed.module.arena, &interner, &type_map, &opts)
         .expect("Compiler::new failed in flash_sm_for_compile_target");
 
     compiler
-        .compile_flash_attention_kernels(&stmts)
+        .compile_flash_attention_kernels(stmts)
         .map_err(|e| e.to_string())?;
 
     Ok(compiler
@@ -250,7 +256,7 @@ pub fn flash_gap_b_context_for_source(src: &str) -> (bool, bool, Option<u8>) {
     let mut interner = Interner::new();
     let (tokens, _lex_diags) = nsl_lexer::tokenize(src, FileId(0), &mut interner);
     let parsed = nsl_parser::parse(&tokens, &mut interner);
-    let stmts = parsed.module.stmts.clone();
+    let stmts = parsed.module.stmts();
     let type_map: TypeMap = TypeMap::new();
     // Pin `sm_80`, matching the other test harnesses.
     let opts = crate::CompileOptions {
@@ -258,11 +264,11 @@ pub fn flash_gap_b_context_for_source(src: &str) -> (bool, bool, Option<u8>) {
         ..Default::default()
     };
 
-    let mut compiler = crate::compiler::Compiler::new(&interner, &type_map, &opts)
+    let mut compiler = crate::compiler::Compiler::new(&parsed.module.arena, &interner, &type_map, &opts)
         .expect("Compiler::new failed in flash_gap_b_context_for_source");
 
     compiler
-        .compile_flash_attention_kernels(&stmts)
+        .compile_flash_attention_kernels(stmts)
         .expect("compile_flash_attention_kernels failed in flash_gap_b_context_for_source");
 
     match compiler.kernels.flash_attention_context {
@@ -298,18 +304,18 @@ pub fn flash_gap_f_context_for_source(
     let mut interner = Interner::new();
     let (tokens, _lex_diags) = nsl_lexer::tokenize(src, FileId(0), &mut interner);
     let parsed = nsl_parser::parse(&tokens, &mut interner);
-    let stmts = parsed.module.stmts.clone();
+    let stmts = parsed.module.stmts();
     let type_map: TypeMap = TypeMap::new();
     let opts = crate::CompileOptions {
         target: "sm_80".to_string(),
         ..Default::default()
     };
 
-    let mut compiler = crate::compiler::Compiler::new(&interner, &type_map, &opts)
+    let mut compiler = crate::compiler::Compiler::new(&parsed.module.arena, &interner, &type_map, &opts)
         .expect("Compiler::new failed in flash_gap_f_context_for_source");
 
     compiler
-        .compile_flash_attention_kernels(&stmts)
+        .compile_flash_attention_kernels(stmts)
         .expect("compile_flash_attention_kernels failed in flash_gap_f_context_for_source");
 
     match compiler.kernels.flash_attention_context {
@@ -359,18 +365,18 @@ pub fn flash_attention_sink_context_for_source(
     let mut interner = Interner::new();
     let (tokens, _lex_diags) = nsl_lexer::tokenize(src, FileId(0), &mut interner);
     let parsed = nsl_parser::parse(&tokens, &mut interner);
-    let stmts = parsed.module.stmts.clone();
+    let stmts = parsed.module.stmts();
     let type_map: TypeMap = TypeMap::new();
     let opts = crate::CompileOptions {
         target: "sm_80".to_string(),
         ..Default::default()
     };
 
-    let mut compiler = crate::compiler::Compiler::new(&interner, &type_map, &opts)
+    let mut compiler = crate::compiler::Compiler::new(&parsed.module.arena, &interner, &type_map, &opts)
         .expect("Compiler::new failed in flash_attention_sink_context_for_source");
 
     compiler
-        .compile_flash_attention_kernels(&stmts)
+        .compile_flash_attention_kernels(stmts)
         .expect("compile_flash_attention_kernels failed in flash_attention_sink_context_for_source");
 
     match compiler.kernels.flash_attention_context {
@@ -420,18 +426,18 @@ pub fn try_flash_attention_sink_context_for_source(
     let mut interner = Interner::new();
     let (tokens, _lex_diags) = nsl_lexer::tokenize(src, FileId(0), &mut interner);
     let parsed = nsl_parser::parse(&tokens, &mut interner);
-    let stmts = parsed.module.stmts.clone();
+    let stmts = parsed.module.stmts();
     let type_map: TypeMap = TypeMap::new();
     let opts = crate::CompileOptions {
         target: "sm_80".to_string(),
         ..Default::default()
     };
 
-    let mut compiler = crate::compiler::Compiler::new(&interner, &type_map, &opts)
+    let mut compiler = crate::compiler::Compiler::new(&parsed.module.arena, &interner, &type_map, &opts)
         .map_err(|e| format!("Compiler::new failed: {e}"))?;
 
     compiler
-        .compile_flash_attention_kernels(&stmts)
+        .compile_flash_attention_kernels(stmts)
         .map_err(|e| format!("{e}"))?;
 
     Ok(match compiler.kernels.flash_attention_context {
@@ -476,18 +482,18 @@ pub fn try_flash_attention_v2_forward_ptx_for_source(
     let mut interner = Interner::new();
     let (tokens, _lex_diags) = nsl_lexer::tokenize(src, FileId(0), &mut interner);
     let parsed = nsl_parser::parse(&tokens, &mut interner);
-    let stmts = parsed.module.stmts.clone();
+    let stmts = parsed.module.stmts();
     let type_map: TypeMap = TypeMap::new();
     let opts = crate::CompileOptions {
         target: "sm_80".to_string(),
         ..Default::default()
     };
 
-    let mut compiler = crate::compiler::Compiler::new(&interner, &type_map, &opts)
+    let mut compiler = crate::compiler::Compiler::new(&parsed.module.arena, &interner, &type_map, &opts)
         .map_err(|e| format!("Compiler::new failed: {e}"))?;
 
     compiler
-        .compile_flash_attention_kernels(&stmts)
+        .compile_flash_attention_kernels(stmts)
         .map_err(|e| format!("{e}"))?;
 
     let ctx = compiler

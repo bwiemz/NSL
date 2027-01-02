@@ -14,16 +14,16 @@ use std::cell::RefCell;
 use std::collections::HashMap;
 use std::rc::Rc;
 
-use crate::wengert::{VarId, WengertList};
+use crate::wengert::{VarId, WengertTape};
 use crate::wrga_fusion::FusionPlan;
 
 /// Real artifacts captured from the most recent train-block compilation.
 #[derive(Debug, Clone, Default)]
 pub struct ProfileCaptures {
-    /// The real primal WengertList extracted from the train block's step
+    /// The real primal WengertTape extracted from the train block's step
     /// body (source-AD path). `None` when the module has no train block or
     /// extraction did not run (tape-AD fallback).
-    pub train_wengert: Option<WengertList>,
+    pub train_wengert: Option<WengertTape>,
     /// Best-effort per-var payload sizes in bytes, resolved from the typed
     /// AST (`VarId -> NodeId -> Type::Tensor/Param` with all-concrete
     /// dims). Vars with symbolic or unknown shapes are absent — consumers
@@ -59,8 +59,6 @@ pub fn size_hints_from_var_nodes(
         };
         let (shape, dtype) = match ty {
             Type::Tensor { shape, dtype, .. } => (shape, dtype),
-            Type::Param { shape, dtype } => (shape, dtype),
-            Type::Buffer { shape, dtype } => (shape, dtype),
             _ => continue,
         };
         let mut elems: u64 = 1;
@@ -98,8 +96,6 @@ pub fn elem_hints_from_var_nodes(
         };
         let shape = match ty {
             Type::Tensor { shape, .. } => shape,
-            Type::Param { shape, .. } => shape,
-            Type::Buffer { shape, .. } => shape,
             _ => continue,
         };
         let mut elems: u64 = 1;
@@ -138,8 +134,6 @@ pub fn dim_hints_from_var_nodes(
         };
         let shape = match ty {
             Type::Tensor { shape, .. } => shape,
-            Type::Param { shape, .. } => shape,
-            Type::Buffer { shape, .. } => shape,
             _ => continue,
         };
         if shape.dims.is_empty() {

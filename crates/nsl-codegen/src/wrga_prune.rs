@@ -1,6 +1,6 @@
 //! WRGA Innovation 1: Wengert-Pruned Backward Generation (Dead Gradient Elimination).
 //!
-//! Given a [`WengertList`] (straight-line SSA of the forward pass) and a set of
+//! Given a [`WengertTape`] (straight-line SSA of the forward pass) and a set of
 //! `trainable` parameter [`VarId`]s, this pass computes the subset of forward
 //! ops that actually participate in the backward pass for *those* trainable
 //! parameters, then emits a pruned Wengert list plus:
@@ -21,7 +21,7 @@
 
 use std::collections::{BTreeSet, HashSet};
 
-use crate::wengert::{PrimalOp, VarId, WengertList};
+use crate::wengert::{PrimalOp, VarId, WengertTape};
 
 /// Which primal operations require saving inputs/outputs for the backward pass.
 ///
@@ -168,7 +168,7 @@ pub struct PruneResult {
     /// Pruned forward list: same ops in original order, but with
     /// `saved_for_backward` flipped off on ops whose output is not needed by
     /// the pruned backward.
-    pub pruned: WengertList,
+    pub pruned: WengertTape,
     /// VarIds whose adjoint must be computed (gradient path reaches a
     /// trainable parameter).
     pub backward_live: BTreeSet<VarId>,
@@ -181,7 +181,7 @@ pub struct PruneResult {
 /// Compute the forward cone *reaching* the output: every VarId such that there
 /// is a data-dependency path from the VarId to the output.  An op's output is
 /// "needed for the gradient" only if it lies on both cones.
-fn reverse_reachable_from(list: &WengertList, sink: VarId) -> HashSet<VarId> {
+fn reverse_reachable_from(list: &WengertTape, sink: VarId) -> HashSet<VarId> {
     // Index ops by result VarId for O(1) producer lookup.
     let mut seen = HashSet::new();
     let mut stack = vec![sink];
@@ -190,7 +190,7 @@ fn reverse_reachable_from(list: &WengertList, sink: VarId) -> HashSet<VarId> {
             continue;
         }
         if let Some(op) = list.find_producer(v) {
-            for &inp in &op.inputs {
+            for &inp in op.inputs {
                 if !seen.contains(&inp) {
                     stack.push(inp);
                 }
@@ -202,11 +202,11 @@ fn reverse_reachable_from(list: &WengertList, sink: VarId) -> HashSet<VarId> {
 
 /// Compute the forward cone *out of* the sources: every VarId whose producer
 /// transitively depends on at least one of the `sources`.
-fn forward_reachable_from(list: &WengertList, sources: &HashSet<VarId>) -> HashSet<VarId> {
+fn forward_reachable_from(list: &WengertTape, sources: &HashSet<VarId>) -> HashSet<VarId> {
     let mut reached: HashSet<VarId> = sources.clone();
     // Straight-line SSA: a single left-to-right sweep is a fixed point because
     // inputs always precede their users in a Wengert list.
-    for op in &list.ops {
+    for op in list.iter() {
         if op.inputs.iter().any(|v| reached.contains(v)) {
             reached.insert(op.result);
         }
@@ -225,7 +225,7 @@ fn forward_reachable_from(list: &WengertList, sources: &HashSet<VarId>) -> HashS
 ///
 /// Returns a [`PruneResult`] with the pruned list and live sets.
 pub fn prune(
-    list: &WengertList,
+    list: &WengertTape,
     trainable: &BTreeSet<VarId>,
     loss_output: VarId,
 ) -> PruneResult {
@@ -233,7 +233,6 @@ pub fn prune(
 
     // The baseline: the same two sets with every parameter trainable.
     let all_params: BTreeSet<VarId> = list
-        .ops
         .iter()
         .filter(|op| matches!(op.op, PrimalOp::Param(_)))
         .map(|op| op.result)
@@ -247,8 +246,9 @@ pub fn prune(
     // What we *do* update is the `saved_for_backward` bit: only activations
     // that the pruned backward will read should be saved.
     let mut pruned = list.clone();
-    for op in pruned.ops.iter_mut() {
-        op.saved_for_backward = activation_live.contains(&op.result);
+    for i in 0..pruned.len() {
+        let res = pruned.results[i];
+        pruned.saved_for_backward[i] = activation_live.contains(&res);
     }
 
     let stats = PruneStats {
@@ -273,7 +273,7 @@ pub fn prune(
 /// The two live sets of a backward pass for `trainable`: the VarIds whose
 /// adjoint is computed, and the VarIds whose primal value it reads.
 fn live_sets(
-    list: &WengertList,
+    list: &WengertTape,
     trainable: &BTreeSet<VarId>,
     loss_output: VarId,
 ) -> (BTreeSet<VarId>, BTreeSet<VarId>) {
@@ -310,16 +310,16 @@ fn live_sets(
     //    rule requires its output, or (b) it's the input to a live op whose
     //    rule requires its inputs.
     let mut activation_live: BTreeSet<VarId> = BTreeSet::new();
-    for op in &list.ops {
+    for op in list.iter() {
         if !backward_live.contains(&op.result) {
             continue; // adjoint of this node is never computed, so no saves
         }
-        let req = save_requirements(&op.op);
+        let req = save_requirements(op.op);
         if req.needs_output {
             activation_live.insert(op.result);
         }
         if req.needs_inputs {
-            for &inp in &op.inputs {
+            for &inp in op.inputs {
                 activation_live.insert(inp);
             }
         }
@@ -351,8 +351,7 @@ mod tests {
         let req = save_requirements(&PrimalOp::Mean { dim: None });
         assert!(req.needs_inputs && req.needs_output);
     }
-    use crate::wengert::{PrimalOp, WengertList, WengertOp};
-    use std::collections::HashMap;
+    use crate::wengert::{PrimalOp, WengertTape, WengertOp};
 
     fn op(id: u32, result: u32, o: PrimalOp, inputs: Vec<u32>) -> WengertOp {
         WengertOp {
@@ -372,7 +371,7 @@ mod tests {
     ///   h = w1 @ x          #3
     ///   y = w2 @ h          #4
     ///   loss = y            #5  (passthrough)
-    fn two_layer() -> (WengertList, u32) {
+    fn two_layer() -> (WengertTape, u32) {
         let ops = vec![
             op(0, 0, PrimalOp::Input("x".into()), vec![]),
             op(1, 1, PrimalOp::Param("w1".into()), vec![]),
@@ -380,12 +379,7 @@ mod tests {
             op(3, 3, PrimalOp::Matmul, vec![1, 0]),
             op(4, 4, PrimalOp::Matmul, vec![2, 3]),
         ];
-        let list = WengertList {
-            ops,
-            output: 4,
-            var_names: HashMap::new(),
-            var_types: HashMap::new(),
-        };
+        let list = WengertTape::from_ops(ops, 4);
         (list, 4)
     }
 

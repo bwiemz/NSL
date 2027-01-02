@@ -1,0 +1,56 @@
+{
+  "passed": 10,
+  "total": 10,
+  "results": [
+    {
+      "id": "task01_tensor_shapes",
+      "passed": true,
+      "detail": "run rc=0 out=TASK01_PASS"
+    },
+    {
+      "id": "task02_shape_errors",
+      "passed": true,
+      "detail": "check_negative rc=1 json_diags=1"
+    },
+    {
+      "id": "task03_model_composition",
+      "passed": true,
+      "detail": "run rc=0 out=TASK03_PASS"
+    },
+    {
+      "id": "task04_autodiff_grad",
+      "passed": true,
+      "detail": "run rc=0 out=TASK04_PASS"
+    },
+    {
+      "id": "task05_effects_errors",
+      "passed": true,
+      "detail": "check_negative rc=1 json_diags=1"
+    },
+    {
+      "id": "task06_data_loading",
+      "passed": true,
+      "detail": "run rc=0 out=8\nTASK06_PASS"
+    },
+    {
+      "id": "task07_training_loop",
+      "passed": true,
+      "detail": "run rc=0 out=TASK07_PASS"
+    },
+    {
+      "id": "task08_modules_imports",
+      "passed": true,
+      "detail": "run rc=0 out=TASK08_PASS"
+    },
+    {
+      "id": "task09_cli_workflow",
+      "passed": true,
+      "detail": "cli_suite rc=0"
+    },
+    {
+      "id": "task10_safetensors_linear",
+      "passed": true,
+      "detail": "run rc=0 out=TASK10_PASS"
+    }
+  ]
+}

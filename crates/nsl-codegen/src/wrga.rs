@@ -15,7 +15,7 @@ use std::collections::{BTreeMap, BTreeSet, HashMap};
 use nsl_ast::block::WrgaMode;
 
 use crate::gpu_specs::{default_gpu, find_gpu, GpuSpec, GPU_DATABASE};
-use crate::wengert::{PrimalOp, VarId, WengertList};
+use crate::wengert::{PrimalOp, VarId, WengertTape};
 use crate::weight_aware::WeightMap;
 use crate::wrga_fusion::{build_fusion_plan, FusionPlan};
 use crate::wrga_memory::{plan_memory_with_pin, MemoryPlan, SizeHints};
@@ -120,7 +120,7 @@ pub struct WrgaInput<'a> {
     /// says so beside its count of fusible sites.
     pub fused_kernels_active: bool,
     /// Forward Wengert list (from source-AD extraction).
-    pub wengert: &'a WengertList,
+    pub wengert: &'a WengertTape,
     /// VarId of the scalar loss (the adjoint seed).
     pub loss_output: VarId,
     /// Optional pre-trained weights for spectral analysis.
@@ -258,13 +258,8 @@ impl WrgaPlan {
     /// the `memory` field after construction. Do NOT use in production code.
     #[cfg(test)]
     pub(crate) fn test_dummy() -> Self {
-        use std::collections::{BTreeSet, HashMap};
-        let wengert = WengertList {
-            ops: Vec::new(),
-            output: 0,
-            var_names: HashMap::new(),
-            var_types: HashMap::new(),
-        };
+        use std::collections::BTreeSet;
+        let wengert = WengertTape::new();
         let prune = PruneResult {
             pruned: wengert,
             backward_live: BTreeSet::new(),
@@ -573,7 +568,7 @@ fn fmt_with_commas(n: usize) -> String {
 /// `stats.pruned_saved_activations == stats.full_backward_saved_activations`
 /// so `render_report` reports 0% eliminated on both rows of the prune
 /// summary.
-fn prune_noop(list: &WengertList, trainable: &BTreeSet<VarId>) -> PruneResult {
+fn prune_noop(list: &WengertTape, trainable: &BTreeSet<VarId>) -> PruneResult {
     use crate::wrga_prune::PruneStats;
 
     // Two passes — mirror `wrga_prune::prune()`'s structure exactly. A single
@@ -583,24 +578,24 @@ fn prune_noop(list: &WengertList, trainable: &BTreeSet<VarId>) -> PruneResult {
     // pruner: build the live sets first, then stamp the bits.
     let mut backward_live: BTreeSet<VarId> = BTreeSet::new();
     let mut activation_live: BTreeSet<VarId> = BTreeSet::new();
-    for op in &list.ops {
+    for op in list.iter() {
         backward_live.insert(op.result);
-        let req = crate::wrga_prune::save_requirements(&op.op);
+        let req = crate::wrga_prune::save_requirements(op.op);
         if req.needs_output {
             activation_live.insert(op.result);
         }
         if req.needs_inputs {
-            for &inp in &op.inputs {
+            for &inp in op.inputs {
                 activation_live.insert(inp);
             }
         }
     }
     let mut pruned = list.clone();
-    for op in pruned.ops.iter_mut() {
-        op.saved_for_backward = activation_live.contains(&op.result);
+    for i in 0..pruned.len() {
+        let res = pruned.results[i];
+        pruned.saved_for_backward[i] = activation_live.contains(&res);
     }
     let frozen_params = list
-        .ops
         .iter()
         .filter(|op| matches!(op.op, PrimalOp::Param(_)) && !trainable.contains(&op.result))
         .count();
@@ -996,11 +991,11 @@ fn apply_wggo_placement_filter(
 /// matching the `@adapter` targets and `mode=hybrid` those starting with a
 /// `layers=` prefix; a `Class.field` target and a bare layer prefix never
 /// match a parameter path such as `m.b1.wq`, so both sets were always empty.
-fn select_trainable(list: &WengertList, input: &WrgaInput) -> BTreeSet<VarId> {
+fn select_trainable(list: &WengertTape, input: &WrgaInput) -> BTreeSet<VarId> {
     use crate::wrga_prune::glob_match;
     let mut out = BTreeSet::new();
-    for op in &list.ops {
-        let name = match &op.op {
+    for op in list.iter() {
+        let name = match op.op {
             PrimalOp::Param(n) => n.as_str(),
             _ => continue,
         };
@@ -1044,7 +1039,7 @@ const NOMINAL_SEQ: u64 = 128;
 /// nominal activation ([`NOMINAL_SEQ`]); the weight's shape is real when
 /// `param_shapes` or the checkpoint has it.
 fn infer_sites_from_wengert(
-    list: &WengertList,
+    list: &WengertTape,
     trainable: &BTreeSet<VarId>,
     input: &WrgaInput,
 ) -> Vec<InferredSite> {
@@ -1052,8 +1047,8 @@ fn infer_sites_from_wengert(
     // of one → that parameter. One pass suffices: inputs precede their users.
     let mut param_name: BTreeMap<VarId, &str> = BTreeMap::new();
     let mut param_of: BTreeMap<VarId, VarId> = BTreeMap::new();
-    for op in &list.ops {
-        match &op.op {
+    for op in list.iter() {
+        match op.op {
             PrimalOp::Param(n) => {
                 param_name.insert(op.result, n.as_str());
                 param_of.insert(op.result, op.result);
@@ -1080,7 +1075,7 @@ fn infer_sites_from_wengert(
 
     let mut out = Vec::new();
     let mut seen: BTreeSet<VarId> = BTreeSet::new();
-    for op in &list.ops {
+    for op in list.iter() {
         let Some(param) = op
             .inputs
             .iter()
@@ -1253,7 +1248,7 @@ mod tests {
         }
     }
 
-    fn tiny_transformer_like() -> WengertList {
+    fn tiny_transformer_like() -> WengertTape {
         // x (#0)          input
         // wq (#1)         param  blocks.6.wq
         // wk (#2)         param  blocks.6.wk
@@ -1272,12 +1267,7 @@ mod tests {
             op(6, 6, PrimalOp::Matmul, vec![3, 0]),
             op(7, 7, PrimalOp::Add, vec![4, 6]),
         ];
-        WengertList {
-            ops,
-            output: 7,
-            var_names: HashMap::new(),
-            var_types: HashMap::new(),
-        }
+        WengertTape::from_ops(ops, 7)
     }
 
     #[test]
@@ -1521,7 +1511,7 @@ mod tests {
     }
 
     /// A `WrgaInput` over `w` with everything trainable and no adapters.
-    fn plain_input(w: &WengertList) -> WrgaInput<'_> {
+    fn plain_input(w: &WengertTape) -> WrgaInput<'_> {
         WrgaInput {
             mode: WrgaMode::Auto,
             trainable_patterns: vec!["*"],
@@ -1638,7 +1628,7 @@ mod tests {
     /// A frozen base with LoRA on one weight, as `@freeze` + `@adapter`
     /// leaves the Wengert list: the weight is frozen and the adapter's own
     /// A and B are the trainable parameters.
-    fn frozen_base_with_lora() -> WengertList {
+    fn frozen_base_with_lora() -> WengertTape {
         let ops = vec![
             op(0, 0, PrimalOp::Input("x".into()), vec![]),
             op(1, 1, PrimalOp::Param("m.wq".into()), vec![]),
@@ -1649,7 +1639,7 @@ mod tests {
             op(6, 6, PrimalOp::Matmul, vec![5, 3]),
             op(7, 7, PrimalOp::Add, vec![4, 6]),
         ];
-        WengertList { ops, output: 7, var_names: HashMap::new(), var_types: HashMap::new() }
+        WengertTape::from_ops(ops, 7)
     }
 
     /// The plan's sites are the adapted weights, with the declared rank and
@@ -1794,14 +1784,14 @@ mod tests {
             op(2, 2, PrimalOp::Transpose { dim0: 0, dim1: 1 }, vec![1]),
             op(3, 3, PrimalOp::Matmul, vec![0, 2]),
         ];
-        let w = WengertList { ops, output: 3, var_names: HashMap::new(), var_types: HashMap::new() };
+        let w = WengertTape::from_ops(ops, 3);
         let plan = run(plain_input(&w));
         let names: Vec<&str> = plan.placements.iter().map(|p| p.name.as_str()).collect();
         assert_eq!(names, ["m.fc.w"]);
     }
 
     /// Six matmul weights of 32×32, as the budget tests below use them.
-    fn six_square_sites() -> (WengertList, HashMap<String, [usize; 2]>) {
+    fn six_square_sites() -> (WengertTape, HashMap<String, [usize; 2]>) {
         let mut ops = vec![op(0, 0, PrimalOp::Input("x".into()), vec![])];
         let mut shapes = HashMap::new();
         let mut last = 0;
@@ -1813,7 +1803,7 @@ mod tests {
             shapes.insert(name, [32, 32]);
             last = out;
         }
-        (WengertList { ops, output: last, var_names: HashMap::new(), var_types: HashMap::new() }, shapes)
+        (WengertTape::from_ops(ops, last), shapes)
     }
 
     /// Without weights the suggested count comes from each weight's real
@@ -2013,7 +2003,7 @@ mod tests {
 
     /// Helper: a `WrgaInput` over the standard fixture, parameterised by an
     /// ablation. Shared by every ablation test in this section.
-    fn ablation_input<'a>(w: &'a WengertList, ablation: WrgaAblation) -> WrgaInput<'a> {
+    fn ablation_input<'a>(w: &'a WengertTape, ablation: WrgaAblation) -> WrgaInput<'a> {
         WrgaInput {
             mode: WrgaMode::Auto,
             trainable_patterns: vec!["blocks.7.*"],
@@ -2147,7 +2137,7 @@ mod tests {
                 ..Default::default()
             },
         ));
-        for op in &plan.prune.pruned.ops {
+        for op in plan.prune.pruned.iter() {
             let bit = op.saved_for_backward;
             let in_set = plan.prune.activation_live.contains(&op.result);
             assert_eq!(
@@ -2425,7 +2415,7 @@ mod tests {
     /// driver must classify this site as `SiteKind::Reduction`, route it
     /// through IA³, and produce a `FusionTarget::ReductionFusedAdapter`
     /// in the plan.
-    fn mean_pool_head_like() -> WengertList {
+    fn mean_pool_head_like() -> WengertTape {
         // x   (#0) input
         // wp  (#1) param  head.pool_scale  (trainable)
         // m   (#2) mean(x * wp, dim=-1)    — pooling site consuming wp
@@ -2435,12 +2425,7 @@ mod tests {
             op(2, 2, PrimalOp::Mul, vec![0, 1]),
             op(3, 3, PrimalOp::Mean { dim: Some(-1) }, vec![2, 1]),
         ];
-        WengertList {
-            ops,
-            output: 3,
-            var_names: HashMap::new(),
-            var_types: HashMap::new(),
-        }
+        WengertTape::from_ops(ops, 3)
     }
 
     #[test]
@@ -2494,12 +2479,7 @@ mod tests {
             op(2, 2, PrimalOp::Mul, vec![0, 1]),
             op(3, 3, PrimalOp::Sum { dim: Some(-1) }, vec![2, 1]),
         ];
-        let w = WengertList {
-            ops,
-            output: 3,
-            var_names: HashMap::new(),
-            var_types: HashMap::new(),
-        };
+        let w = WengertTape::from_ops(ops, 3);
         let input = WrgaInput {
             mode: WrgaMode::Auto,
             trainable_patterns: vec!["*"],
@@ -2598,7 +2578,7 @@ mod tests {
     // WRGA paper §8.2 — custom adapter DSL plumbing (Gap #6)
     // -----------------------------------------------------------------------
 
-    fn input_with_custom_adapter<'a>(w: &'a WengertList, name: Option<&'a str>) -> WrgaInput<'a> {
+    fn input_with_custom_adapter<'a>(w: &'a WengertTape, name: Option<&'a str>) -> WrgaInput<'a> {
         WrgaInput {
             mode: WrgaMode::Auto,
             trainable_patterns: vec!["blocks.7.*"],

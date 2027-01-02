@@ -99,7 +99,7 @@ The distinction between the second and third kinds is the point of the dispositi
 Two things the trace deliberately does not do:
 
 - It does **not** infer effect from invocation. `nsl check --training-report` builds its report BY running the FASE and PCA planners, so those are reported as having run — accurate under this definition, but "ran" must not be read as "affected the emitted program". The disposition line is what says that.
-- It does **not** change the build. The whole mechanism is two compiler-side vectors of `Copy` data; nothing is emitted into the compiled program. `crates/nsl-cli/tests/pass_trace_gate.rs` pins that by comparing loss streams with the trace on and off.
+- It does **not** change the build. The whole mechanism is two compiler-side vectors of `Copy` data; nothing is emitted into the compiled program. `crates/nsl-cli/tests/experimental_suite/pass_trace_gate.rs` pins that by comparing loss streams with the trace on and off.
 
 Implementation: [`crates/nsl-codegen/src/pass_trace.rs`](../../crates/nsl-codegen/src/pass_trace.rs), printed from `emit_pass_trace` in [`crates/nsl-cli/src/commands/build/mod.rs`](../../crates/nsl-cli/src/commands/build/mod.rs).
 
@@ -189,7 +189,7 @@ applied, yet empty — is a finding.
 Fields on the bus are private to `pass_bus.rs`, so the accessors are the only
 way to reach a channel and the counts cannot be incomplete. Adding a channel
 without declaring it fails
-[`pass_bus_drift.rs`](../../crates/nsl-codegen/tests/pass_bus_drift.rs).
+[`pass_bus_drift.rs`](../../crates/nsl-codegen/tests/experimental_suite/pass_bus_drift.rs).
 
 Implementation: [`crates/nsl-codegen/src/pass_bus.rs`](../../crates/nsl-codegen/src/pass_bus.rs).
 
@@ -259,10 +259,10 @@ an explicit `@fused_lm_ce` decorator, and the composite-vs-fused divergence
 accumulation) is identical for both routes. Inference selects a certified
 path; it does not add a second one.
 
-Gates: `crates/nsl-cli/tests/lm_head_inference_gate.rs` (which decision was
+Gates: `crates/nsl-cli/tests/experimental_suite/lm_head_inference_gate.rs` (which decision was
 made, including that `models/coder50m/pretrain{,_cert}.nsl` still infer),
 `crates/nsl-codegen/src/lm_head_inference.rs` unit tests (the DataLoader scan),
-`crates/nsl-codegen/tests/fused_linear_ce_numerical.rs` (the kernel itself).
+`crates/nsl-codegen/tests/gpu_suite/fused_linear_ce_numerical.rs` (the kernel itself).
 
 ## The placed transient arena (`--transient-arena`)
 
@@ -336,7 +336,7 @@ non-vacuity, replays ≥ graphs-alone, `0 misplaced`).
 
 Gates: `crates/nsl-codegen/src/transient_arena.rs` unit tests (per-rule
 admission cases, shape-rule semantics, packing non-overlap),
-`crates/nsl-cli/tests/transient_arena_gpu_gate.rs` (report plumbing),
+`crates/nsl-cli/tests/experimental_suite/transient_arena_gpu_gate.rs` (report plumbing),
 `crates/nsl-runtime/src/transient_arena.rs` unit tests (pin exactness).
 
 ## Weight-aware compilation (`-w weights.safetensors`)
@@ -452,7 +452,7 @@ immediate (only tensor fields are loaded; the note says so). The weight-aware
 sparse matmul that `NSL_M52C_SPARSE_MATMUL=1` used to enable has been removed;
 a weight above the sparse threshold is only reported, and its matmul is dense.
 
-Gates: `crates/nsl-cli/tests/weights_flag_binds_model_gate.rs` (loaded
+Gates: `crates/nsl-cli/tests/core_suite/weights_flag_binds_model_gate.rs` (loaded
 values, refused rewrites, the startup check on a built program),
 `crates/nsl-codegen/src/weight_aware.rs` unit tests (the write analysis, the
 hash and the expectation table), `crates/nsl-runtime/src/weights_file.rs`
@@ -536,7 +536,7 @@ nsl build model.nsl --source-ad --emit-obj -o model_out \
 
 If `--wggo full` is infeasible for the given `--devices` / memory budget, WGGO degrades **Full → Greedy → Off**, recording a warning at each step rather than silently producing an over-budget plan.
 
-Pruning blocks explicitly, or the least important quarter of them by weight magnitude (the gate `crates/nsl-cli/tests/wggo_layer_prune_gate.rs` holds a pruned 4-block model bit-identical to the 3-block one):
+Pruning blocks explicitly, or the least important quarter of them by weight magnitude (the gate `crates/nsl-cli/tests/experimental_suite/wggo_layer_prune_gate.rs` holds a pruned 4-block model bit-identical to the 3-block one):
 
 ```sh
 nsl run model.nsl --source-ad --wggo greedy --wggo-prune-layers blocks.1,blocks.3

@@ -86,13 +86,20 @@ pub fn run_profile(args: &ProfileArgs) -> Result<String, String> {
         .filter(|w| !w.ops.is_empty());
 
     if args.fusion {
-        // Prefer the fusion plan the capture compile actually produced;
-        // fall back to the (empty) placeholder plan otherwise.
         report.fusion = Some(
             captures
                 .as_ref()
                 .and_then(|c| c.fusion.clone())
-                .unwrap_or_else(|| nsl_codegen::wrga_fusion::build_fusion_plan(&[], None)),
+                .unwrap_or_else(|| {
+                    #[cfg(feature = "experimental-wrga")]
+                    {
+                        nsl_codegen::wrga_fusion::build_fusion_plan(&[], None)
+                    }
+                    #[cfg(not(feature = "experimental-wrga"))]
+                    {
+                        Default::default()
+                    }
+                }),
         );
     }
 
@@ -170,6 +177,12 @@ pub fn run_profile(args: &ProfileArgs) -> Result<String, String> {
     }
 
     if args.explain_wggo {
+        #[cfg(not(feature = "experimental-wggo"))]
+        {
+            return Err("--explain-wggo requires building with `--features experimental-wggo`".to_string());
+        }
+        #[cfg(feature = "experimental-wggo")]
+        {
         // Dev-tools paper completion: explain the USER'S model when a real
         // source-AD WengertList was captured; the synthetic two-block
         // attention list remains only as the labeled fallback for programs
@@ -201,6 +214,7 @@ pub fn run_profile(args: &ProfileArgs) -> Result<String, String> {
             }
             out.push_str(&explain);
             return Ok(out);
+        }
         }
     }
 
@@ -269,9 +283,9 @@ fn try_capture_real(
 /// tests. FALLBACK ONLY: `--explain-wggo` uses the real captured train-block
 /// WengertList when the program has one (and says so in the output when it
 /// does not).
-fn synth_two_block_wengert() -> nsl_codegen::wengert::WengertList {
-    use nsl_codegen::wengert::{PrimalOp, WengertList, WengertOp};
-    use std::collections::HashMap;
+#[cfg(feature = "experimental-wggo")]
+fn synth_two_block_wengert() -> nsl_codegen::wengert::WengertTape {
+    use nsl_codegen::wengert::{PrimalOp, WengertOp, WengertTape};
     let op = |id: u32, result: u32, o: PrimalOp, inputs: Vec<u32>| WengertOp {
         id,
         result,
@@ -287,12 +301,7 @@ fn synth_two_block_wengert() -> nsl_codegen::wengert::WengertList {
         op(3, 3, PrimalOp::Param("blocks.1.attn.wq".into()), vec![]),
         op(4, 4, PrimalOp::Matmul, vec![3, 2]),
     ];
-    WengertList {
-        ops,
-        output: 4,
-        var_names: HashMap::new(),
-        var_types: HashMap::new(),
-    }
+    WengertTape::from_ops(ops, 4)
 }
 
 fn render_text(r: &ProfileReport, gpu: &GpuSpec, real_timeline_text: Option<&str>) -> String {

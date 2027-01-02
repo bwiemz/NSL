@@ -7,10 +7,10 @@
 use std::collections::HashMap;
 
 use nsl_ast::decl::{Decorator, FnDef, ModelMember, Param};
-use nsl_ast::expr::{Expr, ExprKind};
-use nsl_ast::stmt::{Block, Stmt, StmtKind};
-use nsl_ast::types::{TypeExpr, TypeExprKind};
-use nsl_ast::{Module, NodeId};
+use nsl_ast::expr::ExprKind;
+use nsl_ast::stmt::{Block, StmtKind};
+use nsl_ast::types::TypeExprKind;
+use nsl_ast::{AstArena, ExprId, Module, NodeId, StmtId, TypeExprId};
 use nsl_errors::Diagnostic;
 use nsl_lexer::Interner;
 
@@ -29,9 +29,10 @@ pub type WeightIndexMap = HashMap<NodeId, usize>;
 pub fn validate_exports(module: &Module, interner: &Interner) -> (Vec<Diagnostic>, WeightIndexMap) {
     let mut diagnostics = Vec::new();
     let mut weight_index_map = WeightIndexMap::new();
-    for stmt in &module.stmts {
-        validate_stmt(stmt, interner, &mut diagnostics);
-        validate_model_method_exports(stmt, interner, &mut diagnostics, &mut weight_index_map);
+    let arena = &module.arena;
+    for &stmt in module.stmts() {
+        validate_stmt(arena, stmt, interner, &mut diagnostics);
+        validate_model_method_exports(arena, stmt, interner, &mut diagnostics, &mut weight_index_map);
     }
     (diagnostics, weight_index_map)
 }
@@ -46,22 +47,23 @@ pub fn validate_exports(module: &Module, interner: &Interner) -> (Vec<Diagnostic
 /// - Tensor fields → records the declaration-order index in `weight_index_map`.
 /// - Non-tensor fields → emits an error diagnostic.
 fn validate_model_method_exports(
-    stmt: &Stmt,
+    arena: &AstArena,
+    stmt: StmtId,
     interner: &Interner,
     diagnostics: &mut Vec<Diagnostic>,
     weight_index_map: &mut WeightIndexMap,
 ) {
-    let StmtKind::ModelDef(md) = &stmt.kind else {
+    let StmtKind::ModelDef(ref md) = *arena.stmt_kind(stmt) else {
         return;
     };
 
     // Build declaration-order tensor-weight field name list once per model.
-    let weight_fields: Vec<&str> = md
-        .members
+    let weight_fields: Vec<&str> = arena
+        .model_members(md.members)
         .iter()
         .filter_map(|m| {
-            if let ModelMember::LayerDecl { name, type_ann, .. } = m
-                && is_tensor_type(type_ann)
+            if let ModelMember::LayerDecl { name, type_ann, .. } = *m
+                && is_tensor_type(arena, type_ann)
             {
                 return Some(interner.resolve(name.0).unwrap_or(""));
             }
@@ -70,35 +72,36 @@ fn validate_model_method_exports(
         .collect();
 
     // Also build a set of *all* field names (tensor + non-tensor) for error reporting.
-    let all_fields: Vec<(&str, bool)> = md
-        .members
+    let all_fields: Vec<(&str, bool)> = arena
+        .model_members(md.members)
         .iter()
         .filter_map(|m| {
-            if let ModelMember::LayerDecl { name, type_ann, .. } = m {
+            if let ModelMember::LayerDecl { name, type_ann, .. } = *m {
                 let field_name = interner.resolve(name.0).unwrap_or("");
-                Some((field_name, is_tensor_type(type_ann)))
+                Some((field_name, is_tensor_type(arena, type_ann)))
             } else {
                 None
             }
         })
         .collect();
 
-    for member in &md.members {
-        let ModelMember::Method(fn_def, decos) = member else {
+    for member in arena.model_members(md.members) {
+        let ModelMember::Method(ref fn_def, decos) = *member else {
             continue;
         };
 
-        let has_export = decos.iter().any(|d| {
-            d.name.len() == 1
-                && interner.resolve(d.name[0].0).unwrap_or("") == "export"
+        let has_export = arena.decorators(decos).iter().any(|d| {
+            let name_syms = arena.symbols(d.name);
+            name_syms.len() == 1
+                && interner.resolve(name_syms[0].0).unwrap_or("") == "export"
         });
         if !has_export {
             continue;
         }
 
         let method_name = interner.resolve(fn_def.name.0).unwrap_or("<unknown>").to_string();
-        let has_self = fn_def
-            .params
+        let has_self = arena
+            .params(fn_def.params)
             .first()
             .map(|p| interner.resolve(p.name.0).unwrap_or("") == "self")
             .unwrap_or(false);
@@ -115,6 +118,7 @@ fn validate_model_method_exports(
 
         // Walk the body; resolve self.<field> accesses.
         resolve_self_field_accesses(
+            arena,
             &fn_def.body,
             interner,
             &weight_fields,
@@ -125,17 +129,15 @@ fn validate_model_method_exports(
     }
 }
 
-/// Returns `true` if `type_ann` is a tensor-like type (Tensor, Param, or Buffer).
-fn is_tensor_type(type_ann: &TypeExpr) -> bool {
-    matches!(
-        type_ann.kind,
-        TypeExprKind::Tensor { .. } | TypeExprKind::Param { .. } | TypeExprKind::Buffer { .. }
-    )
+/// Returns `true` if `type_ann` is a tensor-like type.
+fn is_tensor_type(arena: &AstArena, type_ann: TypeExprId) -> bool {
+    matches!(*arena.type_kind(type_ann), TypeExprKind::Tensor { .. })
 }
 
 /// Walk all expressions in `block`, find `self.<field>` MemberAccess nodes,
 /// and either record their weight index or emit an error.
 fn resolve_self_field_accesses(
+    arena: &AstArena,
     block: &Block,
     interner: &Interner,
     weight_fields: &[&str],
@@ -143,8 +145,9 @@ fn resolve_self_field_accesses(
     diagnostics: &mut Vec<Diagnostic>,
     weight_index_map: &mut WeightIndexMap,
 ) {
-    for stmt in &block.stmts {
+    for &stmt in arena.stmts(block.stmts) {
         resolve_self_field_accesses_in_stmt(
+            arena,
             stmt,
             interner,
             weight_fields,
@@ -156,80 +159,81 @@ fn resolve_self_field_accesses(
 }
 
 fn resolve_self_field_accesses_in_stmt(
-    stmt: &Stmt,
+    arena: &AstArena,
+    stmt: StmtId,
     interner: &Interner,
     weight_fields: &[&str],
     all_fields: &[(&str, bool)],
     diagnostics: &mut Vec<Diagnostic>,
     weight_index_map: &mut WeightIndexMap,
 ) {
-    match &stmt.kind {
+    match *arena.stmt_kind(stmt) {
         StmtKind::Return(Some(e)) | StmtKind::Expr(e) => {
             resolve_self_field_accesses_in_expr(
-                e, interner, weight_fields, all_fields, diagnostics, weight_index_map,
+                arena, e, interner, weight_fields, all_fields, diagnostics, weight_index_map,
             );
         }
         StmtKind::VarDecl { value: Some(e), .. } => {
             resolve_self_field_accesses_in_expr(
-                e, interner, weight_fields, all_fields, diagnostics, weight_index_map,
+                arena, e, interner, weight_fields, all_fields, diagnostics, weight_index_map,
             );
         }
         StmtKind::Assign { target, value, .. } => {
             resolve_self_field_accesses_in_expr(
-                target, interner, weight_fields, all_fields, diagnostics, weight_index_map,
+                arena, target, interner, weight_fields, all_fields, diagnostics, weight_index_map,
             );
             resolve_self_field_accesses_in_expr(
-                value, interner, weight_fields, all_fields, diagnostics, weight_index_map,
+                arena, value, interner, weight_fields, all_fields, diagnostics, weight_index_map,
             );
         }
-        StmtKind::If { condition, then_block, elif_clauses, else_block } => {
+        StmtKind::If { condition, ref then_block, elif_clauses, ref else_block } => {
             resolve_self_field_accesses_in_expr(
-                condition, interner, weight_fields, all_fields, diagnostics, weight_index_map,
+                arena, condition, interner, weight_fields, all_fields, diagnostics, weight_index_map,
             );
             resolve_self_field_accesses(
-                then_block, interner, weight_fields, all_fields, diagnostics, weight_index_map,
+                arena, then_block, interner, weight_fields, all_fields, diagnostics, weight_index_map,
             );
-            for (cond, blk) in elif_clauses {
+            for &(cond, ref blk) in arena.elifs(elif_clauses) {
                 resolve_self_field_accesses_in_expr(
-                    cond, interner, weight_fields, all_fields, diagnostics, weight_index_map,
+                    arena, cond, interner, weight_fields, all_fields, diagnostics, weight_index_map,
                 );
                 resolve_self_field_accesses(
-                    blk, interner, weight_fields, all_fields, diagnostics, weight_index_map,
+                    arena, blk, interner, weight_fields, all_fields, diagnostics, weight_index_map,
                 );
             }
             if let Some(eb) = else_block {
                 resolve_self_field_accesses(
-                    eb, interner, weight_fields, all_fields, diagnostics, weight_index_map,
+                    arena, eb, interner, weight_fields, all_fields, diagnostics, weight_index_map,
                 );
             }
         }
-        StmtKind::For { iterable, body, .. } => {
+        StmtKind::For { iterable, ref body, .. } => {
             resolve_self_field_accesses_in_expr(
-                iterable, interner, weight_fields, all_fields, diagnostics, weight_index_map,
+                arena, iterable, interner, weight_fields, all_fields, diagnostics, weight_index_map,
             );
             resolve_self_field_accesses(
-                body, interner, weight_fields, all_fields, diagnostics, weight_index_map,
+                arena, body, interner, weight_fields, all_fields, diagnostics, weight_index_map,
             );
         }
-        StmtKind::While { condition, body } => {
+        StmtKind::While { condition, ref body } => {
             resolve_self_field_accesses_in_expr(
-                condition, interner, weight_fields, all_fields, diagnostics, weight_index_map,
+                arena, condition, interner, weight_fields, all_fields, diagnostics, weight_index_map,
             );
             resolve_self_field_accesses(
-                body, interner, weight_fields, all_fields, diagnostics, weight_index_map,
+                arena, body, interner, weight_fields, all_fields, diagnostics, weight_index_map,
             );
         }
-        StmtKind::WhileLet { expr, body, .. } => {
+        StmtKind::WhileLet { expr, ref body, .. } => {
             resolve_self_field_accesses_in_expr(
-                expr, interner, weight_fields, all_fields, diagnostics, weight_index_map,
+                arena, expr, interner, weight_fields, all_fields, diagnostics, weight_index_map,
             );
             resolve_self_field_accesses(
-                body, interner, weight_fields, all_fields, diagnostics, weight_index_map,
+                arena, body, interner, weight_fields, all_fields, diagnostics, weight_index_map,
             );
         }
         StmtKind::Decorated { stmt: inner, .. } => {
             resolve_self_field_accesses_in_stmt(
-                inner, interner, weight_fields, all_fields, diagnostics, weight_index_map,
+                arena, inner, interner, weight_fields, all_fields, diagnostics, weight_index_map,
             );
         }
         _ => {}
@@ -237,19 +241,20 @@ fn resolve_self_field_accesses_in_stmt(
 }
 
 fn resolve_self_field_accesses_in_expr(
-    expr: &Expr,
+    arena: &AstArena,
+    expr: ExprId,
     interner: &Interner,
     weight_fields: &[&str],
     all_fields: &[(&str, bool)],
     diagnostics: &mut Vec<Diagnostic>,
     weight_index_map: &mut WeightIndexMap,
 ) {
-    match &expr.kind {
+    match *arena.expr_kind(expr) {
         ExprKind::MemberAccess { object, member } => {
-            if matches!(object.kind, ExprKind::SelfRef) {
+            if matches!(*arena.expr_kind(object), ExprKind::SelfRef) {
                 let field_name = interner.resolve(member.0).unwrap_or("");
                 if let Some(idx) = weight_fields.iter().position(|&f| f == field_name) {
-                    weight_index_map.insert(expr.id, idx);
+                    weight_index_map.insert(arena.expr_id(expr), idx);
                 } else {
                     // Check if it's a known non-tensor field or entirely unknown.
                     let is_non_tensor_field = all_fields.iter().any(|&(f, _)| f == field_name);
@@ -264,107 +269,107 @@ fn resolve_self_field_accesses_in_expr(
             } else {
                 // Recurse into the object (chained access).
                 resolve_self_field_accesses_in_expr(
-                    object, interner, weight_fields, all_fields, diagnostics, weight_index_map,
+                    arena, object, interner, weight_fields, all_fields, diagnostics, weight_index_map,
                 );
             }
         }
         ExprKind::BinaryOp { left, right, .. } => {
             resolve_self_field_accesses_in_expr(
-                left, interner, weight_fields, all_fields, diagnostics, weight_index_map,
+                arena, left, interner, weight_fields, all_fields, diagnostics, weight_index_map,
             );
             resolve_self_field_accesses_in_expr(
-                right, interner, weight_fields, all_fields, diagnostics, weight_index_map,
+                arena, right, interner, weight_fields, all_fields, diagnostics, weight_index_map,
             );
         }
         ExprKind::UnaryOp { operand, .. } | ExprKind::Paren(operand) => {
             resolve_self_field_accesses_in_expr(
-                operand, interner, weight_fields, all_fields, diagnostics, weight_index_map,
+                arena, operand, interner, weight_fields, all_fields, diagnostics, weight_index_map,
             );
         }
         ExprKind::Pipe { left, right } => {
             resolve_self_field_accesses_in_expr(
-                left, interner, weight_fields, all_fields, diagnostics, weight_index_map,
+                arena, left, interner, weight_fields, all_fields, diagnostics, weight_index_map,
             );
             resolve_self_field_accesses_in_expr(
-                right, interner, weight_fields, all_fields, diagnostics, weight_index_map,
+                arena, right, interner, weight_fields, all_fields, diagnostics, weight_index_map,
             );
         }
         ExprKind::Call { callee, args } => {
             resolve_self_field_accesses_in_expr(
-                callee, interner, weight_fields, all_fields, diagnostics, weight_index_map,
+                arena, callee, interner, weight_fields, all_fields, diagnostics, weight_index_map,
             );
-            for arg in args {
+            for arg in arena.args(args) {
                 resolve_self_field_accesses_in_expr(
-                    &arg.value, interner, weight_fields, all_fields, diagnostics, weight_index_map,
+                    arena, arg.value, interner, weight_fields, all_fields, diagnostics, weight_index_map,
                 );
             }
         }
         ExprKind::Subscript { object, index } => {
             resolve_self_field_accesses_in_expr(
-                object, interner, weight_fields, all_fields, diagnostics, weight_index_map,
+                arena, object, interner, weight_fields, all_fields, diagnostics, weight_index_map,
             );
             resolve_self_field_accesses_in_subscript(
-                index, interner, weight_fields, all_fields, diagnostics, weight_index_map,
+                arena, index, interner, weight_fields, all_fields, diagnostics, weight_index_map,
             );
         }
         ExprKind::ListLiteral(exprs) | ExprKind::TupleLiteral(exprs) => {
-            for e in exprs {
+            for &e in arena.exprs(exprs) {
                 resolve_self_field_accesses_in_expr(
-                    e, interner, weight_fields, all_fields, diagnostics, weight_index_map,
+                    arena, e, interner, weight_fields, all_fields, diagnostics, weight_index_map,
                 );
             }
         }
         ExprKind::DictLiteral(pairs) => {
-            for (k, v) in pairs {
+            for &(k, v) in arena.pair_exprs(pairs) {
                 resolve_self_field_accesses_in_expr(
-                    k, interner, weight_fields, all_fields, diagnostics, weight_index_map,
+                    arena, k, interner, weight_fields, all_fields, diagnostics, weight_index_map,
                 );
                 resolve_self_field_accesses_in_expr(
-                    v, interner, weight_fields, all_fields, diagnostics, weight_index_map,
+                    arena, v, interner, weight_fields, all_fields, diagnostics, weight_index_map,
                 );
             }
         }
         ExprKind::IfExpr { condition, then_expr, else_expr } => {
             resolve_self_field_accesses_in_expr(
-                condition, interner, weight_fields, all_fields, diagnostics, weight_index_map,
+                arena, condition, interner, weight_fields, all_fields, diagnostics, weight_index_map,
             );
             resolve_self_field_accesses_in_expr(
-                then_expr, interner, weight_fields, all_fields, diagnostics, weight_index_map,
+                arena, then_expr, interner, weight_fields, all_fields, diagnostics, weight_index_map,
             );
             resolve_self_field_accesses_in_expr(
-                else_expr, interner, weight_fields, all_fields, diagnostics, weight_index_map,
+                arena, else_expr, interner, weight_fields, all_fields, diagnostics, weight_index_map,
             );
         }
-        ExprKind::BlockExpr(block) => {
+        ExprKind::BlockExpr(ref block) => {
             resolve_self_field_accesses(
-                block, interner, weight_fields, all_fields, diagnostics, weight_index_map,
+                arena, block, interner, weight_fields, all_fields, diagnostics, weight_index_map,
             );
         }
         ExprKind::FString(parts) => {
-            for part in parts {
-                if let nsl_ast::expr::FStringPart::Expr(e) = part {
+            for part in arena.fstring_parts(parts) {
+                if let nsl_ast::expr::FStringPart::Expr(e) = *part {
                     resolve_self_field_accesses_in_expr(
-                        e, interner, weight_fields, all_fields, diagnostics, weight_index_map,
+                        arena, e, interner, weight_fields, all_fields, diagnostics, weight_index_map,
                     );
                 }
             }
         }
         ExprKind::Lambda { body, .. } => {
             resolve_self_field_accesses_in_expr(
-                body, interner, weight_fields, all_fields, diagnostics, weight_index_map,
+                arena, body, interner, weight_fields, all_fields, diagnostics, weight_index_map,
             );
         }
         ExprKind::ListComp { element, generators } => {
             resolve_self_field_accesses_in_expr(
-                element, interner, weight_fields, all_fields, diagnostics, weight_index_map,
+                arena, element, interner, weight_fields, all_fields, diagnostics, weight_index_map,
             );
-            for generator in generators {
+            for generator in arena.comp_gens(generators) {
                 resolve_self_field_accesses_in_expr(
-                    &generator.iterable, interner, weight_fields, all_fields, diagnostics, weight_index_map,
+                    arena, generator.iterable, interner, weight_fields, all_fields, diagnostics, weight_index_map,
                 );
-                for cond in &generator.conditions {
+                for &cond in arena.exprs(generator.conditions) {
                     resolve_self_field_accesses_in_expr(
-                        cond, interner, weight_fields, all_fields, diagnostics, weight_index_map,
+                        arena, cond, interner, weight_fields, all_fields, diagnostics, weight_index_map,
                     );
                 }
             }
@@ -372,12 +377,35 @@ fn resolve_self_field_accesses_in_expr(
         ExprKind::Range { start, end, .. } => {
             if let Some(e) = start {
                 resolve_self_field_accesses_in_expr(
-                    e, interner, weight_fields, all_fields, diagnostics, weight_index_map,
+                    arena, e, interner, weight_fields, all_fields, diagnostics, weight_index_map,
                 );
             }
             if let Some(e) = end {
                 resolve_self_field_accesses_in_expr(
-                    e, interner, weight_fields, all_fields, diagnostics, weight_index_map,
+                    arena, e, interner, weight_fields, all_fields, diagnostics, weight_index_map,
+                );
+            }
+        }
+        ExprKind::TryPropagate(inner) => {
+            resolve_self_field_accesses_in_expr(
+                arena, inner, interner, weight_fields, all_fields, diagnostics, weight_index_map,
+            );
+        }
+        ExprKind::Coalesce { lhs, rhs } => {
+            resolve_self_field_accesses_in_expr(
+                arena, lhs, interner, weight_fields, all_fields, diagnostics, weight_index_map,
+            );
+            resolve_self_field_accesses_in_expr(
+                arena, rhs, interner, weight_fields, all_fields, diagnostics, weight_index_map,
+            );
+        }
+        ExprKind::Catch { expr: inner, arms } => {
+            resolve_self_field_accesses_in_expr(
+                arena, inner, interner, weight_fields, all_fields, diagnostics, weight_index_map,
+            );
+            for arm in arena.catch_arms(arms) {
+                resolve_self_field_accesses_in_expr(
+                    arena, arm.body, interner, weight_fields, all_fields, diagnostics, weight_index_map,
                 );
             }
         }
@@ -394,46 +422,48 @@ fn resolve_self_field_accesses_in_expr(
 }
 
 fn resolve_self_field_accesses_in_subscript(
-    index: &nsl_ast::expr::SubscriptKind,
+    arena: &AstArena,
+    index: nsl_ast::SubscriptId,
     interner: &Interner,
     weight_fields: &[&str],
     all_fields: &[(&str, bool)],
     diagnostics: &mut Vec<Diagnostic>,
     weight_index_map: &mut WeightIndexMap,
 ) {
-    match index {
+    match *arena.subscript(index) {
         nsl_ast::expr::SubscriptKind::Index(e) => {
             resolve_self_field_accesses_in_expr(
-                e, interner, weight_fields, all_fields, diagnostics, weight_index_map,
+                arena, e, interner, weight_fields, all_fields, diagnostics, weight_index_map,
             );
         }
         nsl_ast::expr::SubscriptKind::Slice { lower, upper, step } => {
             for e in [lower, upper, step].into_iter().flatten() {
                 resolve_self_field_accesses_in_expr(
-                    e, interner, weight_fields, all_fields, diagnostics, weight_index_map,
+                    arena, e, interner, weight_fields, all_fields, diagnostics, weight_index_map,
                 );
             }
         }
         nsl_ast::expr::SubscriptKind::MultiDim(dims) => {
-            for d in dims {
+            for &d in arena.subscript_slice(dims) {
                 resolve_self_field_accesses_in_subscript(
-                    d, interner, weight_fields, all_fields, diagnostics, weight_index_map,
+                    arena, d, interner, weight_fields, all_fields, diagnostics, weight_index_map,
                 );
             }
         }
     }
 }
 
-fn validate_stmt(stmt: &Stmt, interner: &Interner, diagnostics: &mut Vec<Diagnostic>) {
-    let StmtKind::Decorated { decorators, stmt: inner } = &stmt.kind else {
+fn validate_stmt(arena: &AstArena, stmt: StmtId, interner: &Interner, diagnostics: &mut Vec<Diagnostic>) {
+    let StmtKind::Decorated { decorators, stmt: inner } = *arena.stmt_kind(stmt) else {
         return;
     };
 
-    let export_occurrences: Vec<&Decorator> = decorators
+    let export_occurrences: Vec<&Decorator> = arena
+        .decorators(decorators)
         .iter()
         .filter(|d| {
-            d.name.len() == 1
-                && interner.resolve(d.name[0].0).unwrap_or("") == "export"
+            let syms = arena.symbols(d.name);
+            syms.len() == 1 && interner.resolve(syms[0].0).unwrap_or("") == "export"
         })
         .collect();
 
@@ -446,17 +476,17 @@ fn validate_stmt(stmt: &Stmt, interner: &Interner, diagnostics: &mut Vec<Diagnos
         diagnostics.push(
             Diagnostic::error(format!(
                 "@export decorator appears multiple times on '{}'",
-                describe_stmt(inner, interner)
+                describe_stmt(arena, inner, interner)
             ))
             .with_label(export_occurrences[1].span, "duplicate @export"),
         );
     }
 
     // Validate kwargs on the first occurrence
-    validate_export_args(export_occurrences[0], interner, diagnostics);
+    validate_export_args(arena, export_occurrences[0], interner, diagnostics);
 
     // Must decorate a FnDef
-    let StmtKind::FnDef(fn_def) = &inner.kind else {
+    let StmtKind::FnDef(ref fn_def) = *arena.stmt_kind(inner) else {
         diagnostics.push(
             Diagnostic::error("@export can only be applied to functions".to_string())
                 .with_label(export_occurrences[0].span, "not a function"),
@@ -465,19 +495,20 @@ fn validate_stmt(stmt: &Stmt, interner: &Interner, diagnostics: &mut Vec<Diagnos
     };
 
     // Top-level @export fn — never a model method.
-    validate_fn_signature(fn_def, interner, diagnostics);
+    validate_fn_signature(arena, fn_def, interner, diagnostics);
 }
 
 fn validate_export_args(
+    arena: &AstArena,
     d: &Decorator,
     interner: &Interner,
     diagnostics: &mut Vec<Diagnostic>,
 ) {
-    let Some(ref args) = d.args else {
+    let Some(args) = d.args else {
         return; // bare @export is fine
     };
 
-    for arg in args {
+    for arg in arena.args(args) {
         match arg.name {
             None => {
                 diagnostics.push(
@@ -499,14 +530,15 @@ fn validate_export_args(
                     );
                     continue;
                 }
-                match &arg.value.kind {
-                    ExprKind::StringLiteral(s) => {
+                match *arena.expr_kind(arg.value) {
+                    ExprKind::StringLiteral(str_id) => {
+                        let s = arena.str(str_id);
                         if s.is_empty() {
                             diagnostics.push(
                                 Diagnostic::error(
                                     "@export(name=\"...\") cannot be empty".to_string(),
                                 )
-                                .with_label(arg.value.span, "empty name"),
+                                .with_label(arena.expr_span(arg.value), "empty name"),
                             );
                         } else if !is_valid_c_identifier(s) {
                             diagnostics.push(
@@ -514,7 +546,7 @@ fn validate_export_args(
                                     "@export(name=\"{s}\") must be a valid C identifier: \
                                      letters, digits, underscore; cannot start with digit"
                                 ))
-                                .with_label(arg.value.span, "invalid C identifier"),
+                                .with_label(arena.expr_span(arg.value), "invalid C identifier"),
                             );
                         }
                     }
@@ -523,7 +555,7 @@ fn validate_export_args(
                             Diagnostic::error(
                                 "@export(name=...) must be a string literal".to_string(),
                             )
-                            .with_label(arg.value.span, "expected string literal"),
+                            .with_label(arena.expr_span(arg.value), "expected string literal"),
                         );
                     }
                 }
@@ -533,24 +565,25 @@ fn validate_export_args(
 }
 
 fn validate_fn_signature(
+    arena: &AstArena,
     fn_def: &FnDef,
     interner: &Interner,
     diagnostics: &mut Vec<Diagnostic>,
 ) {
-    for param in &fn_def.params {
-        validate_param(param, interner, diagnostics);
+    for param in arena.params(fn_def.params) {
+        validate_param(arena, param, interner, diagnostics);
     }
 
-    if let Some(ref ret_ty) = fn_def.return_type
-        && let Some(dtype) = tensor_dtype_without_c_tag(ret_ty, interner)
+    if let Some(ret_ty) = fn_def.return_type
+        && let Some(dtype) = tensor_dtype_without_c_tag(arena, ret_ty, interner)
     {
         diagnostics.push(
             Diagnostic::error(no_c_tag_message("the return value", &dtype))
-                .with_label(ret_ty.span, "no C API dtype tag"),
+                .with_label(arena.type_span(ret_ty), "no C API dtype tag"),
         );
     }
-    if let Some(ref ret_ty) = fn_def.return_type
-        && !is_c_abi_compatible(ret_ty, interner)
+    if let Some(ret_ty) = fn_def.return_type
+        && !is_c_abi_compatible(arena, ret_ty, interner)
     {
         diagnostics.push(
             Diagnostic::error(
@@ -562,17 +595,17 @@ fn validate_fn_signature(
                     C_ABI_SCALARS.join("/")
                 ),
             )
-            .with_label(ret_ty.span, "non-ABI return type"),
+            .with_label(arena.type_span(ret_ty), "non-ABI return type"),
         );
     }
 
     // Warn if the body references model weights — these are silently absent
     // at C-ABI call time because @export functions use compile-time-baked weights.
-    check_no_model_weight_access(fn_def, interner, diagnostics);
+    check_no_model_weight_access(arena, fn_def, interner, diagnostics);
 }
 
-fn validate_param(param: &Param, interner: &Interner, diagnostics: &mut Vec<Diagnostic>) {
-    let Some(ref type_ann) = param.type_ann else {
+fn validate_param(arena: &AstArena, param: &Param, interner: &Interner, diagnostics: &mut Vec<Diagnostic>) {
+    let Some(type_ann) = param.type_ann else {
         diagnostics.push(
             Diagnostic::error(format!(
                 "@export function parameter '{}' must have an explicit type",
@@ -582,23 +615,24 @@ fn validate_param(param: &Param, interner: &Interner, diagnostics: &mut Vec<Diag
         );
         return;
     };
+    let ty_span = arena.type_span(type_ann);
 
-    if is_closure_type(type_ann) {
+    if is_closure_type(arena, type_ann) {
         diagnostics.push(
             Diagnostic::error(
                 "@export function cannot take closure parameters — \
                  closures cannot cross the C ABI"
                     .to_string(),
             )
-            .with_label(type_ann.span, "closure type"),
+            .with_label(ty_span, "closure type"),
         );
-    } else if let Some(dtype) = tensor_dtype_without_c_tag(type_ann, interner) {
+    } else if let Some(dtype) = tensor_dtype_without_c_tag(arena, type_ann, interner) {
         let what = format!("parameter '{}'", interner.resolve(param.name.0).unwrap_or("<unknown>"));
         diagnostics.push(
             Diagnostic::error(no_c_tag_message(&what, &dtype))
-                .with_label(type_ann.span, "no C API dtype tag"),
+                .with_label(ty_span, "no C API dtype tag"),
         );
-    } else if !is_c_abi_compatible(type_ann, interner) {
+    } else if !is_c_abi_compatible(arena, type_ann, interner) {
         diagnostics.push(
             Diagnostic::error(format!(
                 "@export function parameter '{}' must be a tensor, a tuple of those, \
@@ -606,7 +640,7 @@ fn validate_param(param: &Param, interner: &Interner, diagnostics: &mut Vec<Diag
                 interner.resolve(param.name.0).unwrap_or("<unknown>"),
                 C_ABI_SCALARS.join("/")
             ))
-            .with_label(type_ann.span, "non-ABI parameter type"),
+            .with_label(ty_span, "non-ABI parameter type"),
         );
     }
 }
@@ -620,6 +654,7 @@ fn validate_param(param: &Param, interner: &Interner, diagnostics: &mut Vec<Diag
 /// annotation that does not resolve to a primitive scalar.  `self` (rendered as
 /// `ExprKind::SelfRef`) is always treated as model-typed.
 fn check_no_model_weight_access(
+    arena: &AstArena,
     fn_def: &FnDef,
     interner: &Interner,
     diagnostics: &mut Vec<Diagnostic>,
@@ -631,13 +666,13 @@ fn check_no_model_weight_access(
         std::collections::HashSet::new();
     let mut has_self_param = false;
 
-    for param in &fn_def.params {
+    for param in arena.params(fn_def.params) {
         let param_name = interner.resolve(param.name.0).unwrap_or("");
         if param_name == "self" {
             has_self_param = true;
             suspect_syms.insert(param.name);
-        } else if let Some(ref ty) = param.type_ann
-            && is_model_typed(ty, interner)
+        } else if let Some(ty) = param.type_ann
+            && is_model_typed(arena, ty, interner)
         {
             suspect_syms.insert(param.name);
         }
@@ -649,7 +684,7 @@ fn check_no_model_weight_access(
 
     // Walk every expression in the function body looking for MemberAccess on a
     // suspect receiver.
-    let found = find_weight_access_in_block(&fn_def.body, &suspect_syms, has_self_param);
+    let found = find_weight_access_in_block(arena, &fn_def.body, &suspect_syms, has_self_param);
     if let Some(span) = found {
         diagnostics.push(
             Diagnostic::warning(format!(
@@ -664,8 +699,8 @@ fn check_no_model_weight_access(
 }
 
 /// Returns `true` if `ty` is a user-defined named type (not a primitive scalar).
-fn is_model_typed(ty: &TypeExpr, interner: &Interner) -> bool {
-    if let TypeExprKind::Named(sym) = &ty.kind {
+fn is_model_typed(arena: &AstArena, ty: TypeExprId, interner: &Interner) -> bool {
+    if let TypeExprKind::Named(sym) = *arena.type_kind(ty) {
         let name = interner.resolve(sym.0).unwrap_or("");
         !matches!(
             name,
@@ -684,12 +719,13 @@ fn is_model_typed(ty: &TypeExpr, interner: &Interner) -> bool {
 /// Search a `Block` for the first `MemberAccess` whose object is a suspect
 /// identifier.  Returns the span of the offending expression.
 fn find_weight_access_in_block(
+    arena: &AstArena,
     block: &Block,
     suspects: &std::collections::HashSet<nsl_ast::Symbol>,
     has_self_param: bool,
 ) -> Option<nsl_ast::Span> {
-    for stmt in &block.stmts {
-        if let Some(span) = find_weight_access_in_stmt(stmt, suspects, has_self_param) {
+    for &stmt in arena.stmts(block.stmts) {
+        if let Some(span) = find_weight_access_in_stmt(arena, stmt, suspects, has_self_param) {
             return Some(span);
         }
     }
@@ -697,28 +733,29 @@ fn find_weight_access_in_block(
 }
 
 fn find_weight_access_in_stmt(
-    stmt: &nsl_ast::stmt::Stmt,
+    arena: &AstArena,
+    stmt: StmtId,
     suspects: &std::collections::HashSet<nsl_ast::Symbol>,
     has_self_param: bool,
 ) -> Option<nsl_ast::Span> {
-    match &stmt.kind {
+    match *arena.stmt_kind(stmt) {
         StmtKind::Return(Some(expr)) | StmtKind::Expr(expr) => {
-            find_weight_access_in_expr(expr, suspects, has_self_param)
+            find_weight_access_in_expr(arena, expr, suspects, has_self_param)
         }
         StmtKind::VarDecl { value: Some(expr), .. } => {
-            find_weight_access_in_expr(expr, suspects, has_self_param)
+            find_weight_access_in_expr(arena, expr, suspects, has_self_param)
         }
         StmtKind::Assign { target, value, .. } => {
-            find_weight_access_in_expr(target, suspects, has_self_param)
-                .or_else(|| find_weight_access_in_expr(value, suspects, has_self_param))
+            find_weight_access_in_expr(arena, target, suspects, has_self_param)
+                .or_else(|| find_weight_access_in_expr(arena, value, suspects, has_self_param))
         }
-        StmtKind::If { condition, then_block, elif_clauses, else_block } => {
-            find_weight_access_in_expr(condition, suspects, has_self_param)
-                .or_else(|| find_weight_access_in_block(then_block, suspects, has_self_param))
+        StmtKind::If { condition, ref then_block, elif_clauses, ref else_block } => {
+            find_weight_access_in_expr(arena, condition, suspects, has_self_param)
+                .or_else(|| find_weight_access_in_block(arena, then_block, suspects, has_self_param))
                 .or_else(|| {
-                    for (cond, blk) in elif_clauses {
-                        if let Some(s) = find_weight_access_in_expr(cond, suspects, has_self_param)
-                            .or_else(|| find_weight_access_in_block(blk, suspects, has_self_param))
+                    for &(cond, ref blk) in arena.elifs(elif_clauses) {
+                        if let Some(s) = find_weight_access_in_expr(arena, cond, suspects, has_self_param)
+                            .or_else(|| find_weight_access_in_block(arena, blk, suspects, has_self_param))
                         {
                             return Some(s);
                         }
@@ -728,63 +765,65 @@ fn find_weight_access_in_stmt(
                 .or_else(|| {
                     else_block
                         .as_ref()
-                        .and_then(|b| find_weight_access_in_block(b, suspects, has_self_param))
+                        .and_then(|b| find_weight_access_in_block(arena, b, suspects, has_self_param))
                 })
         }
-        StmtKind::For { iterable, body, .. } => {
-            find_weight_access_in_expr(iterable, suspects, has_self_param)
-                .or_else(|| find_weight_access_in_block(body, suspects, has_self_param))
+        StmtKind::For { iterable, ref body, .. } => {
+            find_weight_access_in_expr(arena, iterable, suspects, has_self_param)
+                .or_else(|| find_weight_access_in_block(arena, body, suspects, has_self_param))
         }
-        StmtKind::While { condition, body } => {
-            find_weight_access_in_expr(condition, suspects, has_self_param)
-                .or_else(|| find_weight_access_in_block(body, suspects, has_self_param))
+        StmtKind::While { condition, ref body } => {
+            find_weight_access_in_expr(arena, condition, suspects, has_self_param)
+                .or_else(|| find_weight_access_in_block(arena, body, suspects, has_self_param))
         }
-        StmtKind::WhileLet { expr, body, .. } => {
-            find_weight_access_in_expr(expr, suspects, has_self_param)
-                .or_else(|| find_weight_access_in_block(body, suspects, has_self_param))
+        StmtKind::WhileLet { expr, ref body, .. } => {
+            find_weight_access_in_expr(arena, expr, suspects, has_self_param)
+                .or_else(|| find_weight_access_in_block(arena, body, suspects, has_self_param))
         }
         StmtKind::Decorated { stmt: inner, .. } => {
-            find_weight_access_in_stmt(inner, suspects, has_self_param)
+            find_weight_access_in_stmt(arena, inner, suspects, has_self_param)
         }
         _ => None,
     }
 }
 
 fn find_weight_access_in_expr(
-    expr: &Expr,
+    arena: &AstArena,
+    expr: ExprId,
     suspects: &std::collections::HashSet<nsl_ast::Symbol>,
     has_self_param: bool,
 ) -> Option<nsl_ast::Span> {
-    match &expr.kind {
+    let span = arena.expr_span(expr);
+    match *arena.expr_kind(expr) {
         ExprKind::MemberAccess { object, .. } => {
             // Check if receiver is a suspect.
-            let receiver_is_suspect = match &object.kind {
+            let receiver_is_suspect = match *arena.expr_kind(object) {
                 ExprKind::SelfRef => has_self_param,
-                ExprKind::Ident(sym) => suspects.contains(sym),
+                ExprKind::Ident(ref sym) => suspects.contains(sym),
                 _ => false,
             };
             if receiver_is_suspect {
-                return Some(expr.span);
+                return Some(span);
             }
             // Recurse into the object in case it's a chained access.
-            find_weight_access_in_expr(object, suspects, has_self_param)
+            find_weight_access_in_expr(arena, object, suspects, has_self_param)
         }
         ExprKind::BinaryOp { left, right, .. } => {
-            find_weight_access_in_expr(left, suspects, has_self_param)
-                .or_else(|| find_weight_access_in_expr(right, suspects, has_self_param))
+            find_weight_access_in_expr(arena, left, suspects, has_self_param)
+                .or_else(|| find_weight_access_in_expr(arena, right, suspects, has_self_param))
         }
         ExprKind::UnaryOp { operand, .. } | ExprKind::Paren(operand) => {
-            find_weight_access_in_expr(operand, suspects, has_self_param)
+            find_weight_access_in_expr(arena, operand, suspects, has_self_param)
         }
         ExprKind::Pipe { left, right } => {
-            find_weight_access_in_expr(left, suspects, has_self_param)
-                .or_else(|| find_weight_access_in_expr(right, suspects, has_self_param))
+            find_weight_access_in_expr(arena, left, suspects, has_self_param)
+                .or_else(|| find_weight_access_in_expr(arena, right, suspects, has_self_param))
         }
         ExprKind::Call { callee, args } => {
-            find_weight_access_in_expr(callee, suspects, has_self_param).or_else(|| {
-                for arg in args {
+            find_weight_access_in_expr(arena, callee, suspects, has_self_param).or_else(|| {
+                for arg in arena.args(args) {
                     if let Some(s) =
-                        find_weight_access_in_expr(&arg.value, suspects, has_self_param)
+                        find_weight_access_in_expr(arena, arg.value, suspects, has_self_param)
                     {
                         return Some(s);
                     }
@@ -793,22 +832,22 @@ fn find_weight_access_in_expr(
             })
         }
         ExprKind::Subscript { object, index } => {
-            find_weight_access_in_expr(object, suspects, has_self_param).or_else(|| {
-                find_weight_access_in_subscript(index, suspects, has_self_param)
+            find_weight_access_in_expr(arena, object, suspects, has_self_param).or_else(|| {
+                find_weight_access_in_subscript(arena, index, suspects, has_self_param)
             })
         }
         ExprKind::ListLiteral(exprs) | ExprKind::TupleLiteral(exprs) => {
-            for e in exprs {
-                if let Some(s) = find_weight_access_in_expr(e, suspects, has_self_param) {
+            for &e in arena.exprs(exprs) {
+                if let Some(s) = find_weight_access_in_expr(arena, e, suspects, has_self_param) {
                     return Some(s);
                 }
             }
             None
         }
         ExprKind::DictLiteral(pairs) => {
-            for (k, v) in pairs {
-                if let Some(s) = find_weight_access_in_expr(k, suspects, has_self_param)
-                    .or_else(|| find_weight_access_in_expr(v, suspects, has_self_param))
+            for &(k, v) in arena.pair_exprs(pairs) {
+                if let Some(s) = find_weight_access_in_expr(arena, k, suspects, has_self_param)
+                    .or_else(|| find_weight_access_in_expr(arena, v, suspects, has_self_param))
                 {
                     return Some(s);
                 }
@@ -816,17 +855,17 @@ fn find_weight_access_in_expr(
             None
         }
         ExprKind::IfExpr { condition, then_expr, else_expr } => {
-            find_weight_access_in_expr(condition, suspects, has_self_param)
-                .or_else(|| find_weight_access_in_expr(then_expr, suspects, has_self_param))
-                .or_else(|| find_weight_access_in_expr(else_expr, suspects, has_self_param))
+            find_weight_access_in_expr(arena, condition, suspects, has_self_param)
+                .or_else(|| find_weight_access_in_expr(arena, then_expr, suspects, has_self_param))
+                .or_else(|| find_weight_access_in_expr(arena, else_expr, suspects, has_self_param))
         }
-        ExprKind::BlockExpr(block) => {
-            find_weight_access_in_block(block, suspects, has_self_param)
+        ExprKind::BlockExpr(ref block) => {
+            find_weight_access_in_block(arena, block, suspects, has_self_param)
         }
         ExprKind::FString(parts) => {
-            for part in parts {
-                if let nsl_ast::expr::FStringPart::Expr(e) = part
-                    && let Some(s) = find_weight_access_in_expr(e, suspects, has_self_param)
+            for part in arena.fstring_parts(parts) {
+                if let nsl_ast::expr::FStringPart::Expr(e) = *part
+                    && let Some(s) = find_weight_access_in_expr(arena, e, suspects, has_self_param)
                 {
                     return Some(s);
                 }
@@ -834,19 +873,19 @@ fn find_weight_access_in_expr(
             None
         }
         ExprKind::Lambda { body, .. } => {
-            find_weight_access_in_expr(body, suspects, has_self_param)
+            find_weight_access_in_expr(arena, body, suspects, has_self_param)
         }
         ExprKind::ListComp { element, generators } => {
-            find_weight_access_in_expr(element, suspects, has_self_param).or_else(|| {
-                for generator in generators {
+            find_weight_access_in_expr(arena, element, suspects, has_self_param).or_else(|| {
+                for generator in arena.comp_gens(generators) {
                     if let Some(s) =
-                        find_weight_access_in_expr(&generator.iterable, suspects, has_self_param)
+                        find_weight_access_in_expr(arena, generator.iterable, suspects, has_self_param)
                     {
                         return Some(s);
                     }
-                    for cond in &generator.conditions {
+                    for &cond in arena.exprs(generator.conditions) {
                         if let Some(s) =
-                            find_weight_access_in_expr(cond, suspects, has_self_param)
+                            find_weight_access_in_expr(arena, cond, suspects, has_self_param)
                         {
                             return Some(s);
                         }
@@ -857,12 +896,25 @@ fn find_weight_access_in_expr(
         }
         ExprKind::Range { start, end, .. } => {
             start
-                .as_ref()
-                .and_then(|e| find_weight_access_in_expr(e, suspects, has_self_param))
+                .and_then(|e| find_weight_access_in_expr(arena, e, suspects, has_self_param))
                 .or_else(|| {
-                    end.as_ref()
-                        .and_then(|e| find_weight_access_in_expr(e, suspects, has_self_param))
+                    end.and_then(|e| find_weight_access_in_expr(arena, e, suspects, has_self_param))
                 })
+        }
+        ExprKind::TryPropagate(inner) => {
+            find_weight_access_in_expr(arena, inner, suspects, has_self_param)
+        }
+        ExprKind::Coalesce { lhs, rhs } => {
+            find_weight_access_in_expr(arena, lhs, suspects, has_self_param)
+                .or_else(|| find_weight_access_in_expr(arena, rhs, suspects, has_self_param))
+        }
+        ExprKind::Catch { expr: inner, arms } => {
+            find_weight_access_in_expr(arena, inner, suspects, has_self_param).or_else(|| {
+                arena
+                    .catch_arms(arms)
+                    .iter()
+                    .find_map(|arm| find_weight_access_in_expr(arena, arm.body, suspects, has_self_param))
+            })
         }
         // Leaf nodes — no sub-expressions.
         ExprKind::Ident(_)
@@ -877,29 +929,27 @@ fn find_weight_access_in_expr(
 }
 
 fn find_weight_access_in_subscript(
-    index: &nsl_ast::expr::SubscriptKind,
+    arena: &AstArena,
+    index: nsl_ast::SubscriptId,
     suspects: &std::collections::HashSet<nsl_ast::Symbol>,
     has_self_param: bool,
 ) -> Option<nsl_ast::Span> {
-    match index {
+    match *arena.subscript(index) {
         nsl_ast::expr::SubscriptKind::Index(e) => {
-            find_weight_access_in_expr(e, suspects, has_self_param)
+            find_weight_access_in_expr(arena, e, suspects, has_self_param)
         }
         nsl_ast::expr::SubscriptKind::Slice { lower, upper, step } => lower
-            .as_ref()
-            .and_then(|e| find_weight_access_in_expr(e, suspects, has_self_param))
+            .and_then(|e| find_weight_access_in_expr(arena, e, suspects, has_self_param))
             .or_else(|| {
                 upper
-                    .as_ref()
-                    .and_then(|e| find_weight_access_in_expr(e, suspects, has_self_param))
+                    .and_then(|e| find_weight_access_in_expr(arena, e, suspects, has_self_param))
             })
             .or_else(|| {
-                step.as_ref()
-                    .and_then(|e| find_weight_access_in_expr(e, suspects, has_self_param))
+                step.and_then(|e| find_weight_access_in_expr(arena, e, suspects, has_self_param))
             }),
         nsl_ast::expr::SubscriptKind::MultiDim(dims) => {
-            for d in dims {
-                if let Some(s) = find_weight_access_in_subscript(d, suspects, has_self_param) {
+            for &d in arena.subscript_slice(dims) {
+                if let Some(s) = find_weight_access_in_subscript(arena, d, suspects, has_self_param) {
                     return Some(s);
                 }
             }
@@ -908,8 +958,8 @@ fn find_weight_access_in_subscript(
     }
 }
 
-fn is_closure_type(ty: &TypeExpr) -> bool {
-    matches!(ty.kind, TypeExprKind::Function { .. })
+fn is_closure_type(arena: &AstArena, ty: TypeExprId) -> bool {
+    matches!(*arena.type_kind(ty), TypeExprKind::Function { .. })
 }
 
 /// Scalar type spellings an `@export` signature may use.
@@ -956,15 +1006,16 @@ const C_ABI_TENSOR_DTYPES: &[&str] = &[
 ];
 
 /// The first tensor dtype in `ty` (through tuples) with no C API tag.
-fn tensor_dtype_without_c_tag(ty: &TypeExpr, interner: &Interner) -> Option<String> {
-    match &ty.kind {
-        TypeExprKind::Tensor { dtype, .. }
-        | TypeExprKind::Param { dtype, .. }
-        | TypeExprKind::Buffer { dtype, .. } => {
+fn tensor_dtype_without_c_tag(arena: &AstArena, ty: TypeExprId, interner: &Interner) -> Option<String> {
+    match *arena.type_kind(ty) {
+        TypeExprKind::Tensor { dtype, .. } => {
             let name = interner.resolve(dtype.0).unwrap_or("");
             (!C_ABI_TENSOR_DTYPES.contains(&name)).then(|| name.to_string())
         }
-        TypeExprKind::Tuple(elems) => elems.iter().find_map(|e| tensor_dtype_without_c_tag(e, interner)),
+        TypeExprKind::Tuple(elems) => arena
+            .types(elems)
+            .iter()
+            .find_map(|&e| tensor_dtype_without_c_tag(arena, e, interner)),
         _ => None,
     }
 }
@@ -976,16 +1027,17 @@ fn no_c_tag_message(what: &str, dtype: &str) -> String {
     )
 }
 
-fn is_c_abi_compatible(ty: &TypeExpr, interner: &Interner) -> bool {
-    match &ty.kind {
-        TypeExprKind::Tensor { .. }
-        | TypeExprKind::Param { .. }
-        | TypeExprKind::Buffer { .. } => true,
+fn is_c_abi_compatible(arena: &AstArena, ty: TypeExprId, interner: &Interner) -> bool {
+    match *arena.type_kind(ty) {
+        TypeExprKind::Tensor { .. } => true,
         TypeExprKind::Named(sym) => {
             let name = interner.resolve(sym.0).unwrap_or("");
             matches!(name, n if C_ABI_SCALARS.contains(&n))
         }
-        TypeExprKind::Tuple(elems) => elems.iter().all(|e| is_c_abi_compatible(e, interner)),
+        TypeExprKind::Tuple(elems) => arena
+            .types(elems)
+            .iter()
+            .all(|&e| is_c_abi_compatible(arena, e, interner)),
         _ => false,
     }
 }
@@ -999,9 +1051,9 @@ fn is_valid_c_identifier(s: &str) -> bool {
     chars.all(|c| c.is_ascii_alphanumeric() || c == '_')
 }
 
-fn describe_stmt(stmt: &Stmt, interner: &Interner) -> String {
-    match &stmt.kind {
-        StmtKind::FnDef(fd) => interner
+fn describe_stmt(arena: &AstArena, stmt: StmtId, interner: &Interner) -> String {
+    match *arena.stmt_kind(stmt) {
+        StmtKind::FnDef(ref fd) => interner
             .resolve(fd.name.0)
             .unwrap_or("<unknown>")
             .to_string(),

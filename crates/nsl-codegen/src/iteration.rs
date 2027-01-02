@@ -23,11 +23,15 @@ use cranelift_codegen::ir::types as cl_types;
 use cranelift_codegen::ir::{Block, InstBuilder, Value};
 use cranelift_frontend::{FunctionBuilder, Variable};
 
+use nsl_ast::arena::AstArena;
 use nsl_ast::block::TrainSection;
 use nsl_ast::decl::Param;
-use nsl_ast::expr::{Arg, Expr, ExprKind, SubscriptKind};
-use nsl_ast::pattern::{Pattern, PatternKind};
-use nsl_ast::stmt::{Stmt, StmtKind};
+use nsl_ast::expr::{Arg, ExprKind, SubscriptKind};
+use nsl_ast::ExprId;
+use nsl_ast::pattern::PatternKind;
+use nsl_ast::PatternId;
+use nsl_ast::stmt::StmtKind;
+use nsl_ast::StmtId;
 use nsl_ast::types::TypeExprKind;
 use nsl_ast::visitor::{walk_pattern, walk_stmt, Visitor};
 use nsl_ast::{NodeId, Symbol};
@@ -101,7 +105,7 @@ impl Compiler<'_> {
         &mut self,
         builder: &mut FunctionBuilder,
         state: &mut FuncState,
-        expr: &Expr,
+        expr: ExprId,
     ) -> Result<Value, CodegenError> {
         let val = self.compile_nested_expr(builder, state, expr)?;
         Ok(self.coerce(builder, val, cl_types::I64))
@@ -112,52 +116,51 @@ impl Compiler<'_> {
         &mut self,
         builder: &mut FunctionBuilder,
         state: &mut FuncState,
-        iterable: &Expr,
+        iterable: ExprId,
     ) -> Result<Option<(Value, Value, Step)>, CodegenError> {
-        match &iterable.kind {
+        match *self.arena.expr_kind(iterable) {
             ExprKind::Paren(inner) => self.compile_range_bounds(builder, state, inner),
             ExprKind::Range { start, end, inclusive } => {
                 let start = match start {
                     Some(e) => self.compile_int(builder, state, e)?,
                     None => builder.ins().iconst(cl_types::I64, 0),
                 };
-                let end = end
-                    .as_ref()
-                    .ok_or_else(|| CodegenError::new("open-ended range not supported"))?;
+                let end = end.ok_or_else(|| CodegenError::new("open-ended range not supported"))?;
                 let mut stop = self.compile_int(builder, state, end)?;
-                if *inclusive {
+                if inclusive {
                     stop = builder.ins().iadd_imm_s(stop, 1);
                 }
                 Ok(Some((start, stop, Step::Constant(1))))
             }
             ExprKind::Call { callee, args } if self.is_builtin_range(callee) => {
-                let literal = |arg: &Arg| match &arg.value.kind {
-                    ExprKind::IntLiteral(n) => Some(*n),
+                let literal = |arena: &AstArena, arg: &Arg| match *arena.expr_kind(arg.value) {
+                    ExprKind::IntLiteral(n) => Some(n),
                     ExprKind::UnaryOp { op: nsl_ast::operator::UnaryOp::Neg, operand } => {
-                        match operand.kind {
+                        match *arena.expr_kind(operand) {
                             ExprKind::IntLiteral(n) => Some(-n),
                             _ => None,
                         }
                     }
                     _ => None,
                 };
-                let (start, stop, step) = match args.as_slice() {
+                let args_slice = self.arena.args(args).to_vec();
+                let (start, stop, step) = match args_slice.as_slice() {
                     [stop] => (None, stop, None),
                     [start, stop] => (Some(start), stop, None),
                     [start, stop, step] => (Some(start), stop, Some(step)),
                     _ => return Err(CodegenError::new("range() takes 1-3 arguments")),
                 };
                 let start = match start {
-                    Some(arg) => self.compile_int(builder, state, &arg.value)?,
+                    Some(arg) => self.compile_int(builder, state, arg.value)?,
                     None => builder.ins().iconst(cl_types::I64, 0),
                 };
-                let stop = self.compile_int(builder, state, &stop.value)?;
+                let stop = self.compile_int(builder, state, stop.value)?;
                 let step = match step {
                     None => Step::Constant(1),
-                    Some(arg) => match literal(arg) {
+                    Some(arg) => match literal(&self.arena, arg) {
                         Some(n) if n != 0 => Step::Constant(n),
                         _ => {
-                            let step = self.compile_int(builder, state, &arg.value)?;
+                            let step = self.compile_int(builder, state, arg.value)?;
                             let valid = builder.ins().icmp_imm_s(IntCC::NotEqual, step, 0);
                             let message = "range() step must not be zero";
                             let message = self.compile_string_literal(builder, message)?;
@@ -173,8 +176,8 @@ impl Compiler<'_> {
     }
 
     /// Does `callee` name the builtin `range`, not a program's own function?
-    fn is_builtin_range(&self, callee: &Expr) -> bool {
-        matches!(callee.kind, ExprKind::Ident(sym)
+    fn is_builtin_range(&self, callee: ExprId) -> bool {
+        matches!(*self.arena.expr_kind(callee), ExprKind::Ident(sym)
             if self.resolve_sym(sym) == "range" && !self.registry.functions.contains_key("range"))
     }
 
@@ -183,7 +186,7 @@ impl Compiler<'_> {
         &mut self,
         builder: &mut FunctionBuilder,
         state: &mut FuncState,
-        range: &Expr,
+        range: ExprId,
     ) -> Result<Value, CodegenError> {
         let (start, stop, step) = self
             .compile_range_bounds(builder, state, range)?
@@ -195,21 +198,18 @@ impl Compiler<'_> {
         self.compile_call_by_name(builder, "nsl_range", &[start, stop, step])
     }
 
-    /// Is the list `iterable` gives made here, so that no name or container
-    /// holds it: a literal, a comprehension, a slice, what `str.split` returns,
-    /// or what a builtin returns. A program's own `sorted` may hand back a list
-    /// somebody still holds.
-    fn makes_its_list(&self, state: &FuncState, iterable: &Expr) -> bool {
-        match &iterable.kind {
+    fn makes_its_list(&self, state: &FuncState, iterable: ExprId) -> bool {
+        match *self.arena.expr_kind(iterable) {
             ExprKind::Paren(inner) => self.makes_its_list(state, inner),
             ExprKind::ListLiteral(_) | ExprKind::ListComp { .. } => true,
             ExprKind::Subscript { object, index } => {
-                matches!(**index, SubscriptKind::Slice { .. })
-                    && matches!(self.node_type(object.id), Type::List(_))
+                matches!(self.arena.subscript(index), SubscriptKind::Slice { .. })
+                    && matches!(self.node_type(self.arena.expr_id(object)), Type::List(_))
             }
-            ExprKind::Call { callee, .. } => match &callee.kind {
+            ExprKind::Call { callee, .. } => match *self.arena.expr_kind(callee) {
                 ExprKind::MemberAccess { object, member } => {
-                    *self.node_type(object.id) == Type::Str && self.resolve_sym(*member) == "split"
+                    *self.node_type(self.arena.expr_id(object)) == Type::Str
+                        && self.resolve_sym(member) == "split"
                 }
                 _ => matches!(
                     self.builtin_called(state, callee),
@@ -220,97 +220,98 @@ impl Compiler<'_> {
         }
     }
 
-    /// The name of the builtin `callee` calls: none where the program has a
-    /// variable, a function or a kernel of that name, or where the call is
-    /// refused because the module binds the name above it.
-    fn builtin_called(&self, state: &FuncState, callee: &Expr) -> Option<&str> {
-        let ExprKind::Ident(sym) = &callee.kind else { return None };
-        let name = self.resolve_sym(*sym);
-        let hidden = state.variables.contains_key(sym)
+    fn builtin_called(&self, state: &FuncState, callee: ExprId) -> Option<&str> {
+        let ExprKind::Ident(sym) = *self.arena.expr_kind(callee) else {
+            return None;
+        };
+        let name = self.resolve_sym(sym);
+        let hidden = state.variables.contains_key(&sym)
             || self.registry.functions.contains_key(name)
             || self.registry.nested_fns.contains(name)
             || self.kernels.kernel_ptx_data.contains_key(name)
-            // A loop that does not compile the call must not run the builtin.
             || self.refuse_hidden_module_binding(state, callee).is_err();
         (!hidden).then_some(name)
     }
 
-    /// The arguments of `iterable`, where a loop binding `pattern` can read
-    /// them by index instead of the pairs `zip` or `enumerate` would make:
-    /// the builtin, of lists, taken apart into two.
-    fn paired_lists<'e>(
+    fn paired_lists(
         &self,
         state: &FuncState,
-        pattern: &Pattern,
-        iterable: &'e Expr,
-    ) -> Option<&'e [Arg]> {
-        let (callee, args) = match &iterable.kind {
-            ExprKind::Paren(inner) => return self.paired_lists(state, pattern, inner),
-            ExprKind::Call { callee, args } => (callee, args),
-            _ => return None,
-        };
-        let (PatternKind::Tuple(parts) | PatternKind::List(parts)) = &pattern.kind else {
+        pattern: PatternId,
+        mut iterable: ExprId,
+    ) -> Option<Vec<Arg>> {
+        while let ExprKind::Paren(inner) = *self.arena.expr_kind(iterable) {
+            iterable = inner;
+        }
+        let ExprKind::Call { callee, args } = *self.arena.expr_kind(iterable) else {
             return None;
         };
-        let [first, second] = parts.as_slice() else { return None };
-        let plain = |part: &Pattern| matches!(part.kind, PatternKind::Ident(_) | PatternKind::Wildcard);
-        let takes_apart = |part: &Pattern| {
-            plain(part) || matches!(part.kind, PatternKind::Tuple(_) | PatternKind::List(_))
+        let (PatternKind::Tuple(parts) | PatternKind::List(parts)) =
+            *self.arena.pattern_kind(pattern)
+        else {
+            return None;
+        };
+        let &[first, second] = self.arena.patterns(parts) else {
+            return None;
+        };
+        let plain = |part: PatternId| {
+            matches!(
+                self.arena.pattern_kind(part),
+                PatternKind::Ident(_) | PatternKind::Wildcard
+            )
+        };
+        let takes_apart = |part: PatternId| {
+            plain(part)
+                || matches!(
+                    self.arena.pattern_kind(part),
+                    PatternKind::Tuple(_) | PatternKind::List(_)
+                )
         };
         let count = match self.builtin_called(state, callee)? {
             "zip" if takes_apart(first) && takes_apart(second) => 2,
-            // There is nothing in the index to unpack.
             "enumerate" if plain(first) && takes_apart(second) => 1,
             _ => return None,
         };
-        let pairs = matches!(self.node_type(iterable.id), Type::List(elem)
+        let pairs = matches!(self.node_type(self.arena.expr_id(iterable)), Type::List(elem)
             if matches!(elem.as_ref(), Type::Tuple(items) if items.len() == 2));
-        let lists = args.len() == count
-            && args.iter().all(|arg| {
-                arg.name.is_none() && matches!(self.node_type(arg.value.id), Type::List(_))
+        let args_slice = self.arena.args(args);
+        let lists = args_slice.len() == count
+            && args_slice.iter().all(|arg| {
+                arg.name.is_none()
+                    && matches!(self.node_type(self.arena.expr_id(arg.value)), Type::List(_))
             });
-        (pairs && lists).then_some(args.as_slice())
+        (pairs && lists).then(|| args_slice.to_vec())
     }
 
-    /// [`Self::begin_iteration`] for a loop that binds `pattern`. Where
-    /// `pattern` takes apart what `zip` or `enumerate` make, no list of pairs
-    /// is built: the loop stands before the first element of each argument, or
-    /// of a copy of it.
     pub(crate) fn begin_pattern_iteration(
         &mut self,
         builder: &mut FunctionBuilder,
         state: &mut FuncState,
-        pattern: &Pattern,
-        iterable: &Expr,
+        pattern: PatternId,
+        iterable: ExprId,
     ) -> Result<Iteration, CodegenError> {
         let Some(args) = self.paired_lists(state, pattern, iterable) else {
             return self.begin_iteration(builder, state, iterable);
         };
         let what = if args.len() == 2 { "given to `zip`" } else { "given to `enumerate`" };
-        for arg in args {
-            self.refuse_loader_value(state, &arg.value, what)?;
+        for arg in &args {
+            self.refuse_loader_value(state, arg.value, what)?;
         }
         let mut lists = Vec::with_capacity(2);
         let mut made = [None; 2];
         for (arg, made) in args.iter().zip(&mut made) {
-            let list = self.compile_expr(builder, state, &arg.value)?;
-            if self.makes_its_list(state, &arg.value) {
+            let list = self.compile_expr(builder, state, arg.value)?;
+            if self.makes_its_list(state, arg.value) {
                 *made = Some(list);
                 state.cleanup.loop_containers.push((list, false));
             }
             lists.push(list);
         }
-        // Read once, after every argument: what the body appends is not
-        // walked, as it was not in the list of pairs.
         let mut stop = self.compile_call_by_name(builder, "nsl_list_len", &[lists[0]])?;
         if let [_, b] = lists[..] {
             let other = self.compile_call_by_name(builder, "nsl_list_len", &[b])?;
             let shorter = builder.ins().icmp(IntCC::SignedLessThan, other, stop);
             stop = builder.ins().select(shorter, other, stop);
         }
-        // The pairs held what the lists held before the first pass. A list
-        // that a name or a container holds may be written while the loop runs,
-        // so a copy of it is walked.
         for (list, made) in lists.iter_mut().zip(&mut made) {
             if made.is_none() {
                 *list = self.compile_call_by_name(builder, "nsl_list_snapshot", &[*list, stop])?;
@@ -326,7 +327,7 @@ impl Compiler<'_> {
         let start = builder.ins().iconst(cl_types::I64, 0);
         builder.def_var(cursor, start);
         let step = Step::Constant(1);
-        let elem = match self.node_type(iterable.id) {
+        let elem = match self.node_type(self.arena.expr_id(iterable)) {
             Type::List(elem) => elem.as_ref().clone(),
             _ => Type::Unknown,
         };
@@ -338,7 +339,7 @@ impl Compiler<'_> {
         &mut self,
         builder: &mut FunctionBuilder,
         state: &mut FuncState,
-        iterable: &Expr,
+        iterable: ExprId,
     ) -> Result<Iteration, CodegenError> {
         let cursor = builder.declare_var(cl_types::I64);
         if let Some((start, stop, step)) = self.compile_range_bounds(builder, state, iterable)? {
@@ -351,12 +352,10 @@ impl Compiler<'_> {
         let start = builder.ins().iconst(cl_types::I64, 0);
         builder.def_var(cursor, start);
         let step = Step::Constant(1);
-        let ty = self.node_type(iterable.id).clone();
+        let iter_id = self.arena.expr_id(iterable);
+        let ty = self.node_type(iter_id).clone();
         if let Some((_, dtype, device)) = ty.as_tensor_parts() {
             let elem = Type::Tensor { shape: Shape::unknown(), dtype: *dtype, device };
-            // The loop holds the tensor itself: its body may rebind the name
-            // it came from. Listed as a temporary, it is also freed by a
-            // `return` from the body.
             let tensor = self.compile_nested_expr(builder, state, iterable)?;
             if !state.cleanup.tensor_temporaries.contains(&tensor) {
                 self.compile_call_by_name(builder, "nsl_tensor_retain", &[tensor])?;
@@ -367,7 +366,6 @@ impl Compiler<'_> {
             return Ok(Iteration { cursor, stop, step, source, elem, made: [None; 2], strs: false });
         }
         let value = self.compile_expr(builder, state, iterable)?;
-        // A `[Tensor; N]` field: `value` is the address of its N inline slots.
         if let Type::FixedTensorArray { element, size } = ty.strip_borrow() {
             let stop = builder.ins().iconst(cl_types::I64, *size);
             let source = Source::Slots(value);
@@ -381,15 +379,13 @@ impl Compiler<'_> {
             return Ok(Iteration { cursor, stop, step, source, elem, made: [None; 2], strs: false });
         }
         let made = match ty {
-            // The characters and the keys are listed for this loop.
             Type::Str | Type::Dict(..) => true,
             Type::List(_) => self.makes_its_list(state, iterable),
             _ => false,
         };
-        // A dict's keys are interned and shared.
         let strs = made
             && !matches!(ty, Type::Dict(..))
-            && state.owned.walks_strs(iterable.id)
+            && state.owned.walks_strs(iter_id)
             && self.containers_release_here(state);
         let (list, elem) = match ty {
             Type::Str => {
@@ -600,7 +596,7 @@ impl Compiler<'_> {
         &self,
         builder: &mut FunctionBuilder,
         state: &mut FuncState,
-        pattern: &nsl_ast::pattern::Pattern,
+        pattern: PatternId,
     ) -> Vec<Carried> {
         let mut names = std::collections::HashSet::new();
         self.collect_pattern_bound_symbols(pattern, &mut names);
@@ -705,7 +701,7 @@ impl Compiler<'_> {
         &mut self,
         builder: &mut FunctionBuilder,
         state: &mut FuncState,
-        pattern: &nsl_ast::pattern::Pattern,
+        pattern: PatternId,
         it: &Iteration,
         element: Value,
     ) -> Result<(), CodegenError> {
@@ -720,23 +716,24 @@ impl Compiler<'_> {
             }
             _ => {}
         }
-        match &pattern.kind {
+        match *self.arena.pattern_kind(pattern) {
             PatternKind::Ident(sym) => {
                 let ty = builder.func.dfg.value_type(element);
                 let var = builder.declare_var(ty);
                 builder.def_var(var, element);
-                state.variables.insert(*sym, (var, ty));
-                self.mark_borrowed_binding(state, *sym, &it.elem);
-                self.note_slot(builder, state, *sym, true);
-                state.pattern_bound_symbols.insert(*sym);
+                state.variables.insert(sym, (var, ty));
+                self.mark_borrowed_binding(state, sym, &it.elem);
+                self.note_slot(builder, state, sym, true);
+                state.pattern_bound_symbols.insert(sym);
                 Ok(())
             }
             PatternKind::Tuple(parts) | PatternKind::List(parts) => {
                 let saved = state.variable_types.clone();
+                let parts = self.arena.patterns(parts).to_vec();
                 self.compile_destructure_patterns(
                     builder,
                     state,
-                    parts,
+                    &parts,
                     element,
                     Some(&it.elem),
                     false,
@@ -750,37 +747,37 @@ impl Compiler<'_> {
         }
     }
 
-    /// Bind the two parts of `pattern` to what the pair of type `pair` would
-    /// have held: element `cursor` of each list, or `cursor` itself where
-    /// there is no list. `_` reads nothing.
     fn bind_pair(
         &mut self,
         builder: &mut FunctionBuilder,
         state: &mut FuncState,
-        pattern: &Pattern,
+        pattern: PatternId,
         pair: &Type,
         lists: [Option<Value>; 2],
         cursor: Value,
     ) -> Result<(), CodegenError> {
-        let (PatternKind::Tuple(parts) | PatternKind::List(parts)) = &pattern.kind else {
+        let (PatternKind::Tuple(parts) | PatternKind::List(parts)) =
+            *self.arena.pattern_kind(pattern)
+        else {
             return Err(CodegenError::new("a loop over pairs takes two names"));
         };
+        let parts = self.arena.patterns(parts).to_vec();
         let saved = state.variable_types.clone();
-        for (i, (part, list)) in parts.iter().zip(lists).enumerate() {
-            if matches!(part.kind, PatternKind::Wildcard) {
+        for (i, (&part, list)) in parts.iter().zip(lists).enumerate() {
+            if matches!(self.arena.pattern_kind(part), PatternKind::Wildcard) {
                 continue;
             }
-            // The read `for x in xs` makes: the list keeps no claim on it.
             let slot = match list {
                 Some(list) => self.compile_call_by_name(builder, "nsl_list_get", &[list, cursor])?,
                 None => cursor,
             };
             let ty = self.destructure_element_type(Some(pair), i, None, parts.len());
-            match &part.kind {
-                PatternKind::Ident(sym) => self.bind_slot(builder, state, *sym, slot, ty, false),
+            match *self.arena.pattern_kind(part) {
+                PatternKind::Ident(sym) => self.bind_slot(builder, state, sym, slot, ty, false),
                 PatternKind::Tuple(nested) | PatternKind::List(nested) => {
+                    let nested = self.arena.patterns(nested).to_vec();
                     let ty = ty.as_ref();
-                    self.compile_destructure_patterns(builder, state, nested, slot, ty, false)?;
+                    self.compile_destructure_patterns(builder, state, &nested, slot, ty, false)?;
                 }
                 _ => {}
             }
@@ -791,12 +788,10 @@ impl Compiler<'_> {
     }
 
     /// The names of a pattern that took a value apart borrow what it holds.
-    fn borrow_parts(&self, state: &mut FuncState, pattern: &Pattern) {
+    fn borrow_parts(&self, state: &mut FuncState, pattern: PatternId) {
         let mut names = std::collections::HashSet::new();
         self.collect_pattern_bound_symbols(pattern, &mut names);
         for sym in names {
-            // The type at hand is the whole value's: any part of it may be a
-            // tensor.
             self.mark_borrowed_binding(state, sym, &Type::Unknown);
         }
     }
@@ -805,11 +800,8 @@ impl Compiler<'_> {
 /// The bindings of a function body, for [`Compiler::number_names`].
 struct Numbers<'a, 'c> {
     compiler: &'a Compiler<'c>,
-    /// Names a `let` or a parameter declares.
     declared: HashSet<Symbol>,
-    /// Names some binding gives anything but a number or a flag.
     other: HashSet<Symbol>,
-    /// There is a block the walk does not look inside.
     unseen: bool,
 }
 
@@ -818,14 +810,17 @@ impl Numbers<'_, '_> {
         is_scalar_result(self.compiler.node_type(id))
     }
 
-    fn step_params(&mut self, sections: &[TrainSection]) {
+    fn step_params(&mut self, arena: &AstArena, sections: &[TrainSection]) {
         for section in sections {
             match section {
                 TrainSection::Step { param, .. } | TrainSection::Eval { param, .. } => {
                     self.other.insert(*param);
                 }
                 TrainSection::Callbacks(callbacks) => {
-                    let params = callbacks.iter().flat_map(|callback| &callback.params);
+                    let params = arena
+                        .callbacks(*callbacks)
+                        .iter()
+                        .flat_map(|callback| arena.params(callback.params));
                     self.other.extend(params.map(|param| param.name));
                 }
                 _ => {}
@@ -835,74 +830,72 @@ impl Numbers<'_, '_> {
 }
 
 impl Visitor for Numbers<'_, '_> {
-    // The checker records each name a pattern binds, so one it has no type
-    // for is no number.
-    fn visit_pattern(&mut self, pattern: &Pattern) {
-        if let PatternKind::Ident(name) | PatternKind::Rest(Some(name)) = &pattern.kind
-            && !self.is_number(pattern.id)
+    fn visit_pattern(&mut self, arena: &AstArena, pattern: PatternId) {
+        if let PatternKind::Ident(name) | PatternKind::Rest(Some(name)) =
+            *arena.pattern_kind(pattern)
+            && !self.is_number(arena.pattern_id(pattern))
         {
-            self.other.insert(*name);
+            self.other.insert(name);
         }
-        walk_pattern(self, pattern);
+        walk_pattern(self, arena, pattern);
     }
 
-    fn visit_stmt(&mut self, stmt: &Stmt) {
-        match &stmt.kind {
+    fn visit_stmt(&mut self, arena: &AstArena, stmt: StmtId) {
+        match arena.stmt_kind(stmt) {
             StmtKind::VarDecl { pattern, value, .. } => {
-                // The declared type need not be what the value is.
-                if let PatternKind::Ident(name) = pattern.kind
-                    && value.as_ref().is_some_and(|value| !self.is_number(value.id))
+                if let PatternKind::Ident(name) = *arena.pattern_kind(*pattern)
+                    && value.is_some_and(|value| !self.is_number(arena.expr_id(value)))
                 {
                     self.other.insert(name);
                 }
-                self.compiler.collect_pattern_bound_symbols(pattern, &mut self.declared);
+                self.compiler.collect_pattern_bound_symbols(*pattern, &mut self.declared);
             }
-            StmtKind::Assign { target, value, .. } => match &target.kind {
+            StmtKind::Assign { target, value, .. } => match *arena.expr_kind(*target) {
                 ExprKind::Ident(name) => {
-                    if !self.is_number(target.id) || !self.is_number(value.id) {
-                        self.other.insert(*name);
+                    if !self.is_number(arena.expr_id(*target))
+                        || !self.is_number(arena.expr_id(*value))
+                    {
+                        self.other.insert(name);
                     }
                 }
                 ExprKind::TupleLiteral(items) | ExprKind::ListLiteral(items) => {
-                    for item in items {
-                        if let ExprKind::Ident(name) = item.kind {
+                    for &item in arena.exprs(items) {
+                        if let ExprKind::Ident(name) = *arena.expr_kind(item) {
                             self.other.insert(name);
                         }
                     }
                 }
                 _ => {}
             },
-            // Its body is a function of its own.
             StmtKind::FnDef(def) => {
                 self.other.insert(def.name);
                 return;
             }
-            StmtKind::TrainBlock(train) => self.step_params(&train.sections),
-            StmtKind::DistillBlock(distill) => self.step_params(&distill.sections),
+            StmtKind::TrainBlock(train) => self.step_params(arena, arena.train_sections(train.sections)),
+            StmtKind::DistillBlock(distill) => {
+                self.step_params(arena, arena.train_sections(distill.sections))
+            }
             StmtKind::QuantBlock(_) | StmtKind::ServeBlock(_) => self.unseen = true,
             _ => {}
         }
-        walk_stmt(self, stmt);
+        walk_stmt(self, arena, stmt);
     }
 }
 
 impl Compiler<'_> {
-    /// The names that hold a number or a flag at every binding of a function
-    /// body, and that a `let` or a parameter declares. Every variable such a
-    /// name has holds a number, so a loop may write one of them for another.
-    pub(crate) fn number_names(&self, params: &[Param], body: &[Stmt]) -> HashSet<Symbol> {
+    pub(crate) fn number_names(&self, params: &[Param], body: &[StmtId]) -> HashSet<Symbol> {
         let mut scan = Numbers {
             compiler: self,
             declared: HashSet::new(),
             other: HashSet::new(),
             unseen: false,
         };
-        for stmt in body {
-            scan.visit_stmt(stmt);
+        for &stmt in body {
+            scan.visit_stmt(&self.arena, stmt);
         }
         for param in params {
             let number = matches!(
-                param.type_ann.as_ref().map(|ty| &ty.kind),
+                param.type_ann.map(|ty| self.arena.type_kind(ty)),
                 Some(TypeExprKind::Named(ty))
                     if matches!(self.resolve_sym(*ty), "int" | "float" | "bool")
             );

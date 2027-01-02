@@ -46,7 +46,7 @@ mod tests {
 
 Capture deterministic text artifacts (AST dumps, IR, PTX). Changes are reviewed by diffing the `.snap` file.
 
-Representative example: [`crates/nsl-codegen/tests/fa_v2_snapshots.rs`](../../crates/nsl-codegen/tests/fa_v2_snapshots.rs) — each test calls a single phase emitter (e.g. `prelude::emit`, `softmax::emit`) and passes the resulting PTX string to `insta::assert_snapshot!`. Committed snapshots live in `crates/nsl-codegen/tests/snapshots/` (e.g. `fa_v2_snapshots__phase_prelude__32x32x32.snap`).
+Representative example: [`crates/nsl-codegen/tests/experimental_suite/fa_v2_snapshots.rs`](../../crates/nsl-codegen/tests/experimental_suite/fa_v2_snapshots.rs) — each test calls a single phase emitter (e.g. `prelude::emit`, `softmax::emit`) and passes the resulting PTX string to `insta::assert_snapshot!`. Committed snapshots live in `crates/nsl-codegen/tests/snapshots/` (e.g. `fa_v2_snapshots__phase_prelude__32x32x32.snap`).
 
 ### Adding one
 
@@ -67,7 +67,7 @@ First run creates `.snap.new`. Review with `cargo insta review` and accept.
 
 Verifies numerical equivalence between fused and unfused code paths — runs the same `.nsl` script twice via the CLI (once with default fusion, once with `--disable-fusion`) and asserts max-abs-diff within tolerance. Catches precision regressions introduced by fusion passes.
 
-Representative example: [`crates/nsl-cli/tests/differential.rs`](../../crates/nsl-cli/tests/differential.rs) — runs the same `.nsl` script twice via the CLI with and without `--disable-fusion`, parses the numbers each run prints, and holds both runs to each other and to a reference the test computes in f64. Without that reference, two identical runs would agree on any wrong answer when no fusion fires. A run that fails to compile or run fails the test; it is not skipped.
+Representative example: [`crates/nsl-cli/tests/core_suite/differential.rs`](../../crates/nsl-cli/tests/core_suite/differential.rs) — runs the same `.nsl` script twice via the CLI with and without `--disable-fusion`, parses the numbers each run prints, and holds both runs to each other and to a reference the test computes in f64. Without that reference, two identical runs would agree on any wrong answer when no fusion fires. A run that fails to compile or run fails the test; it is not skipped.
 
 Typical tolerance: tight bounds like `1e-5` or `1e-6`, relative to the larger of the reference's magnitude and 1. Both runs compute in f32 on the CPU, so the bound covers f32 rounding against the f64 reference; no CPU-vs-GPU comparison happens here.
 
@@ -86,13 +86,13 @@ document encodes to identical ids or the backend is unusable, because the
 corpus fingerprints in `models/datasets/CORPUS_MANIFEST_v2.json` are
 downstream of the exact stream. Two gates hold this line:
 
-- [`fast_encoder_parity_gate.rs`](../../crates/nsl-cli/tests/fast_encoder_parity_gate.rs)
+- [`fast_encoder_parity_gate.rs`](../../crates/nsl-cli/tests/core_suite/fast_encoder_parity_gate.rs)
   — `nsl_runtime::tokenizer_fast` vs the `tokenizers` crate on the committed
   tokenizer of record: an edge-case battery plus a seeded ~2 MB generated
   corpus, id-for-id, every CI build. The encoder's loader REFUSES any
   tokenizer configuration it does not reproduce, so "passes on the shipped
   tokenizer" is the whole supported surface.
-- [`tokbench_reference_encoder_gate.rs`](../../crates/nsl-cli/tests/tokbench_reference_encoder_gate.rs)
+- [`tokbench_reference_encoder_gate.rs`](../../crates/nsl-cli/tests/core_suite/tokbench_reference_encoder_gate.rs)
   — always-run: the committed tokenizer's added-token surface extraction
   (the corpus depends on it); cert-lane multiproc: builds `tools/tokbench`
   with `--locked` and requires both `--backend` values × both separator
@@ -108,7 +108,7 @@ Run only when a CUDA device is present. The codebase uses two complementary mech
 1. **`#[ignore]` attribute** — the test is compiled unconditionally but skipped by `cargo test` unless `--ignored` is passed. Inside the function body, a `cuda_available()` guard (`nsl_cuda_init()` + optional `NSL_SKIP_CUDA_TESTS` env var) downgrades a missing driver to a graceful skip rather than a hard failure.
 2. **`#[cfg(feature = "cuda")]`** — used on a subset of tests (primarily in `nsl-codegen`) that require the `cuda` Cargo feature to be compiled at all.
 
-Representative example: [`crates/nsl-codegen/tests/csha_cuda_launch_fused.rs`](../../crates/nsl-codegen/tests/csha_cuda_launch_fused.rs) — GPU-resident CSHA launch tests are decorated with `#[ignore]` and begin with `if !cuda_available() { return; }`. The `cuda_available()` helper calls `nsl_cuda_init()` and returns `false` if the CUDA driver is absent or if `NSL_SKIP_CUDA_TESTS` is set in the environment.
+Representative example: [`crates/nsl-codegen/tests/experimental_suite/csha_cuda_launch_fused.rs`](../../crates/nsl-codegen/tests/experimental_suite/csha_cuda_launch_fused.rs) — GPU-resident CSHA launch tests are decorated with `#[ignore]` and begin with `if !cuda_available() { return; }`. The `cuda_available()` helper calls `nsl_cuda_init()` and returns `false` if the CUDA driver is absent or if `NSL_SKIP_CUDA_TESTS` is set in the environment.
 
 When comparing GPU kernel outputs against a reference implementation, use tiered tolerance based on the data path:
 
@@ -348,7 +348,7 @@ The `tests/` directory contains the full range of integration fixtures: GPU broa
 
 ### Parameter coverage
 
-[`param_coverage_gate.rs`](../../crates/nsl-cli/tests/param_coverage_gate.rs) checks that training reaches every parameter, and nothing else, in both AD modes. Its fixture holds a parameter in every construct a model can hold one in: plain and tied fields, sub-models, `[Blk; N]` arrays, `@freeze`, non-trainable state (a `Buffer<...>` field among it), and LoRA, IA3 and GatedLoRA adapters. It also holds `int`, `float` and `str` fields, which must be neither saved nor changed. The expected set comes from the declarations as the semantic analysis records them (`nsl_cli::loader`), never from the enumeration that builds the optimizer's parameter list. A check that counts that list cannot see a tensor missing from it, which is how #806's adapters went untrained. After three plain-SGD steps, every element of every trainable tensor must have moved. Every frozen or non-trainable tensor must be bit-identical, and the tape and `--source-ad` runs must agree. A new parameter-holding construct belongs in that fixture.
+[`param_coverage_gate.rs`](../../crates/nsl-cli/tests/experimental_suite/param_coverage_gate.rs) checks that training reaches every parameter, and nothing else, in both AD modes. Its fixture holds a parameter in every construct a model can hold one in: plain and tied fields, sub-models, `[Blk; N]` arrays, `@freeze`, non-trainable state (a `Buffer<...>` field among it), and LoRA, IA3 and GatedLoRA adapters. It also holds `int`, `float` and `str` fields, which must be neither saved nor changed. The expected set comes from the declarations as the semantic analysis records them (`nsl_cli::loader`), never from the enumeration that builds the optimizer's parameter list. A check that counts that list cannot see a tensor missing from it, which is how #806's adapters went untrained. After three plain-SGD steps, every element of every trainable tensor must have moved. Every frozen or non-trainable tensor must be bit-identical, and the tape and `--source-ad` runs must agree. A new parameter-holding construct belongs in that fixture.
 
 ## Benchmarks — criterion (not a test layer)
 

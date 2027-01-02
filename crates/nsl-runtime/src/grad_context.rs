@@ -247,8 +247,7 @@ pub extern "C" fn nsl_model_forward_grad(
             // skipped transients (per-layer score/softmax matrices) until
             // the NEXT tape_start on the thread — and forever after the
             // last call (review finding on the item-5 commit).
-            let deferred = crate::autodiff::TAPE.with(|t| {
-                let mut tape = t.borrow_mut();
+            let deferred = crate::context::with_tape_mut(|tape| {
                 crate::autodiff::release_tape_op_refs(&tape.ops);
                 tape.ops.clear();
                 tape.recording = false;
@@ -262,8 +261,7 @@ pub extern "C" fn nsl_model_forward_grad(
     }
 
     // §5.2 within-thread re-entry guard.
-    let already_recording =
-        crate::autodiff::TAPE.with(|t| t.borrow().recording);
+    let already_recording = crate::context::with_tape(|t| t.recording);
     if already_recording {
         set_error_static(ERR_FORWARD_IN_PROGRESS);
         return -1;
@@ -395,15 +393,13 @@ pub extern "C" fn nsl_model_forward_grad(
     // that register additional params during recording will surface
     // through ctx.param_ptrs without changing this call site.
     let param_ptrs: Vec<i64> =
-        crate::autodiff::TAPE.with(|t| t.borrow().param_set.iter().copied().collect());
+        crate::context::with_tape(|t| t.param_set.iter().copied().collect());
 
-    // Move ops out of the thread-local TAPE into ctx.ops. This is the
+    // Move ops out of the GradCtx tape into ctx.ops. This is the
     // headline-invariant load-bearing line: from here on, ctx owns the
     // recording, and the live tape is empty.
-    let ops: Vec<crate::autodiff::TapeOp> = crate::autodiff::TAPE.with(|t| {
-        let mut tape = t.borrow_mut();
-        std::mem::take(&mut tape.ops)
-    });
+    let ops: Vec<crate::autodiff::TapeOp> =
+        crate::context::with_tape_mut(|tape| std::mem::take(&mut tape.ops));
 
     let ctx = Box::new(GradContext::new(ops, input_ptrs, output_ptrs, param_ptrs));
     let raw_ctx = Box::into_raw(ctx);

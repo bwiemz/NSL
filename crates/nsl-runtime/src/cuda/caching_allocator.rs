@@ -985,6 +985,41 @@ impl<D: DriverAlloc> CachingAllocator<D> {
         freed
     }
 
+    /// Release EVERY segment (both Transient and Persistent) back to the CUDA
+    /// driver and reset allocator tables. Called only by `nsl_cuda_shutdown()`
+    /// at process/runtime teardown after all GPU work has completed.
+    pub(crate) fn destroy_all(&mut self) -> usize {
+        let mut freed = 0usize;
+        for seg in self.segments.drain(..) {
+            let mut bptr = seg.blocks_head;
+            while !bptr.is_null() {
+                let block = unsafe { &*bptr };
+                let next = block.next;
+                unsafe { drop(Box::from_raw(bptr)); }
+                bptr = next;
+            }
+            self.driver.free(seg.base_ptr);
+            freed += seg.total_size;
+            self.stats.num_driver_frees += 1;
+        }
+        self.small_free.clear();
+        self.large_free.clear();
+        self.allocated_blocks.clear();
+        self.all_blocks.clear();
+        self.external_allocs.clear();
+        self.context_live.clear();
+        self.total_reserved = 0;
+        self.total_allocated = 0;
+        self.pooled_allocated = 0;
+        self.window_peak_pooled = 0;
+        self.stats.allocated_bytes = 0;
+        self.stats.reserved_bytes = 0;
+        self.stats.num_free_blocks = 0;
+        self.stats.num_allocs = 0;
+        self.stats.num_allocs_persistent = 0;
+        freed
+    }
+
     /// Record `size` freshly allocated bytes against `surface`: bump the
     /// surface's current/peak, and — when the GLOBAL allocated peak moves —
     /// re-snapshot every surface's current bytes as the peak decomposition.

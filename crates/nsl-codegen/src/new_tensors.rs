@@ -8,7 +8,9 @@
 
 use std::collections::{HashMap, HashSet};
 
-use nsl_ast::expr::{Expr, ExprKind};
+use nsl_ast::arena::AstArena;
+use nsl_ast::expr::ExprKind;
+use nsl_ast::ExprId;
 use nsl_ast::operator::{BinOp, UnaryOp};
 use nsl_ast::stmt::{Block, StmtKind};
 use nsl_ast::{NodeId, Symbol};
@@ -24,6 +26,7 @@ const BUILTINS: &[&str] = &[
     "abs",
     "arange",
     "bias_add",
+    "cat",
     "causal_mask",
     "cos",
     "cumsum",
@@ -41,6 +44,7 @@ const BUILTINS: &[&str] = &[
     "log",
     "log_softmax",
     "lt_scalar",
+    "matmul",
     "multinomial",
     "neg",
     "one_hot",
@@ -50,6 +54,7 @@ const BUILTINS: &[&str] = &[
     "randint",
     "randn",
     "randperm",
+    "reshape",
     "relu",
     "rmsnorm",
     "rope",
@@ -61,8 +66,10 @@ const BUILTINS: &[&str] = &[
     "sign",
     "silu",
     "sin",
+    "slice",
     "softmax",
     "sqrt",
+    "squeeze",
     "stack",
     "tanh",
     "tensor",
@@ -70,6 +77,7 @@ const BUILTINS: &[&str] = &[
     "tensor_cos",
     "tensor_sin",
     "tensor_slice",
+    "transpose",
     "zeros",
     "zeros_like",
 ];
@@ -92,7 +100,7 @@ const BUILTINS_OF_A_TENSOR: &[&str] = &[
 
 /// Tensor methods that always hand back a view: a handle of its own, holding
 /// its own reference to the data it shares.
-const VIEWS: &[&str] = &["expand", "reshape", "transpose", "unsqueeze"];
+const VIEWS: &[&str] = &["expand", "reshape", "squeeze", "transpose", "unsqueeze"];
 
 /// Tensor methods that may hand back the receiver itself, counted: their
 /// result is new only when the receiver is.
@@ -148,22 +156,23 @@ pub(crate) struct Values<'a> {
 }
 
 impl Values<'_> {
-    fn ty(&self, expr: &Expr) -> Option<Type> {
-        self.node_type.map(|of| of(expr.id).strip_borrow().clone())
+    fn ty(&self, arena: &AstArena, expr: ExprId) -> Option<Type> {
+        self.node_type
+            .map(|of| of(arena.expr_id(expr)).strip_borrow().clone())
     }
 
-    fn is_tensor(&self, expr: &Expr) -> bool {
-        self.ty(expr).is_some_and(|ty| ty.is_tensor())
+    fn is_tensor(&self, arena: &AstArena, expr: ExprId) -> bool {
+        self.ty(arena, expr).is_some_and(|ty| ty.is_tensor())
     }
 
     /// Whether `expr`, a tensor, is a new one, given that what it adds to
     /// `rests` holds.
-    pub(crate) fn is_new(&self, expr: &Expr, rests: &mut Rests) -> bool {
-        let expr = unparen(expr);
+    pub(crate) fn is_new(&self, arena: &AstArena, expr: ExprId, rests: &mut Rests) -> bool {
+        let expr = unparen(arena, expr);
         // Where the types are unknown the caller has checked that the value
         // is a tensor, and these make a new one of any.
-        let tensor = self.node_type.is_none() || self.is_tensor(expr);
-        match &expr.kind {
+        let tensor = self.node_type.is_none() || self.is_tensor(arena, expr);
+        match arena.expr_kind(expr) {
             // Not `and` / `or`, which hand an operand back.
             ExprKind::BinaryOp { op, .. } => {
                 tensor && !matches!(op, BinOp::And | BinOp::Or | BinOp::In | BinOp::Is)
@@ -171,10 +180,12 @@ impl Values<'_> {
             ExprKind::UnaryOp { op: UnaryOp::Neg, .. } => tensor,
             // `t[a:b]` and `t[i]` copy.
             ExprKind::Subscript { object, index } => {
-                tensor && self.is_tensor(object) && !indexes_one_element(index)
+                tensor
+                    && self.is_tensor(arena, *object)
+                    && !indexes_one_element(arena, *index)
             }
             ExprKind::IfExpr { then_expr, else_expr, .. } => {
-                self.is_new(then_expr, rests) && self.is_new(else_expr, rests)
+                self.is_new(arena, *then_expr, rests) && self.is_new(arena, *else_expr, rests)
             }
             ExprKind::Call { callee, args } => {
                 let model = |ty: Option<Type>| match ty {
@@ -182,23 +193,26 @@ impl Values<'_> {
                     _ => None,
                 };
                 // `m(x)` runs the model's `forward`.
-                if let Some(model) = model(self.ty(callee)) {
+                if let Some(model) = model(self.ty(arena, *callee)) {
                     rests.functions.push(method_key(&model, "forward"));
                     return true;
                 }
-                match &unparen(callee).kind {
+                let u = unparen(arena, *callee);
+                match arena.expr_kind(u) {
                     ExprKind::Ident(symbol) => {
-                        self.calls_new(*symbol, args.first().map(|a| &a.value), rests)
+                        let first = arena.args(*args).first().map(|a| a.value);
+                        self.calls_new(arena, *symbol, first, rests)
                     }
                     ExprKind::MemberAccess { object, member } => {
                         let method = (self.name)(*member);
-                        if self.is_tensor(object) {
+                        if self.is_tensor(arena, *object) {
                             let method = method.as_str();
                             return METHODS.contains(&method)
                                 || VIEWS.contains(&method)
-                                || (MAY_HAND_BACK.contains(&method) && self.is_new(object, rests));
+                                || (MAY_HAND_BACK.contains(&method)
+                                    && self.is_new(arena, *object, rests));
                         }
-                        match model(self.ty(object)) {
+                        match model(self.ty(arena, *object)) {
                             Some(model) if method != "to" => {
                                 rests.functions.push(method_key(&model, &method));
                                 true
@@ -211,12 +225,13 @@ impl Values<'_> {
             }
             // `x |> f` is `f(x)`, and `x |> f(y)` is `f(x, y)`.
             ExprKind::Pipe { left, right } => {
-                let callee = match &right.kind {
-                    ExprKind::Call { callee, .. } => callee,
-                    _ => right,
+                let callee = match arena.expr_kind(*right) {
+                    ExprKind::Call { callee, .. } => *callee,
+                    _ => *right,
                 };
-                match &unparen(callee).kind {
-                    ExprKind::Ident(symbol) => self.calls_new(*symbol, Some(left), rests),
+                let u = unparen(arena, callee);
+                match arena.expr_kind(u) {
+                    ExprKind::Ident(symbol) => self.calls_new(arena, *symbol, Some(*left), rests),
                     _ => false,
                 }
             }
@@ -226,7 +241,13 @@ impl Values<'_> {
 
     /// Whether a call of the name `symbol`, `first` being its first argument,
     /// makes a new tensor.
-    fn calls_new(&self, symbol: Symbol, first: Option<&Expr>, rests: &mut Rests) -> bool {
+    fn calls_new(
+        &self,
+        arena: &AstArena,
+        symbol: Symbol,
+        first: Option<ExprId>,
+        rests: &mut Rests,
+    ) -> bool {
         let name = (self.name)(symbol);
         rests.names.push(symbol);
         if (self.is_function)(&name) {
@@ -236,13 +257,17 @@ impl Values<'_> {
         }
         BUILTINS.contains(&name.as_str())
             || (BUILTINS_OF_A_TENSOR.contains(&name.as_str())
-                && first.is_some_and(|first| self.is_tensor(first)))
+                && first.is_some_and(|first| self.is_tensor(arena, first)))
     }
 }
 
 /// Whether control cannot fall off the end of `block`.
-pub(crate) fn always_returns(block: &Block) -> bool {
-    match block.stmts.last().map(|stmt| &stmt.kind) {
+pub(crate) fn always_returns(arena: &AstArena, block: &Block) -> bool {
+    match arena
+        .stmts(block.stmts)
+        .last()
+        .map(|&stmt| arena.stmt_kind(stmt))
+    {
         Some(StmtKind::Return(_)) => true,
         Some(StmtKind::If {
             then_block,
@@ -250,9 +275,12 @@ pub(crate) fn always_returns(block: &Block) -> bool {
             else_block: Some(else_block),
             ..
         }) => {
-            always_returns(then_block)
-                && elif_clauses.iter().all(|(_, block)| always_returns(block))
-                && always_returns(else_block)
+            always_returns(arena, then_block)
+                && arena
+                    .elifs(*elif_clauses)
+                    .iter()
+                    .all(|(_, block)| always_returns(arena, block))
+                && always_returns(arena, else_block)
         }
         _ => false,
     }

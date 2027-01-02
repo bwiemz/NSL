@@ -177,6 +177,413 @@ fn with_images<R>(f: impl FnOnce(&mut HashMap<u64, Entry>) -> R) -> R {
 /// only a lookup that misses, never a wrong image: the map it guards is the
 /// per-device one.
 static ACTIVE: AtomicBool = AtomicBool::new(false);
+static TRANSIENT_ACTIVE: AtomicBool = AtomicBool::new(false);
+
+const TRANSIENT_CAP: usize = 8;
+
+#[derive(Default)]
+struct TransientCasts {
+    entries: Vec<(u64, usize, u64)>,
+}
+
+impl Drop for TransientCasts {
+    fn drop(&mut self) {
+        for (_, _, buf) in self.entries.drain(..) {
+            if buf != 0 {
+                super::inner::free_managed(buf as *mut std::ffi::c_void);
+            }
+        }
+    }
+}
+
+#[derive(Default)]
+struct TransientFp8Entry {
+    src: u64,
+    elems: usize,
+    fmt: u8,
+    d_scale: u64,
+    scale_valid: bool,
+    amax_ready: bool,
+    q: [u64; 2],
+}
+
+pub(crate) struct TransientFp8Acquired {
+    pub(crate) data: u64,
+    pub(crate) scale: u64,
+    pub(crate) needs_amax: bool,
+    pub(crate) needs_scale: bool,
+    pub(crate) needs_quant: bool,
+    pub(crate) other_q: Option<u64>,
+}
+
+/// Reserve a pre-zeroed 16-byte transient `[scale, inv_scale, amax_u32, pad]`
+/// slot for `(data, elems, fmt)` so a fused producer (`SwiGLU`) can write
+/// `atomicMax` directly into `d_scale + 8` and let `fp8_route` skip
+/// `absmax_v8`. Returns `d_amax = d_scale + 8`.
+pub(crate) fn alloc_transient_fp8_amax_slot(data: u64, elems: usize, fmt: u8) -> Option<u64> {
+    if data == 0 || elems == 0 {
+        return None;
+    }
+    let existing = with_transient_fp8(|v| {
+        if let Some(e) = v.iter_mut().find(|e| e.src == data && e.elems == elems && e.fmt == fmt)
+            && e.d_scale != 0
+        {
+            e.amax_ready = true;
+            e.scale_valid = false;
+            Some(e.d_scale + 8)
+        } else {
+            None
+        }
+    });
+    if let Some(amax_ptr) = existing {
+        return Some(amax_ptr);
+    }
+    let s = super::inner::alloc_managed(16) as u64;
+    if s == 0 {
+        return None;
+    }
+    super::inner::memset_d8(s as *mut std::ffi::c_void, 16);
+    let (amax_ptr, evicted) = with_transient_fp8(|v| {
+        let mut extra = Vec::new();
+        if let Some(e) = v.iter_mut().find(|e| e.src == data && e.elems == elems && e.fmt == fmt) {
+            if e.d_scale != 0 {
+                extra.push(s);
+            } else {
+                e.d_scale = s;
+            }
+            e.amax_ready = true;
+            e.scale_valid = false;
+            return (e.d_scale + 8, extra);
+        }
+        if v.len() >= 256 {
+            let old = v.remove(0);
+            extra.extend([old.d_scale, old.q[0], old.q[1]].into_iter().filter(|&p| p != 0));
+        }
+        v.push(TransientFp8Entry {
+            src: data,
+            elems,
+            fmt,
+            d_scale: s,
+            scale_valid: false,
+            amax_ready: true,
+            q: [0, 0],
+        });
+        TRANSIENT_ACTIVE.store(true, Ordering::Release);
+        (s + 8, extra)
+    });
+    for p in evicted {
+        super::inner::free_managed(p as *mut std::ffi::c_void);
+    }
+    Some(amax_ptr)
+}
+
+#[derive(Default)]
+struct TransientFp8Casts {
+    entries: Vec<TransientFp8Entry>,
+}
+
+impl Drop for TransientFp8Casts {
+    fn drop(&mut self) {
+        for e in self.entries.drain(..) {
+            for p in [e.d_scale, e.q[0], e.q[1]].into_iter().filter(|&p| p != 0) {
+                super::inner::free_managed(p as *mut std::ffi::c_void);
+            }
+        }
+    }
+}
+
+fn with_transient<R>(f: impl FnOnce(&mut Vec<(u64, usize, u64)>) -> R) -> R {
+    super::context::current().with_cache(|c: &mut TransientCasts| f(&mut c.entries))
+}
+
+fn with_transient_fp8<R>(f: impl FnOnce(&mut Vec<TransientFp8Entry>) -> R) -> R {
+    super::context::current().with_cache(|c: &mut TransientFp8Casts| f(&mut c.entries))
+}
+
+/// Acquire a transient FP8 quantized activation/grad buffer for `(data, elems, orient, fmt)`,
+/// sharing one `d_scale` across both `Rows` and `ColsT` orientations!
+/// When `pair_both` is true, also allocates/returns the opposite orientation (`other_q`)
+/// if not yet populated so the caller can quantize both in one pass.
+pub(crate) fn acquire_transient_fp8(
+    data: u64,
+    elems: usize,
+    orient: MxOrient,
+    fmt: u8,
+    scale_bytes: usize,
+    pair_both: bool,
+) -> Option<TransientFp8Acquired> {
+    if data == 0 || elems == 0 {
+        return None;
+    }
+    let o = orient as usize;
+    let oo = 1 - o;
+    if TRANSIENT_ACTIVE.load(Ordering::Acquire) {
+        let hit = with_transient_fp8(|v| {
+            if let Some(pos) = v.iter().position(|e| e.src == data && e.elems == elems && e.fmt == fmt) {
+                let mut e = v.remove(pos);
+                let q = e.q[o];
+                let s = e.d_scale;
+                if q != 0 {
+                    let ns = !e.scale_valid;
+                    let na = ns && !e.amax_ready;
+                    e.scale_valid = true;
+                    e.amax_ready = false;
+                    v.push(e);
+                    Some(TransientFp8Acquired {
+                        data: q,
+                        scale: s,
+                        needs_amax: na,
+                        needs_scale: ns,
+                        needs_quant: false,
+                        other_q: None,
+                    })
+                } else {
+                    v.push(e);
+                    None
+                }
+            } else {
+                None
+            }
+        });
+        if let Some(res) = hit {
+            return Some(res);
+        }
+    }
+    let q = super::inner::alloc_managed(elems) as u64;
+    if q == 0 {
+        return None;
+    }
+    let (need_scale_alloc, need_other_alloc) = with_transient_fp8(|v| {
+        if let Some(e) = v.iter().find(|e| e.src == data && e.elems == elems && e.fmt == fmt) {
+            (e.d_scale == 0, pair_both && e.q[oo] == 0)
+        } else {
+            (true, pair_both)
+        }
+    });
+    let s_bytes = scale_bytes.max(16);
+    let s_new = if need_scale_alloc {
+        let s = super::inner::alloc_managed(s_bytes) as u64;
+        if s == 0 {
+            super::inner::free_managed(q as *mut std::ffi::c_void);
+            return None;
+        }
+        // Zero `amax` (at offset 8..16) only? `compute_scale` uses `amax_scratch_ptr()` and
+        // `amax_to_scale` unconditionally writes `d_scale[0..2]` (scale, inv_scale) before any reader,
+        // avoiding 140+ `cuMemsetD8Async(16)` stalls inside `StepGraph`.
+        s
+    } else {
+        0
+    };
+    let oq_new = if need_other_alloc {
+        let oq = super::inner::alloc_managed(elems) as u64;
+        if oq == 0 {
+            super::inner::free_managed(q as *mut std::ffi::c_void);
+            if s_new != 0 {
+                super::inner::free_managed(s_new as *mut std::ffi::c_void);
+            }
+            return None;
+        }
+        oq
+    } else {
+        0
+    };
+    let (res, evicted) = with_transient_fp8(|v| {
+        if let Some(pos) = v.iter().position(|e| e.src == data && e.elems == elems && e.fmt == fmt) {
+            let mut e = v.remove(pos);
+            let mut extra = Vec::new();
+            let need_q = if e.q[o] != 0 {
+                extra.push(q);
+                false
+            } else {
+                e.q[o] = q;
+                true
+            };
+            let other_q = if oq_new != 0 {
+                if e.q[oo] != 0 {
+                    extra.push(oq_new);
+                    None
+                } else {
+                    e.q[oo] = oq_new;
+                    Some(oq_new)
+                }
+            } else {
+                None
+            };
+            if s_new != 0 {
+                if e.d_scale != 0 {
+                    extra.push(s_new);
+                } else {
+                    e.d_scale = s_new;
+                }
+            }
+            let ns = !e.scale_valid;
+            let na = ns && !e.amax_ready;
+            e.scale_valid = true;
+            e.amax_ready = false;
+            let ret = TransientFp8Acquired {
+                data: e.q[o],
+                scale: e.d_scale,
+                needs_amax: na,
+                needs_scale: ns,
+                needs_quant: need_q,
+                other_q,
+            };
+            v.push(e);
+            return (ret, extra);
+        }
+        let mut extra = Vec::new();
+        let active_q = v.iter().filter(|e| e.q[0] != 0 || e.q[1] != 0).count();
+        if active_q >= 12 {
+            if let Some(pos) = v.iter().position(|e| e.q[0] != 0 || e.q[1] != 0) {
+                extra.extend([v[pos].q[0], v[pos].q[1]].into_iter().filter(|&p| p != 0));
+                v[pos].q = [0, 0];
+            }
+        }
+        if v.len() >= 256 {
+            let old = v.remove(0);
+            extra.extend([old.d_scale, old.q[0], old.q[1]].into_iter().filter(|&p| p != 0));
+        }
+        let mut entry = TransientFp8Entry {
+            src: data,
+            elems,
+            fmt,
+            d_scale: s_new,
+            scale_valid: true,
+            amax_ready: false,
+            q: [0, 0],
+        };
+        entry.q[o] = q;
+        let other_q = if oq_new != 0 {
+            entry.q[oo] = oq_new;
+            Some(oq_new)
+        } else {
+            None
+        };
+        v.push(entry);
+        TRANSIENT_ACTIVE.store(true, Ordering::Release);
+        (
+            TransientFp8Acquired {
+                data: q,
+                scale: s_new,
+                needs_amax: true,
+                needs_scale: true,
+                needs_quant: true,
+                other_q,
+            },
+            extra,
+        )
+    });
+    for p in evicted {
+        super::inner::free_managed(p as *mut std::ffi::c_void);
+    }
+    Some(res)
+}
+
+/// Acquire a transient BF16 cast buffer for `data[..elems]` (LRU-8 within step).
+/// Returns `Some((buf16, needs_cast))` or `None` if allocation fails.
+pub(crate) fn acquire_transient(data: u64, elems: usize) -> Option<(u64, bool)> {
+    if data == 0 || elems == 0 {
+        return None;
+    }
+    if TRANSIENT_ACTIVE.load(Ordering::Acquire) {
+        let hit = with_transient(|v| {
+            if let Some(pos) = v.iter().position(|&(d, n, _)| d == data && n == elems) {
+                let entry = v.remove(pos);
+                let buf = entry.2;
+                v.push(entry);
+                Some(buf)
+            } else {
+                None
+            }
+        });
+        if let Some(buf) = hit {
+            return Some((buf, false));
+        }
+    }
+    let buf = super::inner::alloc_managed(elems * 2) as u64;
+    if buf == 0 {
+        return None;
+    }
+    let evicted = with_transient(|v| {
+        let old = if v.len() >= TRANSIENT_CAP {
+            Some(v.remove(0).2)
+        } else {
+            None
+        };
+        v.push((data, elems, buf));
+        TRANSIENT_ACTIVE.store(true, Ordering::Release);
+        old
+    });
+    if let Some(old_buf) = evicted
+        && old_buf != 0
+    {
+        super::inner::free_managed(old_buf as *mut std::ffi::c_void);
+    }
+    Some((buf, true))
+}
+
+/// Drop all cached transient BF16 operand casts (step end / graph boundaries).
+pub(crate) fn clear_transient() {
+    if !TRANSIENT_ACTIVE.load(Ordering::Acquire) || !super::context::initialized() {
+        return;
+    }
+    let drained = with_transient(std::mem::take);
+    let drained_fp8 = with_transient_fp8(std::mem::take);
+    TRANSIENT_ACTIVE.store(false, Ordering::Release);
+    for (_, _, buf) in drained {
+        if buf != 0 {
+            super::inner::free_managed(buf as *mut std::ffi::c_void);
+        }
+    }
+    for e in drained_fp8 {
+        for p in [e.d_scale, e.q[0], e.q[1]].into_iter().filter(|&p| p != 0) {
+            super::inner::free_managed(p as *mut std::ffi::c_void);
+        }
+    }
+}
+
+/// Register/invalidate FP8/MXFP8/NVFP4 quantized weight caches for a stored
+/// (`bf16-split` / `bf16`) parameter that just stepped (no `buf16` allocation).
+pub(crate) fn note_stored_param_stepped(data: u64, elems: usize) {
+    if data == 0
+        || elems == 0
+        || !enabled()
+        || crate::storage_dt::declared_gemm_dtype() == nsl_abi::wire::gemm_dtype::BF16
+    {
+        return;
+    }
+    let old = with_images(|map| match map.get_mut(&data) {
+        Some(e) if e.elems == elems => {
+            for m in &mut e.mx {
+                m.valid = false;
+            }
+            for m in &mut e.fp8 {
+                m.valid = false;
+            }
+            for m in &mut e.nvfp4 {
+                m.valid = false;
+            }
+            None
+        }
+        _ => map.insert(
+            data,
+            Entry {
+                elems,
+                buf16: 0,
+                valid: false,
+                mx: Default::default(),
+                fp8: Default::default(),
+                nvfp4: Default::default(),
+            },
+        ),
+    });
+    if let Some(old) = old {
+        EVICTIONS.fetch_add(1, Ordering::Relaxed);
+        EVICTION_EPOCH.fetch_add(1, Ordering::AcqRel);
+        free_buffers(&old);
+    }
+    ACTIVE.store(true, Ordering::Release);
+}
 
 // Diagnostic counters (relaxed; read by the gates and the teardown line).
 // Process-wide, and deliberately so: `stats()` feeds one teardown line and the
@@ -216,7 +623,7 @@ pub(crate) fn mx_pairing() -> bool {
 
 /// `NSL_MATMUL_BF16_CAST_CACHE=0` kills the cache (fresh scratch every GEMM,
 /// the pre-cache behavior). Same read-once discipline as the mode resolvers.
-fn enabled() -> bool {
+pub(crate) fn enabled() -> bool {
     static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
     *ON.get_or_init(|| crate::matmul_config::config().cast_cache)
 }
@@ -341,7 +748,15 @@ pub(crate) fn acquire(data: u64, elems: usize) -> Option<(u64, bool)> {
     // OOM recovery may re-enter the free hook), then install. If the entry
     // changed meanwhile (free hook, replacement), release the fresh buffer
     // rather than trusting a stale view of the entry.
-    let fresh = super::inner::alloc_managed(elems * 2) as u64;
+    let fresh = {
+        let _pg = super::caching_allocator::PoolGuard::new(
+            super::caching_allocator::AllocPool::Persistent,
+        );
+        let _sg = super::caching_allocator::SurfaceGuard::new(
+            super::caching_allocator::SurfaceTag::Weights,
+        );
+        super::inner::alloc_managed(elems * 2) as u64
+    };
     if fresh == 0 {
         return None;
     }
@@ -400,7 +815,43 @@ pub(crate) fn acquire_sub(data: u64, elems: usize) -> Option<u64> {
 /// never armed, so hot paths pay nothing outside BF16 mode.
 #[inline]
 pub(crate) fn evict(data: u64) {
-    if !ACTIVE.load(Ordering::Acquire) || data == 0 {
+    if data == 0 {
+        return;
+    }
+    if TRANSIENT_ACTIVE.load(Ordering::Acquire) {
+        let mut stale = Vec::new();
+        with_transient(|v| {
+            let mut i = 0;
+            while i < v.len() {
+                if v[i].0 == data {
+                    stale.push(v.remove(i).2);
+                } else {
+                    i += 1;
+                }
+            }
+        });
+        let mut stale_fp8 = Vec::new();
+        with_transient_fp8(|v| {
+            let mut i = 0;
+            while i < v.len() {
+                if v[i].src == data {
+                    let e = v.remove(i);
+                    stale_fp8.extend([e.d_scale, e.q[0], e.q[1]].into_iter().filter(|&p| p != 0));
+                } else {
+                    i += 1;
+                }
+            }
+        });
+        for buf in stale {
+            if buf != 0 {
+                super::inner::free_managed(buf as *mut std::ffi::c_void);
+            }
+        }
+        for p in stale_fp8 {
+            super::inner::free_managed(p as *mut std::ffi::c_void);
+        }
+    }
+    if !ACTIVE.load(Ordering::Acquire) {
         return;
     }
     let removed = with_images(|map| map.remove(&data));
@@ -494,8 +945,18 @@ pub(crate) fn acquire_mx(
     }
     // Allocate without the lock (see `acquire`), then install if the entry
     // is still this parameter's and the image still missing.
-    let d = super::inner::alloc_managed(data_bytes) as u64;
-    let s = super::inner::alloc_managed(scale_bytes) as u64;
+    let (d, s) = {
+        let _pg = super::caching_allocator::PoolGuard::new(
+            super::caching_allocator::AllocPool::Persistent,
+        );
+        let _sg = super::caching_allocator::SurfaceGuard::new(
+            super::caching_allocator::SurfaceTag::Weights,
+        );
+        (
+            super::inner::alloc_managed(data_bytes) as u64,
+            super::inner::alloc_managed(scale_bytes) as u64,
+        )
+    };
     if d == 0 || s == 0 {
         for p in [d, s].into_iter().filter(|&p| p != 0) {
             super::inner::free_managed(p as *mut std::ffi::c_void);
@@ -617,11 +1078,25 @@ pub(crate) fn acquire_fp8(
         if m.data != 0 {
             let needs = !m.valid;
             m.valid = true;
+            let (d, s) = (m.data, m.scales);
+            if !needs {
+                return Probe::Ready(MxAcquired {
+                    data: d,
+                    scales: s,
+                    needs_quant: false,
+                    other: None,
+                });
+            }
+            let other = &mut e.fp8[1 - o];
+            let other = (other.data != 0 && !other.valid).then(|| {
+                other.valid = true;
+                (other.data, other.scales)
+            });
             return Probe::Ready(MxAcquired {
-                data: m.data,
-                scales: m.scales,
-                needs_quant: needs,
-                other: None,
+                data: d,
+                scales: s,
+                needs_quant: true,
+                other,
             });
         }
         Probe::NeedsImage
@@ -630,8 +1105,18 @@ pub(crate) fn acquire_fp8(
         Probe::Ready(a) => return Some(a),
         Probe::NeedsImage => {}
     }
-    let d = super::inner::alloc_managed(data_bytes) as u64;
-    let s = super::inner::alloc_managed(scale_bytes) as u64;
+    let (d, s) = {
+        let _pg = super::caching_allocator::PoolGuard::new(
+            super::caching_allocator::AllocPool::Persistent,
+        );
+        let _sg = super::caching_allocator::SurfaceGuard::new(
+            super::caching_allocator::SurfaceTag::Weights,
+        );
+        (
+            super::inner::alloc_managed(data_bytes) as u64,
+            super::inner::alloc_managed(scale_bytes) as u64,
+        )
+    };
     if d == 0 || s == 0 {
         for p in [d, s].into_iter().filter(|&p| p != 0) {
             super::inner::free_managed(p as *mut std::ffi::c_void);
@@ -712,8 +1197,18 @@ pub(crate) fn acquire_nvfp4(
         Probe::Ready(a) => return Some(a),
         Probe::NeedsImage => {}
     }
-    let d = super::inner::alloc_managed(data_bytes) as u64;
-    let s = super::inner::alloc_managed(scale_bytes) as u64;
+    let (d, s) = {
+        let _pg = super::caching_allocator::PoolGuard::new(
+            super::caching_allocator::AllocPool::Persistent,
+        );
+        let _sg = super::caching_allocator::SurfaceGuard::new(
+            super::caching_allocator::SurfaceTag::Weights,
+        );
+        (
+            super::inner::alloc_managed(data_bytes) as u64,
+            super::inner::alloc_managed(scale_bytes) as u64,
+        )
+    };
     if d == 0 || s == 0 {
         for p in [d, s].into_iter().filter(|&p| p != 0) {
             super::inner::free_managed(p as *mut std::ffi::c_void);
@@ -754,4 +1249,18 @@ pub(crate) fn set_nvfp4_global_scale(data: u64, orient: MxOrient, global_scale: 
             e.nvfp4[o].global_scale = global_scale;
         }
     });
+}
+
+/// Release every cached weight image buffer on the active CUDA device.
+/// Called during `nsl_cuda_shutdown()` before the allocator tears down.
+pub(crate) fn clear_all() {
+    if !super::context::initialized() {
+        return;
+    }
+    clear_transient();
+    ACTIVE.store(false, Ordering::Release);
+    let drained = with_images(std::mem::take);
+    for (_, entry) in drained {
+        free_buffers(&entry);
+    }
 }

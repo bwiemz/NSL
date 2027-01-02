@@ -10,8 +10,10 @@
 //! surviving layer at the same shape can be written. Any other plan is
 //! refused; the search has a uniform mode for this.
 
+use nsl_ast::arena::AstArena;
 use nsl_ast::decl::ModelMember;
-use nsl_ast::expr::{Arg, Expr, ExprKind};
+use nsl_ast::expr::{Arg, ExprKind};
+use nsl_ast::ExprId;
 use nsl_ast::stmt::StmtKind;
 use nsl_ast::{Module, Symbol};
 
@@ -149,25 +151,27 @@ pub fn derive_uniform_pruned_spec(
 /// `block_init`.
 fn edit_for_layer_count(
     source: &str,
+    arena: &AstArena,
     top_md: &nsl_ast::decl::ModelDef,
-    block_init: &Expr,
+    block_init: ExprId,
     baseline_layers: u32,
     new_layers: u32,
 ) -> Result<(usize, usize, String), CepEmitError> {
     let mismatch = |detail: String| CepEmitError::SpecMismatch { detail };
-    let type_ann = top_md
-        .members
+    let type_ann = arena
+        .model_members(top_md.members)
         .iter()
         .find_map(|m| match m {
             ModelMember::LayerDecl { type_ann, init: Some(init), .. }
-                if std::ptr::eq(init, block_init) =>
+                if *init == block_init =>
             {
-                Some(type_ann)
+                Some(*type_ann)
             }
             _ => None,
         })
         .ok_or_else(|| mismatch("the block array field was not found".to_string()))?;
-    let (start, end) = (type_ann.span.start.0 as usize, type_ann.span.end.0 as usize);
+    let type_span = arena.type_span(type_ann);
+    let (start, end) = (type_span.start.0 as usize, type_span.end.0 as usize);
     let text = source
         .get(start..end)
         .ok_or_else(|| mismatch(format!("type span [{start}, {end}) is outside the source")))?;
@@ -190,30 +194,33 @@ fn edit_for_layer_count(
 /// Find the block model's positional parameter index whose declared NAME matches `param_name`.
 /// Returns None if absent. Robust to constructor parameter reordering across NSL versions.
 fn block_param_index(
+    arena: &AstArena,
     block_def: &nsl_ast::decl::ModelDef,
     resolve: Resolve,
     param_name: &str,
 ) -> Option<usize> {
-    block_def
-        .params
+    arena
+        .params(block_def.params)
         .iter()
         .position(|p| resolve(p.name) == param_name)
 }
 
 /// Locate the top-level `const NAME = <IntLiteral>` initializer expr by name. Returns None
 /// when no matching const decl exists or the initializer isn't a plain int literal.
-fn find_int_const_init<'a>(
-    module: &'a Module,
+fn find_int_const_init(
+    module: &Module,
     resolve: Resolve,
     name: &str,
-) -> Option<&'a Expr> {
-    for stmt in &module.stmts {
-        if let StmtKind::VarDecl { is_const: true, pattern, value: Some(init), .. } = &stmt.kind
-            && let nsl_ast::pattern::PatternKind::Ident(sym) = &pattern.kind
+) -> Option<ExprId> {
+    let arena = &module.arena;
+    for &stmt_id in arena.stmts(module.stmts) {
+        if let StmtKind::VarDecl { is_const: true, pattern, value: Some(init), .. } =
+            arena.stmt_kind(stmt_id)
+            && let nsl_ast::pattern::PatternKind::Ident(sym) = arena.pattern_kind(*pattern)
             && resolve(*sym) == name
         {
-            if matches!(init.kind, ExprKind::IntLiteral(_)) {
-                return Some(init);
+            if matches!(arena.expr_kind(*init), ExprKind::IntLiteral(_)) {
+                return Some(*init);
             }
             return None;
         }
@@ -228,11 +235,12 @@ fn edit_for_arg(
     module: &Module,
     resolve: Resolve,
     dim: &'static str,
-    arg: &Expr,
+    arg: ExprId,
     expected_baseline: u32,
     new_val: u32,
 ) -> Result<(usize, usize, String), CepEmitError> {
-    match &arg.kind {
+    let arena = &module.arena;
+    match arena.expr_kind(arg) {
         ExprKind::IntLiteral(n) => {
             if *n as u32 != expected_baseline {
                 return Err(CepEmitError::SpecMismatch {
@@ -241,7 +249,8 @@ fn edit_for_arg(
                     ),
                 });
             }
-            Ok((arg.span.start.0 as usize, arg.span.end.0 as usize, new_val.to_string()))
+            let span = arena.expr_span(arg);
+            Ok((span.start.0 as usize, span.end.0 as usize, new_val.to_string()))
         }
         ExprKind::Ident(sym) => {
             let name = resolve(*sym);
@@ -251,15 +260,16 @@ fn edit_for_arg(
                     detail: format!("ident '{name}' is not a top-level `const NAME = <int literal>`"),
                 },
             )?;
-            if let ExprKind::IntLiteral(n) = init.kind {
-                if n as u32 != expected_baseline {
+            if let ExprKind::IntLiteral(n) = arena.expr_kind(init) {
+                if *n as u32 != expected_baseline {
                     return Err(CepEmitError::SpecMismatch {
                         detail: format!(
                             "const '{name}' = {n}, but baseline.{dim} = {expected_baseline}"
                         ),
                     });
                 }
-                Ok((init.span.start.0 as usize, init.span.end.0 as usize, new_val.to_string()))
+                let span = arena.expr_span(init);
+                Ok((span.start.0 as usize, span.end.0 as usize, new_val.to_string()))
             } else {
                 Err(CepEmitError::UnrewritableExpr {
                     dim,
@@ -284,6 +294,7 @@ pub fn apply_prune_delta_to_source(
     baseline: &ModelSpec,
     delta: &PruneDelta,
 ) -> Result<String, CepEmitError> {
+    let arena = &module.arena;
     let pruned = derive_uniform_pruned_spec(baseline, delta)?;
 
     // Locate the top model + its block ctor call site (reuse cep_extract).
@@ -293,21 +304,25 @@ pub fn apply_prune_delta_to_source(
         })?;
 
     // The block model definition (for parameter-name lookup).
-    let block_def = module.stmts.iter().find_map(|s| match &s.kind {
-        StmtKind::ModelDef(md) if resolve(md.name) == block_type => Some(md),
-        StmtKind::Decorated { stmt, .. } => match &stmt.kind {
+    let block_def = arena
+        .stmts(module.stmts)
+        .iter()
+        .find_map(|&s| match arena.stmt_kind(s) {
             StmtKind::ModelDef(md) if resolve(md.name) == block_type => Some(md),
+            StmtKind::Decorated { stmt, .. } => match arena.stmt_kind(*stmt) {
+                StmtKind::ModelDef(md) if resolve(md.name) == block_type => Some(md),
+                _ => None,
+            },
             _ => None,
-        },
-        _ => None,
-    }).ok_or(CepEmitError::SpecMismatch {
-        detail: format!("block model '{block_type}' not found"),
-    })?;
+        })
+        .ok_or(CepEmitError::SpecMismatch {
+            detail: format!("block model '{block_type}' not found"),
+        })?;
 
     // Positional args at the block ctor call site.
-    let block_args: &[Arg] = match &block_init.kind {
-        ExprKind::Call { callee, args } => match &callee.kind {
-            ExprKind::Ident(_) => args.as_slice(),
+    let block_args: &[Arg] = match arena.expr_kind(block_init) {
+        ExprKind::Call { callee, args } => match arena.expr_kind(*callee) {
+            ExprKind::Ident(_) => arena.args(*args),
             _ => return Err(CepEmitError::SpecMismatch {
                 detail: "block initializer is not a simple identifier call".to_string(),
             }),
@@ -336,7 +351,7 @@ pub fn apply_prune_delta_to_source(
     ] {
         let changed = baseline_val != new_val;
         let arg: Option<&Arg> =
-            block_param_index(block_def, resolve, dim).and_then(|idx| block_args.get(idx));
+            block_param_index(arena, block_def, resolve, dim).and_then(|idx| block_args.get(idx));
         let Some(arg) = arg else {
             // `n_layers` is optional; the others are needed only to change them.
             if changed && dim != "n_layers" {
@@ -345,10 +360,10 @@ pub fn apply_prune_delta_to_source(
             continue;
         };
         if changed {
-            edits.push(edit_for_arg(module, resolve, dim, &arg.value, baseline_val, new_val)?);
-        } else if matches!(arg.value.kind, ExprKind::Ident(_))
+            edits.push(edit_for_arg(module, resolve, dim, arg.value, baseline_val, new_val)?);
+        } else if matches!(arena.expr_kind(arg.value), ExprKind::Ident(_))
             && let Ok((start, end, _)) =
-                edit_for_arg(module, resolve, dim, &arg.value, baseline_val, new_val)
+                edit_for_arg(module, resolve, dim, arg.value, baseline_val, new_val)
             && let Some(original) = source.get(start..end)
         {
             // Keeps its text; present only so a clash is seen below.
@@ -360,6 +375,7 @@ pub fn apply_prune_delta_to_source(
     if pruned.n_layers != baseline.n_layers {
         edits.push(edit_for_layer_count(
             source,
+            arena,
             top_md,
             block_init,
             baseline.n_layers,

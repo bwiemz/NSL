@@ -505,11 +505,10 @@ mod tests {
     fn end_to_end_with_analyzer() {
         // Build a blob with a Wq that has one high-norm head, then run
         // the Stage-3 analyzer through the trait object.
-        use crate::wengert::{PrimalOp, WengertList, WengertOp};
+        use crate::wengert::{PrimalOp, WengertTape, WengertOp};
         use crate::wggo_cost::LayerShape;
         use crate::wggo_graph::build as build_graph;
         use crate::wggo_weight_analysis::{analyze_layers, AnalysisConfig, HeadLayout};
-        use std::collections::HashMap;
 
         // 4 heads, head_dim=4, d_model=16 → Wq shape [16, 16]; boost head 2.
         let mut wq = vec![1.0f32; 16 * 16];
@@ -532,12 +531,7 @@ mod tests {
                 checkpointed: false,
             },
         ];
-        let wl = WengertList {
-            ops,
-            output: 0,
-            var_names: HashMap::new(),
-            var_types: HashMap::new(),
-        };
+        let wl = WengertTape::from_ops(ops, 0);
         let g = build_graph(&wl);
 
         let shape = LayerShape {
