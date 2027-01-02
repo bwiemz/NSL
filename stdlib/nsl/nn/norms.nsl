@@ -3,8 +3,8 @@
 ## Layer normalisation over the last dimension, with a learned scale and
 ## shift. `eps` guards the variance under the square root.
 model LayerNorm(dim: int):
-    weight: Tensor = ones([dim])
-    bias: Tensor = zeros([dim])
+    param weight: Tensor = ones([dim])
+    param bias: Tensor = zeros([dim])
     eps: float = 0.00001
 
     fn forward(self, x: Tensor) -> Tensor:
@@ -13,7 +13,7 @@ model LayerNorm(dim: int):
 ## Root-mean-square normalisation: LayerNorm without the mean
 ## subtraction or the bias. Cheaper, and what modern LLMs use.
 model RMSNorm(dim: int):
-    weight: Tensor = ones([dim])
+    param weight: Tensor = ones([dim])
     eps: float = 0.00001
 
     fn forward(self, x: Tensor) -> Tensor:

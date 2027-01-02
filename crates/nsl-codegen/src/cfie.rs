@@ -494,7 +494,7 @@ pub fn run(input: CfieInput) -> CfiePlan {
     } else {
         // CFIE's product is launch collapse; the rewrite count is the
         // number of per-token launches the plan removes from the nominal
-        // unfused pipeline (CFIE never sees a WengertList, which is why
+        // unfused pipeline (CFIE never sees a WengertTape, which is why
         // the registry files it as OutOfBand).
         let planned = persistent.persistent_launches_per_layer * n_layers
             + if sampling.is_fused() { 1 } else { UNFUSED_SAMPLING_LAUNCHES };

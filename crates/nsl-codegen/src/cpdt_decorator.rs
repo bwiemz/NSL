@@ -76,21 +76,23 @@ fn build_cluster(cfg: &CpdtConfig, base: &Option<ClusterSpec>) -> Option<Cluster
 /// Walk top-level statements looking for a `@cpdt(...)` decorator on a `train`
 /// block. Returns the first one found (Phase 1 already enforces at-most-one).
 fn find_cpdt_on_train(ast: &Module, interner: &Interner) -> Option<(nsl_ast::decl::Decorator, Span)> {
-    for stmt in &ast.stmts {
-        let StmtKind::Decorated { decorators, stmt: inner } = &stmt.kind else {
+    let arena = &ast.arena;
+    for &stmt_id in arena.stmts(ast.stmts) {
+        let StmtKind::Decorated { decorators, stmt: inner } = arena.stmt_kind(stmt_id) else {
             continue;
         };
         // The decorator only applies if it wraps a TrainBlock (paper §6.1).
-        let StmtKind::TrainBlock(_) = &inner.kind else {
+        let StmtKind::TrainBlock(_) = arena.stmt_kind(*inner) else {
             continue;
         };
-        for deco in decorators {
-            if deco.name.is_empty() {
+        for deco in arena.decorators(*decorators) {
+            let names = arena.symbols(deco.name);
+            if names.is_empty() {
                 continue;
             }
-            let name = interner.resolve(deco.name[0].0).unwrap_or("");
+            let name = interner.resolve(names[0].0).unwrap_or("");
             if name == "cpdt" {
-                return Some((deco.clone(), deco.span));
+                return Some((*deco, deco.span));
             }
         }
     }
@@ -111,7 +113,7 @@ pub fn apply_cpdt_decorator_from_ast(
         interner.resolve(s.0).unwrap_or("").to_string()
     };
     let mut diagnostics = Vec::new();
-    let cfg = validate_cpdt_decorator(&deco, &resolve, &mut diagnostics);
+    let cfg = validate_cpdt_decorator(&ast.arena, &deco, &resolve, &mut diagnostics);
     if !diagnostics.is_empty() {
         // nsl-semantic already surfaced these diagnostics during type-check;
         // leave the compiler state untouched rather than apply a half-parsed config.

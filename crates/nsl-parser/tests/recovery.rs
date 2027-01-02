@@ -7,14 +7,15 @@
 use std::path::Path;
 
 use nsl_ast::pattern::PatternKind;
-use nsl_ast::stmt::{Stmt, StmtKind};
+use nsl_ast::stmt::StmtKind;
+use nsl_ast::{Module, StmtId};
 use nsl_errors::{Diagnostic, FileId, Level};
 use nsl_lexer::Interner;
 
 struct Parsed {
     lex_diags: Vec<Diagnostic>,
     parse_diags: Vec<Diagnostic>,
-    stmts: Vec<Stmt>,
+    module: Module,
     interner: Interner,
     source: String,
 }
@@ -32,7 +33,7 @@ fn parse_fixture(name: &str) -> Parsed {
     Parsed {
         lex_diags,
         parse_diags: result.diagnostics,
-        stmts: result.module.stmts,
+        module: result.module,
         interner,
         source,
     }
@@ -55,13 +56,13 @@ impl Parsed {
 
     /// The bound name of a `let` statement, or a description of what the
     /// statement is instead.
-    fn let_name(&self, stmt: &Stmt) -> String {
-        match &stmt.kind {
-            StmtKind::VarDecl { pattern, .. } => match &pattern.kind {
+    fn let_name(&self, stmt: StmtId) -> String {
+        match *self.module.arena.stmt_kind(stmt) {
+            StmtKind::VarDecl { pattern, .. } => match *self.module.arena.pattern_kind(pattern) {
                 PatternKind::Ident(sym) => self.interner.resolve(sym.0).unwrap().to_string(),
                 other => format!("<let with {other:?} pattern>"),
             },
-            other => format!("<{}>", stmt_kind_name(other)),
+            other => format!("<{}>", stmt_kind_name(&other)),
         }
     }
 }
@@ -95,7 +96,7 @@ fn three_independent_errors_are_all_reported_and_neighbours_survive() {
     // Every top-level statement is still there, in order: the erroring
     // lines become a truncated `let b`, an `if` whose body is attached,
     // and an ordinary `let e` — none of them swallow a neighbour.
-    let names: Vec<String> = p.stmts.iter().map(|s| p.let_name(s)).collect();
+    let names: Vec<String> = p.module.stmts().iter().map(|&s| p.let_name(s)).collect();
     assert_eq!(
         names,
         vec![
@@ -109,7 +110,7 @@ fn three_independent_errors_are_all_reported_and_neighbours_survive() {
         ]
     );
 
-    let StmtKind::If { then_block, .. } = &p.stmts[3].kind else {
+    let StmtKind::If { then_block, .. } = *p.module.arena.stmt_kind(p.module.stmts()[3]) else {
         unreachable!()
     };
     assert_eq!(
@@ -140,7 +141,7 @@ fn lexer_errors_become_error_tokens_and_the_parser_carries_on() {
     let parse_lines: Vec<usize> = p.parse_diags.iter().map(|d| p.line_of(d)).collect();
     assert_eq!(parse_lines, vec![4, 5, 6]);
 
-    let names: Vec<String> = p.stmts.iter().map(|s| p.let_name(s)).collect();
+    let names: Vec<String> = p.module.stmts().iter().map(|&s| p.let_name(s)).collect();
     assert_eq!(names.first().map(String::as_str), Some("a"));
     assert_eq!(
         names.last().map(String::as_str),
@@ -157,7 +158,7 @@ fn lexer_errors_become_error_tokens_and_the_parser_carries_on() {
 #[test]
 fn unclosed_paren_and_trailing_operator_swallow_the_next_statement_today() {
     let p = parse_fixture("err_cascades.nsl");
-    let names: Vec<String> = p.stmts.iter().map(|s| p.let_name(s)).collect();
+    let names: Vec<String> = p.module.stmts().iter().map(|&s| p.let_name(s)).collect();
     assert!(names.contains(&"a".to_string()));
     assert!(names.contains(&"b".to_string()));
     assert!(

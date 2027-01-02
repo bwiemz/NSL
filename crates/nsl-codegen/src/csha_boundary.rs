@@ -22,7 +22,7 @@ use std::collections::HashMap;
 
 use serde::Serialize;
 
-use crate::wengert::{PrimalOp, VarId, WengertList};
+use crate::wengert::{PrimalOp, VarId, WengertTape};
 
 /// Which projection this chain belongs to.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize)]
@@ -123,23 +123,18 @@ impl BoundaryScan {
 ///
 /// The scan is O(N) in the number of ops: for each `Matmul` we check its
 /// inputs and consumers.
-pub fn scan(list: &WengertList) -> BoundaryScan {
-    // Build `producer[v] = op_index_that_produced_v`.
-    let mut producer: HashMap<VarId, u32> = HashMap::with_capacity(list.ops.len());
-    for (idx, op) in list.ops.iter().enumerate() {
-        producer.insert(op.result, idx as u32);
-    }
+pub fn scan(list: &WengertTape) -> BoundaryScan {
     // Build `consumers[v] = [op_index, ...]`.
     let mut consumers: HashMap<VarId, Vec<u32>> = HashMap::new();
-    for (idx, op) in list.ops.iter().enumerate() {
-        for &inp in &op.inputs {
+    for (idx, op) in list.iter().enumerate() {
+        for &inp in op.inputs {
             consumers.entry(inp).or_default().push(idx as u32);
         }
     }
 
     let mut chains = Vec::new();
 
-    for (mm_idx, mm_op) in list.ops.iter().enumerate() {
+    for (mm_idx, mm_op) in list.iter().enumerate() {
         if !matches!(mm_op.op, PrimalOp::Matmul) {
             continue;
         }
@@ -161,11 +156,11 @@ pub fn scan(list: &WengertList) -> BoundaryScan {
         };
 
         // Verify the "norm" input is actually an RMSNorm op output.
-        let norm_op_idx = match producer.get(&norm_var) {
-            Some(&i) => i,
+        let norm_op_idx = match list.find_producer_idx(norm_var) {
+            Some(i) => i as u32,
             None => continue,
         };
-        if !matches!(list.ops[norm_op_idx as usize].op, PrimalOp::RMSNorm { .. }) {
+        if !matches!(list.ops[norm_op_idx as usize], PrimalOp::RMSNorm { .. }) {
             continue;
         }
 
@@ -174,7 +169,7 @@ pub fn scan(list: &WengertList) -> BoundaryScan {
             .get(&mm_op.result)
             .and_then(|cs| {
                 cs.iter()
-                    .find(|&&c| matches!(list.ops[c as usize].op, PrimalOp::RoPE { .. }))
+                    .find(|&&c| matches!(list.ops[c as usize], PrimalOp::RoPE { .. }))
                     .copied()
             });
 
@@ -200,14 +195,14 @@ pub fn scan(list: &WengertList) -> BoundaryScan {
         // else through the matmul output. V always feeds SDPA through the
         // matmul output directly.
         let chain_output_var = match rope_op_idx {
-            Some(ri) => list.ops[ri as usize].result,
+            Some(ri) => list.results[ri as usize],
             None => mm_op.result,
         };
         let sdpa_op_idx = consumers.get(&chain_output_var).and_then(|cs| {
             cs.iter()
                 .find(|&&c| {
                     matches!(
-                        list.ops[c as usize].op,
+                        list.ops[c as usize],
                         PrimalOp::ScaledDotProductAttention { .. }
                     )
                 })
@@ -239,7 +234,7 @@ pub fn scan(list: &WengertList) -> BoundaryScan {
 /// other_input_var_id).  Returns `None` if exactly one side isn't a
 /// `Param(...)` op.
 fn classify_matmul_inputs(
-    list: &WengertList,
+    list: &WengertTape,
     lhs: VarId,
     rhs: VarId,
 ) -> Option<(String, VarId)> {
@@ -253,14 +248,11 @@ fn classify_matmul_inputs(
 }
 
 /// If `v` is produced by a `Param(name)` op, return the name.
-fn param_name_of(list: &WengertList, v: VarId) -> Option<String> {
-    list.ops
-        .iter()
-        .find(|op| op.result == v)
-        .and_then(|op| match &op.op {
-            PrimalOp::Param(n) => Some(n.clone()),
-            _ => None,
-        })
+fn param_name_of(list: &WengertTape, v: VarId) -> Option<String> {
+    list.find_producer(v).and_then(|op| match op.op {
+        PrimalOp::Param(n) => Some(n.clone()),
+        _ => None,
+    })
 }
 
 // ---------------------------------------------------------------------------
@@ -271,7 +263,6 @@ fn param_name_of(list: &WengertList, v: VarId) -> Option<String> {
 mod tests {
     use super::*;
     use crate::wengert::{PrimalOp, WengertOp};
-    use std::collections::HashMap;
 
     fn op(id: u32, result: u32, o: PrimalOp, inputs: Vec<u32>) -> WengertOp {
         WengertOp {
@@ -286,7 +277,7 @@ mod tests {
 
     /// Build a tiny two-layer Wengert list that contains a full
     /// norm → Wq+rope, norm → Wk+rope, norm → Wv chain on block 0.
-    fn one_block_attention() -> WengertList {
+    fn one_block_attention() -> WengertTape {
         let ops = vec![
             op(0, 0, PrimalOp::Input("x".into()), vec![]),
             op(1, 1, PrimalOp::RMSNorm { eps: crate::wengert::NormEps::Const(1e-5) }, vec![0]),
@@ -299,12 +290,7 @@ mod tests {
             op(8, 8, PrimalOp::Param("blocks.0.attn.wv".into()), vec![]),
             op(9, 9, PrimalOp::Matmul, vec![1, 8]),
         ];
-        WengertList {
-            ops,
-            output: 9,
-            var_names: HashMap::new(),
-            var_types: HashMap::new(),
-        }
+        WengertTape::from_ops(ops, 9)
     }
 
     #[test]
@@ -350,12 +336,7 @@ mod tests {
             op(1, 1, PrimalOp::Param("blocks.0.attn.wq".into()), vec![]),
             op(2, 2, PrimalOp::Matmul, vec![0, 1]), // NOT fed by RMSNorm
         ];
-        let w = WengertList {
-            ops,
-            output: 2,
-            var_names: HashMap::new(),
-            var_types: HashMap::new(),
-        };
+        let w = WengertTape::from_ops(ops, 2);
         let s = scan(&w);
         assert_eq!(s.num_chains(), 0);
     }
@@ -389,12 +370,7 @@ mod tests {
             let q = push(PrimalOp::Matmul, vec![n, wq], &mut ops, &mut next);
             let _ = push(PrimalOp::RoPE { dim: 64 }, vec![q], &mut ops, &mut next);
         }
-        let w = WengertList {
-            ops,
-            output: next - 1,
-            var_names: HashMap::new(),
-            var_types: HashMap::new(),
-        };
+        let w = WengertTape::from_ops(ops, next - 1);
         let s = scan(&w);
         let by = s.by_layer();
         assert_eq!(by.len(), 2);
@@ -419,12 +395,7 @@ mod tests {
             op(1, 1, PrimalOp::Param("blocks.0.ffn.w1".into()), vec![]),
             op(2, 2, PrimalOp::Matmul, vec![0, 1]), // FFN matmul, no norm
         ];
-        let w = WengertList {
-            ops,
-            output: 2,
-            var_names: HashMap::new(),
-            var_types: HashMap::new(),
-        };
+        let w = WengertTape::from_ops(ops, 2);
         let s = scan(&w);
         assert_eq!(s.num_chains(), 0);
     }

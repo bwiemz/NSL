@@ -299,7 +299,7 @@ fn escape_html(s: &str) -> String {
     out
 }
 
-#[cfg(test)]
+#[cfg(all(test, feature = "experimental-all"))]
 mod tests {
     use super::*;
     use clap::CommandFactory;
@@ -310,7 +310,6 @@ mod tests {
             .canonicalize()
             .expect("workspace root")
     }
-
     #[test]
     fn wiki_page_is_the_command_tree_rendering() {
         let page = workspace_root().join("docs/wiki/CLI-Reference.md");

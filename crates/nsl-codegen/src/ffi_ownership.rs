@@ -147,6 +147,7 @@ fn build_table() -> HashMap<&'static str, FfiOwnershipKind> {
     m.insert("nsl_tensor_rope_backward_dt", OwnedNewResult);
     m.insert("nsl_tensor_cumsum", OwnedNewResult);
     m.insert("nsl_tensor_unsqueeze", OwnedNewResult);
+    m.insert("nsl_tensor_squeeze", OwnedNewResult);
     m.insert("nsl_tensor_causal_mask", OwnedNewResult);
     m.insert("nsl_tensor_rmsnorm", OwnedNewResult);
     m.insert("nsl_tensor_dropout", OwnedNewResult);

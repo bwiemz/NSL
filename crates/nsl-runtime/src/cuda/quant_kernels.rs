@@ -9,6 +9,7 @@ use std::ffi::{CString, c_void};
 
 use cudarc::driver::sys as cu;
 use nsl_kir::kernels::fake_quant::{self, FAKE_QUANT_THREADS, FakeQuantKernelMode};
+#[cfg(feature = "experimental-cfie")]
 use nsl_kir::kernels::kv_cache::{self, KV_ATTN_THREADS, KV_WRITE_THREADS, KvKernelDtype};
 use nsl_kir::kernels::quant_gemm::{
     self, PackDtype, QUANT_GEMV_THREADS, gemm_w4a16_name, gemv_fp8_name, gemv_w4a16_name,
@@ -29,14 +30,17 @@ struct LoadedKernel {
 unsafe impl Send for LoadedKernel {}
 
 #[derive(Default)]
-struct QuantKirCache(HashMap<&'static str, LoadedKernel>);
+struct QuantKirCache {
+    funcs: HashMap<&'static str, LoadedKernel>,
+    names: HashMap<usize, &'static str>,
+}
 
 pub(crate) fn get_or_load(
     name: &'static str,
     ptx_src: impl FnOnce() -> String,
 ) -> Option<cu::CUfunction> {
     super::context::current().with_cache(|cache: &mut QuantKirCache| {
-        if let Some(k) = cache.0.get(name) {
+        if let Some(k) = cache.funcs.get(name) {
             return Some(k.func);
         }
         let ptx = ptx_src();
@@ -57,7 +61,8 @@ pub(crate) fn get_or_load(
                 return None;
             }
         }
-        cache.0.insert(name, LoadedKernel { _module: module, func });
+        cache.names.insert(func as usize, name);
+        cache.funcs.insert(name, LoadedKernel { _module: module, func });
         Some(func)
     })
 }
@@ -69,15 +74,38 @@ pub(crate) fn launch_2d(
     block_x: u32,
     args: &mut [*mut c_void],
 ) -> bool {
+    launch_2d_block(func, grid_x, grid_y, block_x, 1, args)
+}
+
+pub(crate) fn launch_2d_block(
+    func: cu::CUfunction,
+    grid_x: u32,
+    grid_y: u32,
+    block_x: u32,
+    block_y: u32,
+    args: &mut [*mut c_void],
+) -> bool {
     let stream = super::inner::current_stream() as cu::CUstream;
+    let gx = grid_x.max(1);
+    let gy = grid_y.max(1);
+    let profiler_events = if crate::kernel_profiler::kernel_profiler_enabled() {
+        crate::kernel_profiler::kernel_profiler_pop_events()
+    } else {
+        None
+    };
+    if let Some((start, _, _)) = &profiler_events {
+        unsafe {
+            cu::cuEventRecord(*start as cu::CUevent, stream);
+        }
+    }
     let st = unsafe {
         cu::cuLaunchKernel(
             func,
-            grid_x.max(1),
-            grid_y.max(1),
+            gx,
+            gy,
             1,
             block_x,
-            1,
+            block_y,
             1,
             0,
             stream,
@@ -85,6 +113,19 @@ pub(crate) fn launch_2d(
             std::ptr::null_mut(),
         )
     };
+    if let Some((_, stop, _)) = &profiler_events {
+        unsafe {
+            cu::cuEventRecord(*stop as cu::CUevent, stream);
+        }
+        let name = super::context::current()
+            .with_cache(|c: &mut QuantKirCache| c.names.get(&(func as usize)).copied())
+            .unwrap_or("nsl_quant_kir");
+        crate::kernel_profiler::kernel_profiler_push_trace(
+            name,
+            [gx, gy, 1],
+            [block_x, block_y, 1],
+        );
+    }
     st == cu::cudaError_enum::CUDA_SUCCESS
 }
 
@@ -310,6 +351,7 @@ pub(crate) fn try_gpu_fake_quant_backward(
 }
 
 /// On-device post-RoPE KV writer (`nsl_kv_rope_write_{fp16,fp8_e4m3,int8}`).
+#[cfg(feature = "experimental-cfie")]
 #[allow(clippy::too_many_arguments)]
 pub fn launch_kv_rope_write(
     dtype: KvKernelDtype,
@@ -356,6 +398,7 @@ pub fn launch_kv_rope_write(
 }
 
 /// On-device GQA paged decode attention (`nsl_paged_decode_attn_{fp16,fp8_e4m3,int8}`).
+#[cfg(feature = "experimental-cfie")]
 #[allow(clippy::too_many_arguments)]
 pub fn launch_paged_decode_attn(
     dtype: KvKernelDtype,

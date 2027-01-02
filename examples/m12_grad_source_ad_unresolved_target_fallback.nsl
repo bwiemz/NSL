@@ -3,7 +3,7 @@
 # valid but absent from the extracted forward graph.
 
 model Tiny:
-    w: Tensor = ones([3])
+    param w: Tensor = ones([3])
 
 let m = Tiny()
 let x = ones([3])

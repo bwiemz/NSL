@@ -569,6 +569,49 @@ mod imp {
                 Some(Mode::Capturing)
             )
         }
+
+        /// Destroy all captured graphs, launch-fence events, and pinned
+        /// staging buffers held by this `(thread, device)` slot. Called by
+        /// `nsl_cuda_shutdown()` while the CUDA context is still live.
+        pub(crate) fn clear(&self) {
+            if let Some(act) = self.active.borrow_mut().take() {
+                if matches!(act.mode, Mode::Capturing) {
+                    let mut graph: CUgraph = std::ptr::null_mut();
+                    unsafe {
+                        let _ = cuStreamEndCapture(
+                            crate::cuda::inner::current_stream(),
+                            &mut graph,
+                        );
+                        if !graph.is_null() {
+                            let _ = cuGraphDestroy(graph);
+                        }
+                    }
+                }
+                if act.exec != 0 {
+                    unsafe { cuGraphExecDestroy(act.exec as CUgraphExec) };
+                }
+                if act.launch_event != 0 {
+                    destroy_launch_event(act.launch_event);
+                }
+            }
+            let drained = std::mem::take(&mut *self.regions.borrow_mut());
+            for (_, st) in drained {
+                if let RegionState::Captured {
+                    exec, launch_event, ..
+                } = st
+                {
+                    if launch_event != 0 {
+                        destroy_launch_event(launch_event);
+                    }
+                    if exec != 0 {
+                        unsafe { cuGraphExecDestroy(exec as CUgraphExec) };
+                    }
+                }
+            }
+            self.occurrence.borrow_mut().clear();
+            self.nested_skip.set(0);
+            self.suppress_depth.set(0);
+        }
     }
 
     /// RAII guard returned by [`suppress_nested_ops`]. While active, nested
@@ -2177,7 +2220,8 @@ mod imp {
     /// `!is_capturing()` so eager RECORD passes tune and cache optimal GEMM
     /// algorithms before stream capture begins.
     pub fn is_capturing() -> bool {
-        enabled() && capture(CaptureState::is_capturing)
+        (enabled() && capture(CaptureState::is_capturing))
+            || crate::cuda::step_graph::is_capturing()
     }
 
     // ------------------------------------------------------------------

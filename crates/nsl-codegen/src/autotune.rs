@@ -493,30 +493,35 @@ pub fn find_best_variant(
 /// tuner would measure a different variant space than compiles select
 /// from.
 pub fn extract_autotune_params(
+    arena: &nsl_ast::AstArena,
     decorators: &[nsl_ast::decl::Decorator],
     interner: &nsl_lexer::Interner,
 ) -> Result<TuningParams, String> {
     use nsl_ast::expr::ExprKind;
     let autotune_deco = decorators
         .iter()
-        .find(|d| d.name.len() == 1 && interner.resolve(d.name[0].0).unwrap_or("") == "autotune")
+        .find(|d| {
+            let name = arena.symbols(d.name);
+            name.len() == 1 && interner.resolve(name[0].0).unwrap_or("") == "autotune"
+        })
         .ok_or_else(|| "@autotune decorator not found".to_string())?;
 
     let mut params = Vec::new();
-    if let Some(ref args) = autotune_deco.args {
-        for arg in args {
+    if let Some(args) = autotune_deco.args {
+        for arg in arena.args(args) {
             let name = arg
                 .name
                 .as_ref()
                 .and_then(|s| interner.resolve(s.0))
                 .unwrap_or("unnamed")
                 .to_string();
-            let values = match &arg.value.kind {
-                ExprKind::ListLiteral(items) => items
+            let values = match *arena.expr_kind(arg.value) {
+                ExprKind::ListLiteral(items) => arena
+                    .exprs(items)
                     .iter()
-                    .filter_map(|item| {
-                        if let ExprKind::IntLiteral(v) = &item.kind {
-                            Some(*v)
+                    .filter_map(|&item| {
+                        if let ExprKind::IntLiteral(v) = *arena.expr_kind(item) {
+                            Some(v)
                         } else {
                             None
                         }
@@ -676,11 +681,12 @@ pub(crate) fn push_capture(k: CapturedAutotuneKernel) {
 /// Map one kernel AST parameter to a synthesized bench argument (shared by
 /// the capture site so the arg model cannot drift from the kernel DSL).
 pub fn bench_arg_for_param(
+    arena: &nsl_ast::AstArena,
     p: &nsl_ast::decl::Param,
     interner: &nsl_lexer::Interner,
 ) -> BenchArg {
     use nsl_ast::types::TypeExprKind;
-    match p.type_ann.as_ref().map(|t| &t.kind) {
+    match p.type_ann.map(|t| *arena.type_kind(t)) {
         Some(TypeExprKind::Tensor { .. }) => BenchArg::TensorF32,
         Some(TypeExprKind::Named(sym)) => match interner.resolve(sym.0).unwrap_or("") {
             "Tensor" => BenchArg::TensorF32,

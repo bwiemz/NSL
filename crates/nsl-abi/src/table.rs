@@ -67,8 +67,10 @@ pub struct FnDecl {
     /// The implementation's path inside `nsl-runtime`, as segments after
     /// `crate`.
     pub path: &'static [&'static str],
-    /// Whether the implementation is behind the runtime's `interop` feature.
+    /// Whether the implementation is behind an `interop-*` runtime feature.
     pub interop: bool,
+    /// Optional runtime Cargo feature gating this symbol's implementation.
+    pub feature: Option<&'static str>,
 }
 
 /// Map a row's scalar spelling to an [`AbiScalar`] value.
@@ -89,12 +91,30 @@ macro_rules! abi_ret {
     ($t:ident) => { ::core::option::Option::Some($crate::abi_scalar!($t)) };
 }
 
-/// `true` when a row carries the `[interop]` flag.
+/// `true` when a row carries an `[interop_*]` flag.
 #[doc(hidden)]
 #[macro_export]
 macro_rules! __abi_is_interop {
     () => { false };
     (interop) => { true };
+    (interop_hub) => { true };
+    (interop_onnx) => { true };
+    ($other:ident) => { false };
+}
+
+/// Optional Cargo feature name for a row's `[feature]` tag.
+#[doc(hidden)]
+#[macro_export]
+macro_rules! __abi_feature_name {
+    () => { ::core::option::Option::None };
+    (interop) => { ::core::option::Option::Some("interop") };
+    (interop_hub) => { ::core::option::Option::Some("interop-hub") };
+    (interop_onnx) => { ::core::option::Option::Some("interop-onnx") };
+    (experimental_wrga) => { ::core::option::Option::Some("experimental-wrga") };
+    (experimental_cfie) => { ::core::option::Option::Some("experimental-cfie") };
+    (experimental_csha) => { ::core::option::Option::Some("experimental-csha") };
+    (experimental_cpdt) => { ::core::option::Option::Some("experimental-cpdt") };
+    (experimental_cpkd) => { ::core::option::Option::Some("experimental-cpkd") };
 }
 
 macro_rules! __decl_runtime_abi {
@@ -108,6 +128,7 @@ macro_rules! __decl_runtime_abi {
                 ret: $crate::abi_ret!($r),
                 path: &[$(stringify!($seg)),+],
                 interop: $crate::__abi_is_interop!($($f)?),
+                feature: $crate::__abi_feature_name!($($f)?),
             },)*
         ];
     };
@@ -164,9 +185,14 @@ macro_rules! for_each_runtime_fn {
             [scalar] nsl_cos(f64) -> f64 = math::nsl_cos;
             [scalar] nsl_float_round_digits(f64, i64) -> f64 = math::nsl_float_round_digits;
             [scalar] nsl_int_round_digits(i64, i64) -> i64 = math::nsl_int_round_digits;
-            // Assert & Exit
+            // Assert & Exit & Error Slot
             [scalar] nsl_assert(i8, i64) -> () = assert::nsl_assert;
             [scalar] nsl_exit(i64) -> () = assert::nsl_exit;
+            [scalar] nsl_error_set(i64, i64, i64) -> () = context::nsl_error_set;
+            [scalar] nsl_error_has() -> i8 = context::nsl_error_has;
+            [scalar] nsl_error_tag() -> i64 = context::nsl_error_tag;
+            [scalar] nsl_error_take() -> i64 = context::nsl_error_take;
+            [scalar] nsl_error_abort_if_uncaught() -> () = context::nsl_error_abort_if_uncaught;
             // Assert functions (M15 test framework)
             [scalar] nsl_assert_eq_int(i64, i64, i64, i64) -> () = assert::nsl_assert_eq_int;
             [scalar] nsl_assert_eq_float(f64, f64, i64, i64) -> () = assert::nsl_assert_eq_float;
@@ -366,6 +392,7 @@ macro_rules! for_each_runtime_fn {
             // Slice & Cat (M15)
             [tensor] nsl_tensor_slice(i64, i64, i64, i64) -> i64 = tensor::shape_ops::nsl_tensor_slice;
             [tensor] nsl_tensor_cat(i64, i64) -> i64 = tensor::shape_ops::nsl_tensor_cat;
+            [tensor] nsl_tensor_squeeze(i64, i64) -> i64 = tensor::shape_ops::nsl_tensor_squeeze;
             // Embedding lookup (M15)
             [tensor] nsl_tensor_embedding_lookup(i64, i64) -> i64 = tensor::nsl_tensor_embedding_lookup;
             // LayerNorm & RMSNorm (M15)
@@ -440,18 +467,18 @@ macro_rules! for_each_runtime_fn {
             // LoRA args: (x_ptr, w_ptr, a_ptr, b_ptr, scale_f64, kernel_handle_i64).
             // The scale is f64 at the FFI boundary because NSL FloatLiteral is f64;
             // the runtime narrows to f32 internally.
-            [abi_tensor] nsl_adapter_fused_lora_matmul(i64, i64, i64, i64, f64, i64) -> i64 = fused_adapter::nsl_adapter_fused_lora_matmul;
+            [abi_tensor] nsl_adapter_fused_lora_matmul(i64, i64, i64, i64, f64, i64) -> i64 = fused_adapter::nsl_adapter_fused_lora_matmul [experimental_wrga];
             // IA³ args: (x_ptr, w_ptr, ia3_scale_ptr, kernel_handle_i64)
-            [abi_tensor] nsl_adapter_fused_ia3_matmul(i64, i64, i64, i64) -> i64 = fused_adapter::nsl_adapter_fused_ia3_matmul;
+            [abi_tensor] nsl_adapter_fused_ia3_matmul(i64, i64, i64, i64) -> i64 = fused_adapter::nsl_adapter_fused_ia3_matmul [experimental_wrga];
             // B.3.1 GatedLoRA args: (x_ptr, w_ptr, a_ptr, b_ptr, scale_f64, gate_ptr, kernel_handle_i64).
             // Body is a stub returning the base matmul (x @ W) until Task 5.0.c registers the real
             // fused PTX kernel.  The FFI declaration is needed here so compile_call resolves the
             // callee symbol and falls through to compile_traced_call rather than compile_indirect_call.
-            [abi_tensor] nsl_adapter_fused_gatedlora_matmul(i64, i64, i64, i64, f64, i64, i64) -> i64 = fused_adapter::nsl_adapter_fused_gatedlora_matmul;
+            [abi_tensor] nsl_adapter_fused_gatedlora_matmul(i64, i64, i64, i64, f64, i64, i64) -> i64 = fused_adapter::nsl_adapter_fused_gatedlora_matmul [experimental_wrga];
             // WRGA B.3 Task 5.6: fused-PTX runtime registry registration.
             // Args: (handle_i64, ptx_ptr_i64, ptx_len_i64, name_ptr_i64, name_len_i64).
             // Called from `main` preamble, one call per unique (m,n,k,rank,sm) key.
-            [abi_tensor] nsl_wrga_register_fused_ptx(i64, i64, i64, i64, i64) -> () = fused_adapter::nsl_wrga_register_fused_ptx;
+            [abi_tensor] nsl_wrga_register_fused_ptx(i64, i64, i64, i64, i64) -> () = fused_adapter::nsl_wrga_register_fused_ptx [experimental_wrga];
             // Fused elementwise operations (M31 fusion lowering)
             [abi_tensor] nsl_fused_elementwise_2(i64, i64, i64, i64) -> i64 = cpu::nsl_fused_elementwise_2;
             [abi_tensor] nsl_fused_elementwise_1(i64, i64, i64) -> i64 = cpu::nsl_fused_elementwise_1;
@@ -885,12 +912,12 @@ macro_rules! for_each_runtime_fn {
             // order BY HAND — there is no compile-time cross-check (see the
             // 16-vs-18-arg Tier-B lesson above nsl_flash_attention_backward).
             // Forward = 20 args; backward = 23 args.
-            [training] nsl_fused_kl_ce_forward(i64, i64, i64, i64, i64, i64, i64, i64, i64, i64, i64, i64, i64, i64, i64, i64, i64, i64, i64, i64) -> i64 = fused_kl_ce::nsl_fused_kl_ce_forward;
-            [training] nsl_fused_kl_ce_backward(i64, i64, i64, i64, i64, i64, i64, i64, i64, i64, i64, i64, i64, i64, i64, i64, i64, i64, i64, i64, i64, i64, i64) -> i64 = fused_kl_ce::nsl_fused_kl_ce_backward;
+            [training] nsl_fused_kl_ce_forward(i64, i64, i64, i64, i64, i64, i64, i64, i64, i64, i64, i64, i64, i64, i64, i64, i64, i64, i64, i64) -> i64 = fused_kl_ce::nsl_fused_kl_ce_forward [experimental_cpkd];
+            [training] nsl_fused_kl_ce_backward(i64, i64, i64, i64, i64, i64, i64, i64, i64, i64, i64, i64, i64, i64, i64, i64, i64, i64, i64, i64, i64, i64, i64) -> i64 = fused_kl_ce::nsl_fused_kl_ce_backward [experimental_cpkd];
             // --- M40b: Backward context for source-to-source AD (handle-based) ---
             // --- M43: Gradient accumulation (ABI-fixed) ---
             // (dst, src, num_elems)
-            [training] nsl_grad_zero(i64, i64) -> i64 = zero::nsl_grad_zero;
+            [training] nsl_grad_zero(i64, i64) -> i64 = optim_step::nsl_grad_zero;
             // (grad_ptr, num_elems)
             // Item 4 (2026-08-25): the resolved train/optimizer/scheduler record,
             // installed at TRAIN-BLOCK entry (per block, not per program — a module
@@ -979,6 +1006,12 @@ macro_rules! for_each_runtime_fn {
             // The same step leaving the accumulators in place for `accum_fresh` to
             // mark: the next window's first writes overwrite them. Same arguments.
             [optimizer] nsl_fase_fused_adamw_step_multi_keep_mp(i64, i64, i64, i64, f64, f64, f64, f64, f64, f64, f64, f64, f64, i64, i64, f64) -> () = fase_step::nsl_fase_fused_adamw_step_multi_keep_mp;
+            // Zero-sync device grad-clip + device-control-block multi-tensor AdamW.
+            [optimizer] nsl_fase_clip_and_adamw_step_multi(i64, i64, i64, i64, f64, f64, f64, f64, f64, f64, f64, f64, f64, i64, i64, f64, i64) -> () = fase_step::nsl_fase_clip_and_adamw_step_multi;
+            // Full-step CUDA Graph capture & 2-slot ping-pong replay.
+            [optimizer] nsl_step_graph_begin(i64, f64, f64, f64) -> i64 = cuda::step_graph::nsl_step_graph_begin;
+            [optimizer] nsl_step_graph_replay_loss() -> i64 = cuda::step_graph::nsl_step_graph_replay_loss;
+            [optimizer] nsl_step_graph_end(i64) -> i64 = cuda::step_graph::nsl_step_graph_end;
             // Fused multi-tensor Lion optimizer step (f32 or bf16 first moment,
             // per-bucket no_decay, optional clip mp_scale and mp zeroing).
             [optimizer] nsl_fase_fused_lion_step_multi(i64, i64, i64, f64, f64, f64, f64, i64, i64, f64, i64) -> () = fase_step::nsl_fase_fused_lion_step_multi;
@@ -1047,7 +1080,7 @@ macro_rules! for_each_runtime_fn {
             // P4 item 18 rung 2: (src_f32, dst_bf16, step, param_idx)
             [optimizer] nsl_muon_state_sr_store(i64, i64, i64, i64) -> () = sr_bf16::nsl_muon_state_sr_store;
             [optimizer] nsl_sr_bf16_step_adamw(i64, i64, i64, i64, f64, f64, f64, f64, f64, f64, f64, f64, f64, i64) -> () = sr_bf16::nsl_sr_bf16_step_adamw;
-            [optimizer] nsl_zero3_reduce_grad_slot(i64, i64) -> i64 = zero::nsl_zero3_reduce_grad_slot;
+            [optimizer] nsl_zero3_reduce_grad_slot(i64, i64) -> i64 = zero::nsl_zero3_reduce_grad_slot [experimental_cpdt];
             // (list, idx)
             // p9: fused per-param FASE-Deferred AdamW step — one launch for the whole
             // m/v/θ update. (theta, m, v, m_partial, lr, β₁, 1-β₁, β₂, 1-β₂, ε, wd,
@@ -1056,83 +1089,83 @@ macro_rules! for_each_runtime_fn {
 
             // ── distributed (was runtime_abi/distributed.rs) ──
             // --- M41: Disaggregated inference ---
-            [distributed] nsl_disagg_init(i64, i64, i64, i64) -> i64 = disaggregated::router::nsl_disagg_init;
-            [distributed] nsl_disagg_get_role() -> i64 = disaggregated::router::nsl_disagg_get_role;
-            [distributed] nsl_disagg_get_rank() -> i64 = disaggregated::router::nsl_disagg_get_rank;
-            [distributed] nsl_disagg_destroy() -> i64 = disaggregated::router::nsl_disagg_destroy;
-            [distributed] nsl_disagg_worker_init(i64, i64, i64) -> i64 = disaggregated::worker::nsl_disagg_worker_init;
-            [distributed] nsl_disagg_worker_destroy() -> i64 = disaggregated::worker::nsl_disagg_worker_destroy;
-            [distributed] nsl_disagg_prefill_loop(i64) -> i64 = disaggregated::worker::nsl_disagg_prefill_loop;
-            [distributed] nsl_disagg_decode_loop(i64) -> i64 = disaggregated::worker::nsl_disagg_decode_loop;
+            [distributed] nsl_disagg_init(i64, i64, i64, i64) -> i64 = disaggregated::router::nsl_disagg_init [experimental_cfie];
+            [distributed] nsl_disagg_get_role() -> i64 = disaggregated::router::nsl_disagg_get_role [experimental_cfie];
+            [distributed] nsl_disagg_get_rank() -> i64 = disaggregated::router::nsl_disagg_get_rank [experimental_cfie];
+            [distributed] nsl_disagg_destroy() -> i64 = disaggregated::router::nsl_disagg_destroy [experimental_cfie];
+            [distributed] nsl_disagg_worker_init(i64, i64, i64) -> i64 = disaggregated::worker::nsl_disagg_worker_init [experimental_cfie];
+            [distributed] nsl_disagg_worker_destroy() -> i64 = disaggregated::worker::nsl_disagg_worker_destroy [experimental_cfie];
+            [distributed] nsl_disagg_prefill_loop(i64) -> i64 = disaggregated::worker::nsl_disagg_prefill_loop [experimental_cfie];
+            [distributed] nsl_disagg_decode_loop(i64) -> i64 = disaggregated::worker::nsl_disagg_decode_loop [experimental_cfie];
             // --- M41b: KV transfer backends ---
-            [distributed] nsl_kv_transfer_init(i64, i64) -> i64 = disaggregated::kv_transfer::nsl_kv_transfer_init;
-            [distributed] nsl_kv_transfer_send(i64, i64, i64, i64, i64) -> i64 = disaggregated::kv_transfer::nsl_kv_transfer_send;
-            [distributed] nsl_kv_transfer_recv(i64, i64, i64, i64) -> i64 = disaggregated::kv_transfer::nsl_kv_transfer_recv;
-            [distributed] nsl_kv_transfer_destroy() -> i64 = disaggregated::kv_transfer::nsl_kv_transfer_destroy;
+            [distributed] nsl_kv_transfer_init(i64, i64) -> i64 = disaggregated::kv_transfer::nsl_kv_transfer_init [experimental_cfie];
+            [distributed] nsl_kv_transfer_send(i64, i64, i64, i64, i64) -> i64 = disaggregated::kv_transfer::nsl_kv_transfer_send [experimental_cfie];
+            [distributed] nsl_kv_transfer_recv(i64, i64, i64, i64) -> i64 = disaggregated::kv_transfer::nsl_kv_transfer_recv [experimental_cfie];
+            [distributed] nsl_kv_transfer_destroy() -> i64 = disaggregated::kv_transfer::nsl_kv_transfer_destroy [experimental_cfie];
             // --- M30: Tensor parallelism ---
-            [distributed] nsl_tp_init() -> i64 = tensor_parallel::ffi::nsl_tp_init;
-            [distributed] nsl_tp_rank() -> i64 = tensor_parallel::ffi::nsl_tp_rank;
-            [distributed] nsl_tp_world_size() -> i64 = tensor_parallel::ffi::nsl_tp_world_size;
-            [distributed] nsl_tp_all_reduce_sum(i64, i64, i64, i64, i64) -> i64 = tensor_parallel::ffi::nsl_tp_all_reduce_sum;
-            [distributed] nsl_tp_all_gather(i64, i64, i64, i64, i64) -> i64 = tensor_parallel::ffi::nsl_tp_all_gather;
-            [distributed] nsl_tp_broadcast(i64, i64, i64, i64, i64) -> i64 = tensor_parallel::ffi::nsl_tp_broadcast;
-            [distributed] nsl_tp_barrier() -> i64 = tensor_parallel::ffi::nsl_tp_barrier;
-            [distributed] nsl_tp_destroy() -> i64 = tensor_parallel::ffi::nsl_tp_destroy;
+            [distributed] nsl_tp_init() -> i64 = tensor_parallel::ffi::nsl_tp_init [experimental_cpdt];
+            [distributed] nsl_tp_rank() -> i64 = tensor_parallel::ffi::nsl_tp_rank [experimental_cpdt];
+            [distributed] nsl_tp_world_size() -> i64 = tensor_parallel::ffi::nsl_tp_world_size [experimental_cpdt];
+            [distributed] nsl_tp_all_reduce_sum(i64, i64, i64, i64, i64) -> i64 = tensor_parallel::ffi::nsl_tp_all_reduce_sum [experimental_cpdt];
+            [distributed] nsl_tp_all_gather(i64, i64, i64, i64, i64) -> i64 = tensor_parallel::ffi::nsl_tp_all_gather [experimental_cpdt];
+            [distributed] nsl_tp_broadcast(i64, i64, i64, i64, i64) -> i64 = tensor_parallel::ffi::nsl_tp_broadcast [experimental_cpdt];
+            [distributed] nsl_tp_barrier() -> i64 = tensor_parallel::ffi::nsl_tp_barrier [experimental_cpdt];
+            [distributed] nsl_tp_destroy() -> i64 = tensor_parallel::ffi::nsl_tp_destroy [experimental_cpdt];
             // --- M43: Pipeline parallelism ---
-            [distributed] nsl_pipeline_init(i64, i64, i64) -> i64 = pipeline::comm::nsl_pipeline_init;
-            [distributed] nsl_pipeline_send(i64, i64, i64, i64) -> i64 = pipeline::comm::nsl_pipeline_send;
-            [distributed] nsl_pipeline_recv(i64, i64, i64, i64, i64, i64) -> i64 = pipeline::comm::nsl_pipeline_recv;
-            [distributed] nsl_pipeline_send_grad(i64, i64, i64, i64) -> i64 = pipeline::comm::nsl_pipeline_send_grad;
-            [distributed] nsl_pipeline_recv_grad(i64, i64, i64, i64, i64, i64) -> i64 = pipeline::comm::nsl_pipeline_recv_grad;
-            [distributed] nsl_pipeline_barrier() -> i64 = pipeline::comm::nsl_pipeline_barrier;
-            [distributed] nsl_pipeline_destroy() -> i64 = pipeline::comm::nsl_pipeline_destroy;
+            [distributed] nsl_pipeline_init(i64, i64, i64) -> i64 = pipeline::comm::nsl_pipeline_init [experimental_cpdt];
+            [distributed] nsl_pipeline_send(i64, i64, i64, i64) -> i64 = pipeline::comm::nsl_pipeline_send [experimental_cpdt];
+            [distributed] nsl_pipeline_recv(i64, i64, i64, i64, i64, i64) -> i64 = pipeline::comm::nsl_pipeline_recv [experimental_cpdt];
+            [distributed] nsl_pipeline_send_grad(i64, i64, i64, i64) -> i64 = pipeline::comm::nsl_pipeline_send_grad [experimental_cpdt];
+            [distributed] nsl_pipeline_recv_grad(i64, i64, i64, i64, i64, i64) -> i64 = pipeline::comm::nsl_pipeline_recv_grad [experimental_cpdt];
+            [distributed] nsl_pipeline_barrier() -> i64 = pipeline::comm::nsl_pipeline_barrier [experimental_cpdt];
+            [distributed] nsl_pipeline_destroy() -> i64 = pipeline::comm::nsl_pipeline_destroy [experimental_cpdt];
             // --- M43: ZeRO optimizer (ABI-fixed: match runtime signatures exactly) ---
-            [distributed] nsl_zero_init(i64, i64) -> i64 = zero::nsl_zero_init;
+            [distributed] nsl_zero_init(i64, i64) -> i64 = zero::nsl_zero_init [experimental_cpdt];
             // (stage, world_size)
             // (num_params)
-            [distributed] nsl_zero_partition_bytes(i64, i64) -> i64 = zero::nsl_zero_partition_bytes;
+            [distributed] nsl_zero_partition_bytes(i64, i64) -> i64 = zero::nsl_zero_partition_bytes [experimental_cpdt];
             // (param_list, num_params)
-            [distributed] nsl_zero_destroy() -> i64 = zero::nsl_zero_destroy;
-            [distributed] nsl_zero_reduce_grads(i64, i64) -> i64 = zero::nsl_zero_reduce_grads;
+            [distributed] nsl_zero_destroy() -> i64 = zero::nsl_zero_destroy [experimental_cpdt];
+            [distributed] nsl_zero_reduce_grads(i64, i64) -> i64 = zero::nsl_zero_reduce_grads [experimental_cpdt];
             // (grad_ptr, num_elems)
-            [distributed] nsl_zero_step() -> i64 = zero::nsl_zero_step;
+            [distributed] nsl_zero_step() -> i64 = zero::nsl_zero_step [experimental_cpdt];
             // ()
             // D3 (ZeRO-1): post-step parameter sync — broadcast each param from
             // its owner rank (idx % world_size) so all ranks hold the full model.
-            [distributed] nsl_zero_sync_params(i64, i64) -> i64 = zero::nsl_zero_sync_params;
+            [distributed] nsl_zero_sync_params(i64, i64) -> i64 = zero::nsl_zero_sync_params [experimental_cpdt];
             // (param_list, num_params)
-            [distributed] nsl_zero_owns_param(i64) -> i64 = zero::nsl_zero_owns_param;
+            [distributed] nsl_zero_owns_param(i64) -> i64 = zero::nsl_zero_owns_param [experimental_cpdt];
             // (param_idx) -> 1 if owned
             // (accum_list, num_params) -> NslList of owned indices; zeroes non-owners'
             // m_partial. Caller frees the list.
-            [distributed] nsl_zero_owned_step_indices(i64, i64) -> i64 = zero::nsl_zero_owned_step_indices;
+            [distributed] nsl_zero_owned_step_indices(i64, i64) -> i64 = zero::nsl_zero_owned_step_indices [experimental_cpdt];
             // P3 ZeRO-3: tensor-granular parameter sharding (items 12-14).
-            [distributed] nsl_zero3_enable() -> i64 = zero::nsl_zero3_enable;
-            [distributed] nsl_zero3_note_param(i64, i64) -> i64 = zero::nsl_zero3_note_param;
+            [distributed] nsl_zero3_enable() -> i64 = zero::nsl_zero3_enable [experimental_cpdt];
+            [distributed] nsl_zero3_note_param(i64, i64) -> i64 = zero::nsl_zero3_note_param [experimental_cpdt];
             // (tensor, idx)
             // Item 11: elementwise 1/ws sharding (--zero-elementwise). Mark is
             // plan-driven and precedes the registration belt (the sr-note pattern);
             // the step runs on EVERY rank over its own slice — scalar order mirrors
             // nsl_fase_fused_adamw_step.
             // (tensor, idx, sr) — `sr` is the plan entry's storage decision (item 16x11)
-            [distributed] nsl_zero3_mark_elementwise(i64, i64, i64) -> i64 = zero::nsl_zero3_mark_elementwise;
+            [distributed] nsl_zero3_mark_elementwise(i64, i64, i64) -> i64 = zero::nsl_zero3_mark_elementwise [experimental_cpdt];
             // Owner-only moments: THIS RANK's slice-sized m/v for an elementwise
             // param. Sized from the carved ElemShard, so it MUST be emitted after
             // the weight-stream register belt (it aborts otherwise). Notes its own
             // element count against `optim_elems`.
-            [distributed] nsl_zero3_alloc_elem_moment(i64, i64) -> i64 = zero::nsl_zero3_alloc_elem_moment;
+            [distributed] nsl_zero3_alloc_elem_moment(i64, i64) -> i64 = zero::nsl_zero3_alloc_elem_moment [experimental_cpdt];
             // (theta, idx)
-            [distributed] nsl_zero3_elem_adamw_step(i64, i64, i64, i64, f64, f64, f64, f64, f64, f64, f64, f64, f64) -> i64 = zero::nsl_zero3_elem_adamw_step;
+            [distributed] nsl_zero3_elem_adamw_step(i64, i64, i64, i64, f64, f64, f64, f64, f64, f64, f64, f64, f64) -> i64 = zero::nsl_zero3_elem_adamw_step [experimental_cpdt];
             // Item 16×11: the composed bf16-sr elementwise step — same scalar order
             // plus the trailing optimizer step the SR counter stream is keyed on.
-            [distributed] nsl_zero3_elem_sr_adamw_step(i64, i64, i64, i64, f64, f64, f64, f64, f64, f64, f64, f64, f64, i64) -> i64 = zero::nsl_zero3_elem_sr_adamw_step;
+            [distributed] nsl_zero3_elem_sr_adamw_step(i64, i64, i64, i64, f64, f64, f64, f64, f64, f64, f64, f64, f64, i64) -> i64 = zero::nsl_zero3_elem_sr_adamw_step [experimental_cpdt];
             // D3 v2: record an owned optimizer-moment allocation's element count so the
             // G3 gate can prove per-rank optimizer state shrank to ~1/world_size.
-            [distributed] nsl_zero_note_optim_alloc(i64) -> i64 = zero::nsl_zero_note_optim_alloc;
+            [distributed] nsl_zero_note_optim_alloc(i64) -> i64 = zero::nsl_zero_note_optim_alloc [experimental_cpdt];
             // (tensor_ptr) -> running elems
             // (tensor_ptr) -> running REPLICA elems; the MomentFill::Full half that
             // nsl_zero_note_optim_alloc deliberately excludes.
-            [distributed] nsl_zero_note_replicated_optim_alloc(i64) -> i64 = zero::nsl_zero_note_replicated_optim_alloc;
+            [distributed] nsl_zero_note_replicated_optim_alloc(i64) -> i64 = zero::nsl_zero_note_replicated_optim_alloc [experimental_cpdt];
             // --- M34: Context parallelism (ring attention) ---
             // Extern signatures REMOVED across two cycles:
             //   * CPDT Part III v2.22 unlinked the ring FFI chain from codegen
@@ -1157,60 +1190,60 @@ macro_rules! for_each_runtime_fn {
             [inference] nsl_standalone_args_init(i64, i64) -> () = weight_provider::nsl_standalone_args_init;
             [inference] nsl_standalone_args_finish() -> () = weight_provider::nsl_standalone_args_finish;
             // Paged KV-cache (M25)
-            [inference] nsl_kv_cache_init(i64, i64, i64, i64, i64) -> i64 = paged_kv::manager::nsl_kv_cache_init;
-            [inference] nsl_kv_cache_init_gpu(i64, i64, i64, i64, i64) -> i64 = paged_kv::manager::nsl_kv_cache_init_gpu;
-            [inference] nsl_kv_cache_alloc_seq(i64) -> i64 = paged_kv::manager::nsl_kv_cache_alloc_seq;
-            [inference] nsl_kv_cache_append(i64, i64) -> i64 = paged_kv::manager::nsl_kv_cache_append;
-            [inference] nsl_kv_cache_k_ptr(i64, i64, i64) -> i64 = paged_kv::manager::nsl_kv_cache_k_ptr;
-            [inference] nsl_kv_cache_v_ptr(i64, i64, i64) -> i64 = paged_kv::manager::nsl_kv_cache_v_ptr;
-            [inference] nsl_kv_cache_free_seq(i64, i64) -> () = paged_kv::manager::nsl_kv_cache_free_seq;
-            [inference] nsl_kv_cache_seq_len(i64, i64) -> i64 = paged_kv::manager::nsl_kv_cache_seq_len;
-            [inference] nsl_kv_cache_seq_blocks(i64, i64) -> i64 = paged_kv::manager::nsl_kv_cache_seq_blocks;
-            [inference] nsl_kv_cache_seq_num_blocks(i64, i64) -> i64 = paged_kv::manager::nsl_kv_cache_seq_num_blocks;
-            [inference] nsl_kv_cache_utilization(i64) -> f64 = paged_kv::manager::nsl_kv_cache_utilization;
-            [inference] nsl_kv_cache_destroy(i64) -> () = paged_kv::manager::nsl_kv_cache_destroy;
+            [inference] nsl_kv_cache_init(i64, i64, i64, i64, i64) -> i64 = paged_kv::manager::nsl_kv_cache_init [experimental_cfie];
+            [inference] nsl_kv_cache_init_gpu(i64, i64, i64, i64, i64) -> i64 = paged_kv::manager::nsl_kv_cache_init_gpu [experimental_cfie];
+            [inference] nsl_kv_cache_alloc_seq(i64) -> i64 = paged_kv::manager::nsl_kv_cache_alloc_seq [experimental_cfie];
+            [inference] nsl_kv_cache_append(i64, i64) -> i64 = paged_kv::manager::nsl_kv_cache_append [experimental_cfie];
+            [inference] nsl_kv_cache_k_ptr(i64, i64, i64) -> i64 = paged_kv::manager::nsl_kv_cache_k_ptr [experimental_cfie];
+            [inference] nsl_kv_cache_v_ptr(i64, i64, i64) -> i64 = paged_kv::manager::nsl_kv_cache_v_ptr [experimental_cfie];
+            [inference] nsl_kv_cache_free_seq(i64, i64) -> () = paged_kv::manager::nsl_kv_cache_free_seq [experimental_cfie];
+            [inference] nsl_kv_cache_seq_len(i64, i64) -> i64 = paged_kv::manager::nsl_kv_cache_seq_len [experimental_cfie];
+            [inference] nsl_kv_cache_seq_blocks(i64, i64) -> i64 = paged_kv::manager::nsl_kv_cache_seq_blocks [experimental_cfie];
+            [inference] nsl_kv_cache_seq_num_blocks(i64, i64) -> i64 = paged_kv::manager::nsl_kv_cache_seq_num_blocks [experimental_cfie];
+            [inference] nsl_kv_cache_utilization(i64) -> f64 = paged_kv::manager::nsl_kv_cache_utilization [experimental_cfie];
+            [inference] nsl_kv_cache_destroy(i64) -> () = paged_kv::manager::nsl_kv_cache_destroy [experimental_cfie];
             // M29: Serving engine
-            [inference] nsl_serve_init(i64, i64, i64, i64) -> i64 = serving::ffi::nsl_serve_init;
-            [inference] nsl_serve_destroy() -> i64 = serving::ffi::nsl_serve_destroy;
+            [inference] nsl_serve_init(i64, i64, i64, i64) -> i64 = serving::ffi::nsl_serve_init [experimental_cfie];
+            [inference] nsl_serve_destroy() -> i64 = serving::ffi::nsl_serve_destroy [experimental_cfie];
             // --- CFIE: grammar-table lookup (host-side; tests only) ---
             // --- CFIE: KV sequence-slot free-list ---
-            [inference] nsl_cfie_kv_slots_init(i64, i64) -> i64 = cfie::ffi::nsl_cfie_kv_slots_init;
-            [inference] nsl_cfie_kv_slot_acquire() -> i64 = cfie::ffi::nsl_cfie_kv_slot_acquire;
-            [inference] nsl_cfie_kv_slot_release(i64) -> i64 = cfie::ffi::nsl_cfie_kv_slot_release;
-            [inference] nsl_cfie_kv_slot_advance(i64, i64) -> i64 = cfie::ffi::nsl_cfie_kv_slot_advance;
-            [inference] nsl_cfie_kv_slot_rollback(i64, i64) -> i64 = cfie::ffi::nsl_cfie_kv_slot_rollback;
+            [inference] nsl_cfie_kv_slots_init(i64, i64) -> i64 = cfie::ffi::nsl_cfie_kv_slots_init [experimental_cfie];
+            [inference] nsl_cfie_kv_slot_acquire() -> i64 = cfie::ffi::nsl_cfie_kv_slot_acquire [experimental_cfie];
+            [inference] nsl_cfie_kv_slot_release(i64) -> i64 = cfie::ffi::nsl_cfie_kv_slot_release [experimental_cfie];
+            [inference] nsl_cfie_kv_slot_advance(i64, i64) -> i64 = cfie::ffi::nsl_cfie_kv_slot_advance [experimental_cfie];
+            [inference] nsl_cfie_kv_slot_rollback(i64, i64) -> i64 = cfie::ffi::nsl_cfie_kv_slot_rollback [experimental_cfie];
             // --- CFIE: compiled-engine registration/lifecycle + launch FFIs.
             // All params/returns i64.  Kernel kinds: 1=fused_sample,
             // 2=decode_block, 6=draft decode_block, 7=draft_sample. ---
-            [inference] nsl_cfie_register_kernel(i64, i64, i64, i64, i64, i64, i64, i64, i64) -> i64 = cfie::engine::nsl_cfie_register_kernel;
-            [inference] nsl_cfie_kv_pool_alloc(i64) -> i64 = cfie::engine::nsl_cfie_kv_pool_alloc;
+            [inference] nsl_cfie_register_kernel(i64, i64, i64, i64, i64, i64, i64, i64, i64) -> i64 = cfie::engine::nsl_cfie_register_kernel [experimental_cfie];
+            [inference] nsl_cfie_kv_pool_alloc(i64) -> i64 = cfie::engine::nsl_cfie_kv_pool_alloc [experimental_cfie];
             // bytes
-            [inference] nsl_cfie_engine_finalize() -> i64 = cfie::engine::nsl_cfie_engine_finalize;
-            [inference] nsl_cfie_engine_destroy() -> i64 = cfie::engine::nsl_cfie_engine_destroy;
+            [inference] nsl_cfie_engine_finalize() -> i64 = cfie::engine::nsl_cfie_engine_finalize [experimental_cfie];
+            [inference] nsl_cfie_engine_destroy() -> i64 = cfie::engine::nsl_cfie_engine_destroy [experimental_cfie];
             // --- CFIE Cycle 9: runtime weight binding (production upload FFIs).
             // Cast host f32 [out][in] row-major -> device f16/f32, persistent
             // pool, engine-tracked; reset frees them. ---
-            [inference] nsl_cfie_upload_weight_f16(i64, i64) -> i64 = cfie::engine::nsl_cfie_upload_weight_f16;
-            [inference] nsl_cfie_upload_weight_f32(i64, i64) -> i64 = cfie::engine::nsl_cfie_upload_weight_f32;
-            [inference] nsl_cfie_weights_reset() -> i64 = cfie::engine::nsl_cfie_weights_reset;
-            [inference] nsl_cfie_launch_fused_sample(i64, i64, i64, i64, i64, i64) -> i64 = cfie::engine::nsl_cfie_launch_fused_sample;
-            [inference] nsl_cfie_launch_decode_block(i64, i64, i64, i64, i64, i64, i64, i64, i64, i64, i64, i64, i64, i64) -> i64 = cfie::engine::nsl_cfie_launch_decode_block;
-            [inference] nsl_cfie_decode_step(i64, i64, i64, i64, i64, i64, i64, i64, i64, i64, i64) -> i64 = cfie::engine::nsl_cfie_decode_step;
+            [inference] nsl_cfie_upload_weight_f16(i64, i64) -> i64 = cfie::engine::nsl_cfie_upload_weight_f16 [experimental_cfie];
+            [inference] nsl_cfie_upload_weight_f32(i64, i64) -> i64 = cfie::engine::nsl_cfie_upload_weight_f32 [experimental_cfie];
+            [inference] nsl_cfie_weights_reset() -> i64 = cfie::engine::nsl_cfie_weights_reset [experimental_cfie];
+            [inference] nsl_cfie_launch_fused_sample(i64, i64, i64, i64, i64, i64) -> i64 = cfie::engine::nsl_cfie_launch_fused_sample [experimental_cfie];
+            [inference] nsl_cfie_launch_decode_block(i64, i64, i64, i64, i64, i64, i64, i64, i64, i64, i64, i64, i64, i64) -> i64 = cfie::engine::nsl_cfie_launch_decode_block [experimental_cfie];
+            [inference] nsl_cfie_decode_step(i64, i64, i64, i64, i64, i64, i64, i64, i64, i64, i64) -> i64 = cfie::engine::nsl_cfie_decode_step [experimental_cfie];
             // --- CFIE Cycle 10: model binding + generation driver. bind_model
             // resolves an NslModel's host f32 weights by the HF-Llama name
             // convention, uploads them, and records the device weight table;
             // generate drives the decode loop over a prompt; generate_reset
             // clears the binding without freeing the weight buffers. ---
-            [inference] nsl_cfie_bind_model(i64, i64, i64, i64, i64, i64, i64, i64) -> i64 = cfie::engine::nsl_cfie_bind_model;
-            [inference] nsl_cfie_generate(i64, i64, i64, i64, i64, i64, i64) -> i64 = cfie::engine::nsl_cfie_generate;
-            [inference] nsl_cfie_generate_reset() -> i64 = cfie::engine::nsl_cfie_generate_reset;
+            [inference] nsl_cfie_bind_model(i64, i64, i64, i64, i64, i64, i64, i64) -> i64 = cfie::engine::nsl_cfie_bind_model [experimental_cfie];
+            [inference] nsl_cfie_generate(i64, i64, i64, i64, i64, i64, i64) -> i64 = cfie::engine::nsl_cfie_generate [experimental_cfie];
+            [inference] nsl_cfie_generate_reset() -> i64 = cfie::engine::nsl_cfie_generate_reset [experimental_cfie];
             // --- CFIE Cycle 12: host token-buffer <-> tokenizer-tensor bridge.
             // tokens_to_tensor turns generate's out-buffer into the 1-D f64
             // tensor nsl_tokenizer_decode consumes (text output); tensor_to_tokens
             // turns nsl_tokenizer_encode's tensor into generate's host i64 prompt
             // array (runtime-encoded prompt). ---
-            [inference] nsl_cfie_tokens_to_tensor(i64, i64) -> i64 = cfie::bridge::nsl_cfie_tokens_to_tensor;
-            [inference] nsl_cfie_tensor_to_tokens(i64, i64, i64) -> i64 = cfie::bridge::nsl_cfie_tensor_to_tokens;
+            [inference] nsl_cfie_tokens_to_tensor(i64, i64) -> i64 = cfie::bridge::nsl_cfie_tokens_to_tensor [experimental_cfie];
+            [inference] nsl_cfie_tensor_to_tokens(i64, i64, i64) -> i64 = cfie::bridge::nsl_cfie_tensor_to_tokens [experimental_cfie];
             // --- CFIE Cycle 13 (G15 draft-model-in-binary): draft-model binding
             // + engine-held draft KV pool + speculative decode driver.  The
             // serve wiring emits bind_draft_model/draft_pool_alloc at serve init
@@ -1218,23 +1251,23 @@ macro_rules! for_each_runtime_fn {
             // endpoint's generate() when the speculative draft is configured;
             // the launch FFIs are the kind-6/7 wrappers the driver uses
             // internally (registered for ABI completeness + direct testing). ---
-            [inference] nsl_cfie_bind_draft_model(i64, i64, i64, i64, i64, i64, i64, i64) -> i64 = cfie::engine::nsl_cfie_bind_draft_model;
-            [inference] nsl_cfie_draft_pool_alloc(i64) -> i64 = cfie::engine::nsl_cfie_draft_pool_alloc;
+            [inference] nsl_cfie_bind_draft_model(i64, i64, i64, i64, i64, i64, i64, i64) -> i64 = cfie::engine::nsl_cfie_bind_draft_model [experimental_cfie];
+            [inference] nsl_cfie_draft_pool_alloc(i64) -> i64 = cfie::engine::nsl_cfie_draft_pool_alloc [experimental_cfie];
             // bytes
-            [inference] nsl_cfie_draft_reset() -> i64 = cfie::engine::nsl_cfie_draft_reset;
-            [inference] nsl_cfie_launch_draft_block(i64, i64, i64, i64) -> i64 = cfie::engine::nsl_cfie_launch_draft_block;
-            [inference] nsl_cfie_launch_draft_sample(i64, i64, i64, i64) -> i64 = cfie::engine::nsl_cfie_launch_draft_sample;
-            [inference] nsl_cfie_speculative_generate(i64, i64, i64, i64, i64, i64, i64, i64) -> i64 = cfie::engine::nsl_cfie_speculative_generate;
+            [inference] nsl_cfie_draft_reset() -> i64 = cfie::engine::nsl_cfie_draft_reset [experimental_cfie];
+            [inference] nsl_cfie_launch_draft_block(i64, i64, i64, i64) -> i64 = cfie::engine::nsl_cfie_launch_draft_block [experimental_cfie];
+            [inference] nsl_cfie_launch_draft_sample(i64, i64, i64, i64) -> i64 = cfie::engine::nsl_cfie_launch_draft_sample [experimental_cfie];
+            [inference] nsl_cfie_speculative_generate(i64, i64, i64, i64, i64, i64, i64, i64) -> i64 = cfie::engine::nsl_cfie_speculative_generate [experimental_cfie];
             // --- M32: MoE runtime functions ---
-            [inference] nsl_moe_scatter(i64, i64, i64, i64, i64, i64) -> i64 = moe::ffi::nsl_moe_scatter;
-            [inference] nsl_moe_gather(i64, i64, i64, i64, i64, i64, i64, i64, i64) -> i64 = moe::ffi::nsl_moe_gather;
-            [inference] nsl_moe_dispatch_full(i64, i64, i64, i64, i64) -> i64 = moe::ffi::nsl_moe_dispatch_full;
+            [inference] nsl_moe_scatter(i64, i64, i64, i64, i64, i64) -> i64 = moe::ffi::nsl_moe_scatter [experimental_cpdt];
+            [inference] nsl_moe_gather(i64, i64, i64, i64, i64, i64, i64, i64, i64) -> i64 = moe::ffi::nsl_moe_gather [experimental_cpdt];
+            [inference] nsl_moe_dispatch_full(i64, i64, i64, i64, i64) -> i64 = moe::ffi::nsl_moe_dispatch_full [experimental_cpdt];
             // CPDT Part III v1 production-forward (M32 gap closure): same as v1
             // plus `experts_ptr`, `hidden_dim`, `intermediate_dim` (3 extra i64
             // args, total 8). Returns NslTensor `[total_tokens, intermediate_dim]`
             // (note: trailing dim differs from v1's `[total_tokens, hidden_dim]`
             // identity output). See crates/nsl-runtime/src/moe/ffi.rs.
-            [inference] nsl_moe_dispatch_full_v2(i64, i64, i64, i64, i64, i64, i64, i64) -> i64 = moe::ffi::nsl_moe_dispatch_full_v2;
+            [inference] nsl_moe_dispatch_full_v2(i64, i64, i64, i64, i64, i64, i64, i64) -> i64 = moe::ffi::nsl_moe_dispatch_full_v2 [experimental_cpdt];
             // CPDT Part III v2.2 paper-faithful MoE FFN: per-expert kernel is
             // `up → SiLU → down` instead of v2's single matmul. 10 i64 args:
             // tokens, logits, experts_up, experts_down, num_experts, top_k,
@@ -1243,7 +1276,7 @@ macro_rules! for_each_runtime_fn {
             // nullable — pass 0 for no bias).
             // Returns NslTensor `[total_tokens, hidden_dim]` (back to hidden,
             // unlike v2's intermediate). See nsl-runtime/src/moe/ffi.rs.
-            [inference] nsl_moe_dispatch_full_v3(i64, i64, i64, i64, i64, i64, i64, i64, i64, i64, i64, i64) -> i64 = moe::ffi::nsl_moe_dispatch_full_v3;
+            [inference] nsl_moe_dispatch_full_v3(i64, i64, i64, i64, i64, i64, i64, i64, i64, i64, i64, i64) -> i64 = moe::ffi::nsl_moe_dispatch_full_v3 [experimental_cpdt];
             // CPDT Part III v2.5+v2.8 Mixtral gated MoE FFN: per-expert kernel is
             // `gate_act(gate) * up → down` where gate_act is selected by
             // gate_activation_kind. 11 i64 args: tokens, logits, experts_gate,
@@ -1251,9 +1284,9 @@ macro_rules! for_each_runtime_fn {
             // hidden_dim, intermediate_dim, gate_activation_kind (v2.8: 1=SwiGLU,
             // 2=GeGLU, 3=ReGLU). Output shape matches v3
             // `[total_tokens, hidden_dim]`. See nsl-runtime/src/moe/ffi.rs.
-            [inference] nsl_moe_dispatch_full_v4(i64, i64, i64, i64, i64, i64, i64, i64, i64, i64, i64, i64, i64, i64) -> i64 = moe::ffi::nsl_moe_dispatch_full_v4;
+            [inference] nsl_moe_dispatch_full_v4(i64, i64, i64, i64, i64, i64, i64, i64, i64, i64, i64, i64, i64, i64) -> i64 = moe::ffi::nsl_moe_dispatch_full_v4 [experimental_cpdt];
             // --- M33: Speculative decoding runtime functions ---
-            [inference] nsl_speculative_decode_step(i64, i64, i64, i64, i64, i64, i64, i64, i64) -> i64 = speculative::ffi::nsl_speculative_decode_step;
+            [inference] nsl_speculative_decode_step(i64, i64, i64, i64, i64, i64, i64, i64, i64) -> i64 = speculative::ffi::nsl_speculative_decode_step [experimental_cfie];
             // --- M44: Constrained decoding (grammar FSM) ---
             // M44b: Constrained decoding serve integration
 
@@ -1377,6 +1410,7 @@ macro_rules! for_each_runtime_fn {
             [abi_memory] nsl_gpu_slab_init(i64) -> i64 = slab::nsl_gpu_slab_init;
             [abi_memory] nsl_slab_offset(i64, i64) -> i64 = slab::nsl_slab_offset;
             [abi_memory] nsl_gpu_slab_destroy() -> () = slab::nsl_gpu_slab_destroy;
+            [abi_memory] nsl_cuda_shutdown() -> () = cuda::nsl_cuda_shutdown;
             [abi_memory] nsl_tensor_from_slab(i64, i64, i64, i64) -> i64 = tensor::nsl_tensor_from_slab;
             // P5 item 19: opportunistic per-region CUDA graph capture/replay
             [abi_memory] nsl_cuda_graphs_enable(i64) -> () = cuda::graph_capture::nsl_cuda_graphs_enable;
@@ -1406,20 +1440,20 @@ macro_rules! for_each_runtime_fn {
             [interop] nsl_tensor_to_device(i64, i64) -> i64 = tensor::nsl_tensor_to_device;
             [interop] nsl_tensor_to_device_like(i64, i64) -> i64 = tensor::nsl_tensor_to_device_like;
             [interop] nsl_grad_migrate_like(i64, i64) -> i64 = tensor::nsl_grad_migrate_like;
-            // Safetensors I/O (M18b)
-            [interop] nsl_safetensors_load(i64, i64, i64) -> i64 = safetensors_io::nsl_safetensors_load [interop];
-            [interop] nsl_safetensors_save(i64, i64, i64) -> () = safetensors_io::nsl_safetensors_save [interop];
-            [interop] nsl_save_quantized_safetensors(i64, i64) -> () = safetensors_io::nsl_save_quantized_safetensors [interop];
-            [interop] nsl_load_quantized_safetensors(i64, i64) -> i64 = safetensors_io::nsl_load_quantized_safetensors [interop];
+            // Safetensors I/O (M18b) — always-on in default builds
+            [interop] nsl_safetensors_load(i64, i64, i64) -> i64 = safetensors_io::nsl_safetensors_load;
+            [interop] nsl_safetensors_save(i64, i64, i64) -> () = safetensors_io::nsl_safetensors_save;
+            [interop] nsl_save_quantized_safetensors(i64, i64) -> () = safetensors_io::nsl_save_quantized_safetensors;
+            [interop] nsl_load_quantized_safetensors(i64, i64) -> i64 = safetensors_io::nsl_load_quantized_safetensors;
             // HuggingFace Hub download + weight loading (M18b)
-            [interop] nsl_hf_load(i64, i64, i64, i64, i64, i64) -> i64 = huggingface::nsl_hf_load [interop];
+            [interop] nsl_hf_load(i64, i64, i64, i64, i64, i64) -> i64 = huggingface::nsl_hf_load [interop_hub];
             // Trace infrastructure for ONNX export (M18b Task 7)
-            [interop] nsl_trace_start() -> () = trace::nsl_trace_start [interop];
-            [interop] nsl_trace_register_input(i64, i64) -> () = trace::nsl_trace_register_input [interop];
-            [interop] nsl_trace_register_output(i64, i64) -> () = trace::nsl_trace_register_output [interop];
-            [interop] nsl_trace_stop() -> i64 = trace::nsl_trace_stop [interop];
+            [interop] nsl_trace_start() -> () = trace::nsl_trace_start [interop_onnx];
+            [interop] nsl_trace_register_input(i64, i64) -> () = trace::nsl_trace_register_input [interop_onnx];
+            [interop] nsl_trace_register_output(i64, i64) -> () = trace::nsl_trace_register_output [interop_onnx];
+            [interop] nsl_trace_stop() -> i64 = trace::nsl_trace_stop [interop_onnx];
             // ONNX export (M18b Tasks 9-10)
-            [interop] nsl_onnx_export(i64, i64, i64) -> () = onnx::nsl_onnx_export [interop];
+            [interop] nsl_onnx_export(i64, i64, i64) -> () = onnx::nsl_onnx_export [interop_onnx];
             // --- M48: Multimodal primitives ---
             // Explicit-sample-rate variant; the 4-arg form assumes 16 kHz.
             // --- M62: Legacy Interop — DLPack bridge + C API ---
@@ -1463,10 +1497,10 @@ mod tests {
 
     #[test]
     fn interop_rows_live_in_interop_modules() {
-        const INTEROP: &[&str] = &["safetensors_io", "huggingface", "weight_map", "trace", "onnx", "onnx_proto"];
+        const INTEROP: &[&str] = &["huggingface", "weight_map", "trace", "onnx", "onnx_proto"];
         for d in RUNTIME_ABI {
             let in_interop = INTEROP.contains(&d.path[0]);
-            assert_eq!(d.interop, in_interop, "{}: [interop] flag must match its module", d.name);
+            assert_eq!(d.interop, in_interop, "{}: [interop_*] flag must match its module", d.name);
         }
     }
 
@@ -1501,6 +1535,9 @@ mod tests {
         // 695: the stored tensor an operator is lent instead of a copy.
         // 696: a temporary list of strs freed with them.
         // 697: the copy of a list that a pair loop walks.
-        assert_eq!(RUNTIME_ABI.len(), 697);
+        // 702: the five runtime error-slot helpers for fail/catch/try-propagate.
+        // 703: nsl_tensor_squeeze.
+        // 708: five Phase 3 GPU runtime FFI entries.
+        assert_eq!(RUNTIME_ABI.len(), 708);
     }
 }

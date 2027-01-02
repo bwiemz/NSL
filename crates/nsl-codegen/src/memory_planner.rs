@@ -798,33 +798,36 @@ fn dtype_byte_size(dtype: &nsl_semantic::types::DType) -> u64 {
 /// Returns a list of TensorAlloc records that can be fed into `plan_slab()`.
 /// Only considers tensor bindings with statically-known shapes.
 pub fn analyze_ast_liveness(
-    stmts: &[nsl_ast::stmt::Stmt],
+    arena: &nsl_ast::AstArena,
+    stmts: &[nsl_ast::arena::StmtId],
     type_map: &nsl_semantic::checker::TypeMap,
     interner: &nsl_lexer::Interner,
 ) -> Vec<TensorAlloc> {
     let mut analyzer = LivenessAnalyzer::new();
     let mut name_to_id: HashMap<String, TensorAllocId> = HashMap::new();
 
-    walk_stmts(stmts, type_map, interner, &mut analyzer, &mut name_to_id);
+    walk_stmts(arena, stmts, type_map, interner, &mut analyzer, &mut name_to_id);
 
     analyzer.finish()
 }
 
 fn walk_stmts(
-    stmts: &[nsl_ast::stmt::Stmt],
+    arena: &nsl_ast::AstArena,
+    stmts: &[nsl_ast::arena::StmtId],
     type_map: &nsl_semantic::checker::TypeMap,
     interner: &nsl_lexer::Interner,
     analyzer: &mut LivenessAnalyzer,
     name_to_id: &mut HashMap<String, TensorAllocId>,
 ) {
-    for stmt in stmts {
-        walk_stmt(stmt, type_map, interner, analyzer, name_to_id);
+    for &stmt in stmts {
+        walk_stmt(arena, stmt, type_map, interner, analyzer, name_to_id);
         analyzer.advance();
     }
 }
 
 fn walk_stmt(
-    stmt: &nsl_ast::stmt::Stmt,
+    arena: &nsl_ast::AstArena,
+    stmt: nsl_ast::arena::StmtId,
     type_map: &nsl_semantic::checker::TypeMap,
     interner: &nsl_lexer::Interner,
     analyzer: &mut LivenessAnalyzer,
@@ -832,22 +835,17 @@ fn walk_stmt(
 ) {
     use nsl_ast::stmt::StmtKind;
 
-    match &stmt.kind {
+    match *arena.stmt_kind(stmt) {
         StmtKind::VarDecl { pattern, value, .. } => {
-            // Record uses in the RHS expression
             if let Some(expr) = value {
-                walk_expr_uses(expr, type_map, interner, analyzer, name_to_id);
+                walk_expr_uses(arena, expr, type_map, interner, analyzer, name_to_id);
             }
 
-            // Check if this binding is a tensor with static shape
-            if let nsl_ast::pattern::PatternKind::Ident(sym) = &pattern.kind
+            if let nsl_ast::pattern::PatternKind::Ident(sym) = *arena.pattern_kind(pattern)
                 && let Some(name_str) = interner.resolve(sym.0)
             {
                 let name = name_str.to_string();
-                // Type map stores types on expr IDs, not stmt IDs.
-                // Check the RHS expression's type for tensor shape info.
-                // Only plan GPU tensors (device = Cuda) — CPU tensors use heap.
-                let expr_ty = value.as_ref().and_then(|v| type_map.get(&v.id));
+                let expr_ty = value.and_then(|v| type_map.get(&arena.expr_id(v)));
                 if let Some(ty) = expr_ty
                     && let Some((shape, dtype, device)) = ty.as_tensor_parts()
                 {
@@ -857,7 +855,7 @@ fn walk_stmt(
                             compute_tensor_bytes(shape, dtype)
                         && size_bytes > 0
                     {
-                        let loc = format!("byte {}", stmt.span.start.0);
+                        let loc = format!("byte {}", arena.stmt_span(stmt).start.0);
                         analyzer.record_alloc(&name, size_bytes, size_kind, &loc);
                         let id = analyzer.current_pp();
                         name_to_id.insert(name, id);
@@ -867,12 +865,12 @@ fn walk_stmt(
         }
 
         StmtKind::Expr(expr) | StmtKind::Return(Some(expr)) => {
-            walk_expr_uses(expr, type_map, interner, analyzer, name_to_id);
+            walk_expr_uses(arena, expr, type_map, interner, analyzer, name_to_id);
         }
 
         StmtKind::Assign { target, value, .. } => {
-            walk_expr_uses(target, type_map, interner, analyzer, name_to_id);
-            walk_expr_uses(value, type_map, interner, analyzer, name_to_id);
+            walk_expr_uses(arena, target, type_map, interner, analyzer, name_to_id);
+            walk_expr_uses(arena, value, type_map, interner, analyzer, name_to_id);
         }
 
         StmtKind::If {
@@ -881,42 +879,41 @@ fn walk_stmt(
             elif_clauses,
             else_block,
         } => {
-            walk_expr_uses(condition, type_map, interner, analyzer, name_to_id);
-            walk_stmts(&then_block.stmts, type_map, interner, analyzer, name_to_id);
-            for (cond, block) in elif_clauses {
-                walk_expr_uses(cond, type_map, interner, analyzer, name_to_id);
-                walk_stmts(&block.stmts, type_map, interner, analyzer, name_to_id);
+            walk_expr_uses(arena, condition, type_map, interner, analyzer, name_to_id);
+            walk_stmts(arena, arena.stmts(then_block.stmts), type_map, interner, analyzer, name_to_id);
+            for &(cond, block) in arena.elifs(elif_clauses) {
+                walk_expr_uses(arena, cond, type_map, interner, analyzer, name_to_id);
+                walk_stmts(arena, arena.stmts(block.stmts), type_map, interner, analyzer, name_to_id);
             }
             if let Some(block) = else_block {
-                walk_stmts(&block.stmts, type_map, interner, analyzer, name_to_id);
+                walk_stmts(arena, arena.stmts(block.stmts), type_map, interner, analyzer, name_to_id);
             }
         }
 
         StmtKind::For { body, iterable, .. } => {
-            walk_expr_uses(iterable, type_map, interner, analyzer, name_to_id);
+            walk_expr_uses(arena, iterable, type_map, interner, analyzer, name_to_id);
             let loop_entry = analyzer.current_pp();
-            walk_stmts(&body.stmts, type_map, interner, analyzer, name_to_id);
+            walk_stmts(arena, arena.stmts(body.stmts), type_map, interner, analyzer, name_to_id);
             let loop_exit = analyzer.current_pp();
-            // Extend death of any tensor live at loop entry to loop exit
-            // (conservative: loop-carried values must survive the full loop)
             analyzer.extend_loop_live(loop_entry, loop_exit);
         }
 
         StmtKind::While { condition, body } => {
-            walk_expr_uses(condition, type_map, interner, analyzer, name_to_id);
+            walk_expr_uses(arena, condition, type_map, interner, analyzer, name_to_id);
             let loop_entry = analyzer.current_pp();
-            walk_stmts(&body.stmts, type_map, interner, analyzer, name_to_id);
+            walk_stmts(arena, arena.stmts(body.stmts), type_map, interner, analyzer, name_to_id);
             let loop_exit = analyzer.current_pp();
             analyzer.extend_loop_live(loop_entry, loop_exit);
         }
 
-        _ => {} // FnDef, ModelDef, etc. handled separately
+        _ => {}
     }
 }
 
 /// Walk an expression to record uses of tensor variables.
 fn walk_expr_uses(
-    expr: &nsl_ast::expr::Expr,
+    arena: &nsl_ast::AstArena,
+    expr: nsl_ast::arena::ExprId,
     type_map: &nsl_semantic::checker::TypeMap,
     interner: &nsl_lexer::Interner,
     analyzer: &mut LivenessAnalyzer,
@@ -924,7 +921,7 @@ fn walk_expr_uses(
 ) {
     use nsl_ast::expr::ExprKind;
 
-    match &expr.kind {
+    match *arena.expr_kind(expr) {
         ExprKind::Ident(sym) => {
             if let Some(name) = interner.resolve(sym.0)
                 && name_to_id.contains_key(name)
@@ -934,44 +931,45 @@ fn walk_expr_uses(
         }
 
         ExprKind::Call { callee, args, .. } => {
-            walk_expr_uses(callee, type_map, interner, analyzer, name_to_id);
-            for arg in args {
-                walk_expr_uses(&arg.value, type_map, interner, analyzer, name_to_id);
+            walk_expr_uses(arena, callee, type_map, interner, analyzer, name_to_id);
+            for arg in arena.args(args) {
+                walk_expr_uses(arena, arg.value, type_map, interner, analyzer, name_to_id);
             }
         }
 
         ExprKind::BinaryOp { left, right, .. } => {
-            walk_expr_uses(left, type_map, interner, analyzer, name_to_id);
-            walk_expr_uses(right, type_map, interner, analyzer, name_to_id);
+            walk_expr_uses(arena, left, type_map, interner, analyzer, name_to_id);
+            walk_expr_uses(arena, right, type_map, interner, analyzer, name_to_id);
         }
 
         ExprKind::UnaryOp { operand, .. } => {
-            walk_expr_uses(operand, type_map, interner, analyzer, name_to_id);
+            walk_expr_uses(arena, operand, type_map, interner, analyzer, name_to_id);
         }
 
         ExprKind::MemberAccess { object, .. } => {
-            walk_expr_uses(object, type_map, interner, analyzer, name_to_id);
+            walk_expr_uses(arena, object, type_map, interner, analyzer, name_to_id);
         }
 
         ExprKind::Subscript { object, .. } => {
-            walk_expr_uses(object, type_map, interner, analyzer, name_to_id);
+            walk_expr_uses(arena, object, type_map, interner, analyzer, name_to_id);
         }
 
         ExprKind::ListLiteral(items) | ExprKind::TupleLiteral(items) => {
-            for item in items {
-                walk_expr_uses(item, type_map, interner, analyzer, name_to_id);
+            for &item in arena.exprs(items) {
+                walk_expr_uses(arena, item, type_map, interner, analyzer, name_to_id);
             }
         }
 
         ExprKind::Pipe { left, right, .. } => {
-            walk_expr_uses(left, type_map, interner, analyzer, name_to_id);
-            walk_expr_uses(right, type_map, interner, analyzer, name_to_id);
+            walk_expr_uses(arena, left, type_map, interner, analyzer, name_to_id);
+            walk_expr_uses(arena, right, type_map, interner, analyzer, name_to_id);
         }
 
         ExprKind::BlockExpr(block) => {
             let mut local_name_to_id = name_to_id.clone();
             walk_stmts(
-                &block.stmts,
+                arena,
+                arena.stmts(block.stmts),
                 type_map,
                 interner,
                 analyzer,
@@ -985,12 +983,12 @@ fn walk_expr_uses(
             else_expr,
             ..
         } => {
-            walk_expr_uses(condition, type_map, interner, analyzer, name_to_id);
-            walk_expr_uses(then_expr, type_map, interner, analyzer, name_to_id);
-            walk_expr_uses(else_expr, type_map, interner, analyzer, name_to_id);
+            walk_expr_uses(arena, condition, type_map, interner, analyzer, name_to_id);
+            walk_expr_uses(arena, then_expr, type_map, interner, analyzer, name_to_id);
+            walk_expr_uses(arena, else_expr, type_map, interner, analyzer, name_to_id);
         }
 
-        _ => {} // Literals, etc.
+        _ => {}
     }
 }
 
@@ -1805,7 +1803,7 @@ mod wrga_hints_unit_tests {
     }
 }
 
-#[cfg(test)]
+#[cfg(all(test, feature = "experimental-wrga"))]
 mod consume_hints_tests {
     use super::*;
     use crate::wrga_memory::{MemoryPlan, MemoryPlanStats, SlotAssignment};

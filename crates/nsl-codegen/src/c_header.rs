@@ -7,8 +7,9 @@
 
 use serde::{Deserialize, Serialize};
 
+use nsl_ast::arena::{AstArena, TypeExprId};
 use nsl_ast::decl::FnDef;
-use nsl_ast::types::{DeviceExpr, DimExpr, DimValue, TypeExpr, TypeExprKind};
+use nsl_ast::types::{DeviceExpr, DimExpr, DimValue, TypeExprKind};
 use nsl_lexer::Interner;
 
 /// Per-function metadata for a single `@export` function.
@@ -127,7 +128,7 @@ fn lower_device(dev: &DeviceExpr) -> ExportDevice {
     }
 }
 
-fn stringify_dim(dim: &DimExpr, interner: &Interner) -> String {
+fn stringify_dim(_arena: &AstArena, dim: &DimExpr, interner: &Interner) -> String {
     match dim {
         DimExpr::Concrete(n) => n.to_string(),
         DimExpr::Symbolic(sym) => interner.resolve(sym.0).unwrap_or("").to_string(),
@@ -137,7 +138,6 @@ fn stringify_dim(dim: &DimExpr, interner: &Interner) -> String {
                 name_str.to_string()
             } else {
                 match value {
-                    DimValue::String(s) => s.clone(),
                     DimValue::Int(n) => n.to_string(),
                 }
             }
@@ -150,15 +150,15 @@ fn stringify_dim(dim: &DimExpr, interner: &Interner) -> String {
 /// Lower an AST `TypeExpr` into an `ExportTypeInfo`. Only the subset
 /// allowed by `@export` semantic validation (Task 4) is meaningfully
 /// represented; unsupported shapes fall through to `Tuple(vec![])`.
-pub fn lower_type_expr(ty: &TypeExpr, interner: &Interner) -> ExportTypeInfo {
-    match &ty.kind {
+pub fn lower_type_expr(arena: &AstArena, ty: TypeExprId, interner: &Interner) -> ExportTypeInfo {
+    match *arena.type_kind(ty) {
         TypeExprKind::Tensor {
             shape,
             dtype,
             device,
         } => {
             let shape_strs: Vec<String> =
-                shape.iter().map(|d| stringify_dim(d, interner)).collect();
+                arena.dims(shape).iter().map(|d| stringify_dim(arena, d, interner)).collect();
             let dtype_str = interner.resolve(dtype.0).unwrap_or("");
             let dev = device
                 .as_ref()
@@ -170,23 +170,12 @@ pub fn lower_type_expr(ty: &TypeExpr, interner: &Interner) -> ExportTypeInfo {
                 device: dev,
             }
         }
-        TypeExprKind::Param { shape, dtype }
-        | TypeExprKind::Buffer { shape, dtype } => {
-            let shape_strs: Vec<String> =
-                shape.iter().map(|d| stringify_dim(d, interner)).collect();
-            let dtype_str = interner.resolve(dtype.0).unwrap_or("");
-            ExportTypeInfo::Tensor {
-                shape: shape_strs,
-                dtype: lower_dtype_name(dtype_str),
-                device: ExportDevice::Any,
-            }
-        }
         TypeExprKind::Named(sym) => {
             let name = interner.resolve(sym.0).unwrap_or("");
             ExportTypeInfo::Scalar(lower_dtype_name(name))
         }
         TypeExprKind::Tuple(elems) => {
-            ExportTypeInfo::Tuple(elems.iter().map(|t| lower_type_expr(t, interner)).collect())
+            ExportTypeInfo::Tuple(arena.types(elems).iter().map(|&t| lower_type_expr(arena, t, interner)).collect())
         }
         _ => ExportTypeInfo::Tuple(vec![]),
     }
@@ -197,6 +186,7 @@ impl ExportInfo {
     /// Called from `declaration.rs` when a function is decorated with
     /// `@export`.
     pub fn from_fn_def(
+        arena: &AstArena,
         fn_def: &FnDef,
         raw_name: &str,
         symbol_name: &str,
@@ -205,21 +195,21 @@ impl ExportInfo {
         // Skip `self` — for @export model methods, `self` is implicit in the
         // C ABI as the `NslModel*` leading argument; it must not appear as a
         // separate input parameter in the header or wrapper signature.
-        let params = fn_def
-            .params
+        let params = arena
+            .params(fn_def.params)
             .iter()
             .filter(|p| interner.resolve(p.name.0).unwrap_or("") != "self")
             .map(|p| ExportParamInfo {
                 name: interner.resolve(p.name.0).unwrap_or("").to_string(),
-                ty: match &p.type_ann {
-                    Some(ty) => lower_type_expr(ty, interner),
+                ty: match p.type_ann {
+                    Some(ty) => lower_type_expr(arena, ty, interner),
                     None => ExportTypeInfo::Tuple(vec![]),
                 },
             })
             .collect();
 
-        let return_type = match &fn_def.return_type {
-            Some(ty) => lower_type_expr(ty, interner),
+        let return_type = match fn_def.return_type {
+            Some(ty) => lower_type_expr(arena, ty, interner),
             None => ExportTypeInfo::Tuple(vec![]),
         };
 
@@ -573,54 +563,61 @@ mod tests {
 
     #[test]
     fn export_info_from_simple_fn_def() {
+        use nsl_ast::arena::AstArena;
         use nsl_ast::decl::{FnDef, Param};
-        use nsl_ast::types::{DimExpr, TypeExpr, TypeExprKind};
-        use nsl_ast::{NodeId, Span, Symbol};
+        use nsl_ast::types::{DimExpr, TypeExprKind};
+        use nsl_ast::{Span, Symbol};
         use string_interner::StringInterner;
 
+        let mut arena = AstArena::new();
         let mut interner: Interner = StringInterner::new();
         let x_sym = Symbol(interner.get_or_intern("x"));
         let b_sym = Symbol(interner.get_or_intern("B"));
         let f32_sym = Symbol(interner.get_or_intern("f32"));
         let fn_name_sym = Symbol(interner.get_or_intern("forward"));
 
-        let param_ty = TypeExpr {
-            kind: TypeExprKind::Tensor {
-                shape: vec![DimExpr::Symbolic(b_sym), DimExpr::Concrete(768)],
+        let param_dims = arena.alloc_dims([DimExpr::Symbolic(b_sym), DimExpr::Concrete(768)]);
+        let param_ty = arena.alloc_type(
+            TypeExprKind::Tensor {
+                shape: param_dims,
                 dtype: f32_sym,
                 device: None,
             },
-            span: Span::dummy(),
-            id: NodeId::dummy(),
-        };
-        let ret_ty = TypeExpr {
-            kind: TypeExprKind::Tensor {
-                shape: vec![DimExpr::Symbolic(b_sym), DimExpr::Concrete(1000)],
+            Span::dummy(),
+        );
+        let ret_dims = arena.alloc_dims([DimExpr::Symbolic(b_sym), DimExpr::Concrete(1000)]);
+        let ret_ty = arena.alloc_type(
+            TypeExprKind::Tensor {
+                shape: ret_dims,
                 dtype: f32_sym,
                 device: None,
             },
+            Span::dummy(),
+        );
+        let params = arena.alloc_params([Param {
+            name: x_sym,
+            type_ann: Some(param_ty),
+            default: None,
+            is_variadic: false,
             span: Span::dummy(),
-            id: NodeId::dummy(),
-        };
+        }]);
 
         let fn_def = FnDef {
             name: fn_name_sym,
-            params: vec![Param {
-                name: x_sym,
-                type_ann: Some(param_ty),
-                default: None,
-                is_variadic: false,
-                span: Span::dummy(),
-            }],
+            params,
             return_type: Some(ret_ty),
+            needs: nsl_ast::arena::SymbolSlice::empty(),
+            fails: nsl_ast::arena::TypeExprSlice::empty(),
+            needs_span: None,
+            fails_span: None,
             body: nsl_ast::stmt::Block {
-                stmts: vec![],
+                stmts: nsl_ast::arena::StmtSlice::empty(),
                 span: Span::dummy(),
             },
             span: Span::dummy(),
         };
 
-        let info = ExportInfo::from_fn_def(&fn_def, "forward", "forward", &interner);
+        let info = ExportInfo::from_fn_def(&arena, &fn_def, "forward", "forward", &interner);
         assert_eq!(info.symbol_name, "forward");
         assert_eq!(info.raw_name, "forward");
         assert_eq!(info.params.len(), 1);

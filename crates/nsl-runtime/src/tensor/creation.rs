@@ -15,7 +15,7 @@ use super::NslTensor;
 /// The random creation functions do not use it: their values must not be
 /// frozen.
 pub(crate) fn constant(ptr: i64) -> i64 {
-    #[cfg(feature = "interop")]
+    #[cfg(feature = "interop-onnx")]
     crate::trace::record_constant(ptr);
     ptr
 }

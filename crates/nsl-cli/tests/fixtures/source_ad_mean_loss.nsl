@@ -4,7 +4,7 @@
 # the trained weights are a function of the gradient's size.
 
 model Lin:
-    w: Tensor = (arange(16).reshape([4, 4])) * 0.05 - full([4, 4], 0.3)
+    param w: Tensor = (arange(16).reshape([4, 4])) * 0.05 - full([4, 4], 0.3)
 
     fn forward(self, x: Tensor) -> Tensor:
         return x @ self.w

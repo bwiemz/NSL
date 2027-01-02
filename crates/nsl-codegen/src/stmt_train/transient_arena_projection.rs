@@ -32,11 +32,11 @@ use crate::wengert::VarId;
 /// reads; names are the driver's.
 pub(crate) struct TransientArenaInputs<'a> {
     /// The final adjoint tape (post-CCR splice and last-use frees).
-    pub(crate) adjoint: &'a crate::wengert::WengertList,
+    pub(crate) adjoint: &'a crate::wengert::WengertTape,
     /// Whether the CSLA window schedule is active (its calibration shares the element hints).
     pub(crate) csla_active: bool,
     /// The forward tape the adjoint was generated from.
-    pub(crate) effective_primal: &'a crate::wengert::WengertList,
+    pub(crate) effective_primal: &'a crate::wengert::WengertTape,
     /// The forward extractor (var nodes, named parameters, known dims).
     pub(crate) extractor: &'a crate::source_ad::WengertExtractor<'a>,
     /// The adjoint generator (primal → adjoint VarId map).
@@ -214,15 +214,14 @@ impl Compiler<'_> {
                 let input_leaves: std::collections::HashSet<
                     crate::wengert::VarId,
                 > = effective_primal
-                    .ops
                     .iter()
                     .filter(|o| {
                         matches!(o.op, crate::wengert::PrimalOp::Input(_))
                     })
                     .map(|o| o.result)
                     .collect();
-                for op in &effective_primal.ops {
-                    let crate::wengert::PrimalOp::Passthrough(n) = &op.op else {
+                for op in effective_primal.iter() {
+                    let crate::wengert::PrimalOp::Passthrough(n) = op.op else {
                         continue;
                     };
                     let Some(field) = n.strip_prefix("dict_get:") else {
@@ -314,7 +313,7 @@ impl Compiler<'_> {
                 elem_hints.len(),
                 shape_elems.len(),
                 propagated.len(),
-                effective_primal.ops.len() + adjoint.ops.len(),
+                effective_primal.len() + adjoint.len(),
             );
             // Milestone C: SCHEDULED. The pass scans BOTH lists
             // (birth/death liveness over the concatenated
@@ -412,11 +411,9 @@ impl Compiler<'_> {
                             continue;
                         }
                         let producer = adjoint
-                            .ops
-                            .iter()
-                            .chain(effective_primal.ops.iter())
-                            .find(|o| o.result == *v);
-                        let kind = match producer.map(|o| &o.op) {
+                            .find_producer(*v)
+                            .or_else(|| effective_primal.find_producer(*v));
+                        let kind = match producer.map(|o| o.op) {
                             Some(crate::wengert::PrimalOp::Passthrough(n)) => {
                                 format!(
                                     "Passthrough:{}",
@@ -454,10 +451,8 @@ impl Compiler<'_> {
                         {
                             continue;
                         }
-                        if let Some(o) =
-                            effective_primal.ops.iter().find(|o| o.result == t.var)
-                        {
-                            let kind = match &o.op {
+                        if let Some(o) = effective_primal.find_producer(t.var) {
+                            let kind = match o.op {
                                 crate::wengert::PrimalOp::Passthrough(n) => {
                                     format!(
                                         "Passthrough:{}",
@@ -484,7 +479,8 @@ impl Compiler<'_> {
                     // after the first is usually just downstream
                     // starvation.
                     let mut shown = 0;
-                    for (i, o) in effective_primal.ops.iter().enumerate() {
+                    for o in effective_primal.iter() {
+                        let i = o.idx;
                         if shown >= 15 {
                             break;
                         }
@@ -502,7 +498,7 @@ impl Compiler<'_> {
                         // Const-lattice ops (non-tensor results)
                         // are not stalls; their state is invisible
                         // to shape_elems by design.
-                        if let crate::wengert::PrimalOp::Passthrough(n) = &o.op
+                        if let crate::wengert::PrimalOp::Passthrough(n) = o.op
                             && matches!(
                                 n.as_str(),
                                 "shape" | "subscript" | "int" | "float" | "list"
@@ -519,7 +515,7 @@ impl Compiler<'_> {
                                 None => format!("v{v}:?"),
                             })
                             .collect();
-                        let kind = match &o.op {
+                        let kind = match o.op {
                             crate::wengert::PrimalOp::Passthrough(n) => {
                                 format!("Passthrough:{n}")
                             }
@@ -533,11 +529,9 @@ impl Compiler<'_> {
                         );
                         shown += 1;
                     }
-                    // Where dims get LOST (result Numel): the
-                    // dims-loss point poisons everything downstream
-                    // into numel-land even when counts survive.
                     let mut shown = 0;
-                    for (i, o) in effective_primal.ops.iter().enumerate() {
+                    for o in effective_primal.iter() {
+                        let i = o.idx;
                         if shown >= 12 {
                             break;
                         }
@@ -555,7 +549,7 @@ impl Compiler<'_> {
                                 None => format!("v{v}:?"),
                             })
                             .collect();
-                        let kind = match &o.op {
+                        let kind = match o.op {
                             crate::wengert::PrimalOp::Passthrough(n) => {
                                 format!("Passthrough:{n}")
                             }
@@ -573,10 +567,8 @@ impl Compiler<'_> {
                 if std::env::var("NSL_ARENA_DEBUG").ok().as_deref() == Some("1") {
                     for p in &placements {
                         let kind = adjoint
-                            .ops
-                            .iter()
-                            .find(|o| o.result == p.var)
-                            .map(|o| match &o.op {
+                            .find_producer(p.var)
+                            .map(|o| match o.op {
                                 crate::wengert::PrimalOp::Passthrough(n) => {
                                     format!("Passthrough:{n}")
                                 }
@@ -588,19 +580,15 @@ impl Compiler<'_> {
                             })
                             .unwrap_or_else(|| "<none>".into());
                         let inputs_desc = adjoint
-                            .ops
-                            .iter()
-                            .find(|o| o.result == p.var)
+                            .find_producer(p.var)
                             .map(|o| {
                                 o.inputs
                                     .iter()
                                     .map(|v| {
                                         let pk = adjoint
-                                            .ops
-                                            .iter()
-                                            .chain(effective_primal.ops.iter())
-                                            .find(|q| q.result == *v)
-                                            .map(|q| match &q.op {
+                                            .find_producer(*v)
+                                            .or_else(|| effective_primal.find_producer(*v))
+                                            .map(|q| match q.op {
                                                 crate::wengert::PrimalOp::Passthrough(n) => n.clone(),
                                                 other => format!("{other:?}")
                                                     .split([' ', '{', '('])

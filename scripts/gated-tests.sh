@@ -27,5 +27,5 @@ required=$(awk '
 
 targets=()
 for t in $gated $required; do targets+=(--test "$t"); done
-echo "gated-tests: ${#targets[@]} nsl-codegen targets under --features test-helpers" >&2
-exec cargo test -p nsl-codegen --features test-helpers --no-fail-fast "${targets[@]}" "$@"
+echo "gated-tests: ${#targets[@]} nsl-codegen targets under --features test-helpers,experimental-all,nsl-runtime/experimental-all" >&2
+exec cargo test -p nsl-codegen --features test-helpers,experimental-all,nsl-runtime/experimental-all --no-fail-fast "${targets[@]}" "$@"

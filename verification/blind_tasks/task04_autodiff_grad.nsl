@@ -1,0 +1,24 @@
+let x = full([2, 3], 1.5)
+let w = full([3, 2], 0.5)
+let target = zeros([2, 2])
+with no_grad:
+    target = ones([2, 2]) * full([1], 2.0)
+
+let (loss, dw) = grad(w):
+    let y = silu(x @ w) * target
+    y.sum()
+
+# Finite difference check on element (0, 0)
+let eps = 0.001
+let delta = tensor([[eps, 0.0], [0.0, 0.0], [0.0, 0.0]])
+let l_plus = 0.0
+let l_minus = 0.0
+with no_grad:
+    l_plus = (silu(x @ (w + delta)) * target).sum().item()
+    l_minus = (silu(x @ (w - delta)) * target).sum().item()
+let fd_00 = (l_plus - l_minus) / (2.0 * eps)
+let ad_00 = dw.reshape([6])[0].item()
+
+let diff = abs(fd_00 - ad_00)
+assert(diff < 0.02, "autodiff vs finite diff mismatch")
+print("TASK04_PASS")

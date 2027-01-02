@@ -36,9 +36,12 @@
 
 use std::collections::HashMap;
 
-use nsl_ast::expr::{Expr, ExprKind, Arg, FStringPart, SubscriptKind, MatchArm, CompGenerator};
+use nsl_ast::arena::AstArena;
+use nsl_ast::expr::{Arg, ExprKind, FStringPart, MatchArm, SubscriptKind};
+use nsl_ast::ExprId;
 use nsl_ast::operator::BinOp;
-use nsl_ast::stmt::{Stmt, StmtKind, Block};
+use nsl_ast::stmt::{Block, StmtKind};
+use nsl_ast::{StmtId, StmtSlice};
 use nsl_ast::{NodeId, Symbol};
 
 use crate::wrga_adapter_inject::{AdapterSite, WeightUse};
@@ -103,6 +106,9 @@ pub struct RewriteContext<'a> {
     pub probe: bool,
     /// Matmuls seen per target field, by form.
     pub use_counts: HashMap<String, WeightUseCounts>,
+    /// `(old_node_id, new_node_id)` pairs emitted by `rewrite_expr` so `Compiler::type_overrides`
+    /// preserves semantic types on freshly allocated expressions.
+    pub copied_node_types: Vec<(NodeId, NodeId)>,
 }
 
 impl<'a> RewriteContext<'a> {
@@ -120,6 +126,7 @@ impl<'a> RewriteContext<'a> {
             transpose_sym: None,
             probe: false,
             use_counts: HashMap::new(),
+            copied_node_types: Vec::new(),
         }
     }
 }
@@ -134,9 +141,12 @@ pub(crate) fn count_weight_uses(
     model_name: &str,
     field: &str,
 ) -> WeightUseCounts {
+    use nsl_ast::visitor::{walk_expr, Visitor};
+
     let Some(methods) = compiler.models.model_method_bodies.get(model_name) else {
         return WeightUseCounts::default();
     };
+    let arena = compiler.model_arena(model_name);
     let probe_site = AdapterSite {
         site_id: String::new(),
         kind: AdapterKind::Lora,
@@ -151,15 +161,36 @@ pub(crate) fn count_weight_uses(
         weight_use: WeightUse::Direct,
         fusion_decision: None,
     };
+    struct ProbeVisitor<'c> {
+        ctx: RewriteContext<'c>,
+    }
+    impl Visitor for ProbeVisitor<'_> {
+        fn visit_expr(&mut self, arena: &AstArena, expr_id: ExprId) {
+            if matches!(arena.expr_kind(expr_id), ExprKind::Lambda { .. }) {
+                return;
+            }
+            walk_expr(self, arena, expr_id);
+            if let Some((site, _lhs, form)) = match_adapter_site(arena, expr_id, &self.ctx) {
+                let counts = self
+                    .ctx
+                    .use_counts
+                    .entry(site.target_field.clone())
+                    .or_default();
+                match form {
+                    WeightUse::Direct => counts.direct += 1,
+                    WeightUse::Transposed => counts.transposed += 1,
+                }
+            }
+        }
+    }
     let mut counts = WeightUseCounts::default();
     for fn_def in methods.values() {
         let mut ctx = RewriteContext::new(vec![&probe_site]);
         ctx.probe = true;
         fill_symbols(&mut ctx, compiler, model_name, fn_def);
-        for stmt in &fn_def.body.stmts {
-            let _ = rewrite_stmt(stmt.clone(), &mut ctx);
-        }
-        if let Some(c) = ctx.use_counts.get(field) {
+        let mut visitor = ProbeVisitor { ctx };
+        visitor.visit_block(arena, &fn_def.body);
+        if let Some(c) = visitor.ctx.use_counts.get(field) {
             counts.direct += c.direct;
             counts.transposed += c.transposed;
         }
@@ -176,8 +207,9 @@ fn fill_symbols(
     model_name: &str,
     fn_def: &nsl_ast::decl::FnDef,
 ) {
-    ctx.self_sym = fn_def
-        .params
+    let arena = compiler.model_arena(model_name);
+    ctx.self_sym = arena
+        .params(fn_def.params)
         .iter()
         .find(|p| compiler.resolve_sym(p.name) == "self")
         .map(|p| p.name);
@@ -236,8 +268,8 @@ pub fn rewrite_stmts_for_model(
     compiler: &mut crate::compiler::Compiler<'_>,
     model_name: &str,
     fn_def: &nsl_ast::decl::FnDef,
-    stmts: &[Stmt],
-) -> Vec<Stmt> {
+    stmts: StmtSlice,
+) -> Vec<StmtId> {
     // B.2.1 Task 3: run the LoRA forward-pass AST rewrite over each
     // statement before lowering. Only active when adapter sites target
     // this model class.
@@ -248,7 +280,7 @@ pub fn rewrite_stmts_for_model(
         .filter(|s| s.target_model == model_name)
         .collect();
     if sites_for_model.is_empty() {
-        return stmts.to_vec();
+        return compiler.model_arena(model_name).stmts(stmts).to_vec();
     }
 
     let mut ctx = RewriteContext::new(sites_for_model);
@@ -278,10 +310,11 @@ pub fn rewrite_stmts_for_model(
     ia3_order.sort_by_key(|k| (k.m, k.n, k.k, k.rank, k.target_sm));
     ctx.fused_ia3_kernel_order = ia3_order;
     fill_symbols(&mut ctx, compiler, model_name, fn_def);
-    let out: Vec<Stmt> = stmts
-        .iter()
-        .cloned()
-        .map(|s| rewrite_stmt(s, &mut ctx))
+    let arena = compiler.arena.to_mut();
+    let stmt_ids: Vec<StmtId> = arena.stmts(stmts).to_vec();
+    let out: Vec<StmtId> = stmt_ids
+        .into_iter()
+        .map(|s| rewrite_stmt(arena, s, &mut ctx))
         .collect();
     // Commit synth overrides to the compiler so compile_member_access
     // can resolve them.
@@ -289,13 +322,23 @@ pub fn rewrite_stmts_for_model(
     // B.3 Task 4: commit fused-call callee overrides so expr_as_func_name
     // can resolve them.
     compiler.synth_call_names.extend(ctx.synth_call_overrides);
+    for (old_id, new_id) in ctx.copied_node_types {
+        if let Some(ty) = compiler
+            .type_overrides
+            .get(&old_id)
+            .or_else(|| compiler.type_map.get(&old_id))
+            .cloned()
+        {
+            compiler.type_overrides.insert(new_id, ty);
+        }
+    }
     out
 }
 
 /// Is the given expression the `self` reference, given the optional
 /// known `self_sym` (from the method's `self` parameter)?
-fn is_self_expr(expr: &Expr, self_sym: Option<Symbol>) -> bool {
-    match &expr.kind {
+fn is_self_expr(arena: &AstArena, expr: ExprId, self_sym: Option<Symbol>) -> bool {
+    match arena.expr_kind(expr) {
         ExprKind::SelfRef => true,
         ExprKind::Ident(sym) => match self_sym {
             Some(ss) => *sym == ss,
@@ -306,11 +349,11 @@ fn is_self_expr(expr: &Expr, self_sym: Option<Symbol>) -> bool {
 }
 
 /// An integer literal, with or without a leading minus.
-fn int_literal(expr: &Expr) -> Option<i64> {
-    match &expr.kind {
+fn int_literal(arena: &AstArena, expr: ExprId) -> Option<i64> {
+    match arena.expr_kind(expr) {
         ExprKind::IntLiteral(n) => Some(*n),
         ExprKind::UnaryOp { op: nsl_ast::operator::UnaryOp::Neg, operand } => {
-            match &operand.kind {
+            match arena.expr_kind(*operand) {
                 ExprKind::IntLiteral(n) => Some(-*n),
                 _ => None,
             }
@@ -327,32 +370,35 @@ fn swaps_matrix_axes(a: i64, b: i64) -> bool {
 /// The weight operand of a matmul, when it is one an adapter can attach to:
 /// `self.<field>` or `self.<field>.transpose(0, 1)`. Returns the field's
 /// symbol and the form.
-fn weight_operand(right: &Expr, ctx: &RewriteContext<'_>) -> Option<(Symbol, WeightUse)> {
-    let mut right = right;
-    while let ExprKind::Paren(inner) = &right.kind {
-        right = inner;
+fn weight_operand(arena: &AstArena, mut right: ExprId, ctx: &RewriteContext<'_>) -> Option<(Symbol, WeightUse)> {
+    while let ExprKind::Paren(inner) = arena.expr_kind(right) {
+        right = *inner;
     }
-    match &right.kind {
-        ExprKind::MemberAccess { object, member } if is_self_expr(object, ctx.self_sym) => {
+    match arena.expr_kind(right) {
+        ExprKind::MemberAccess { object, member } if is_self_expr(arena, *object, ctx.self_sym) => {
             Some((*member, WeightUse::Direct))
         }
         ExprKind::Call { callee, args } => {
-            let ExprKind::MemberAccess { object, member } = &callee.kind else {
+            let ExprKind::MemberAccess { object, member } = arena.expr_kind(*callee) else {
                 return None;
             };
+            let args = arena.args(*args);
             if Some(*member) != ctx.transpose_sym || args.len() != 2 {
                 return None;
             }
             if args.iter().any(|a| a.name.is_some()) {
                 return None;
             }
-            let (a, b) = (int_literal(&args[0].value)?, int_literal(&args[1].value)?);
+            let (a, b) = (
+                int_literal(arena, args[0].value)?,
+                int_literal(arena, args[1].value)?,
+            );
             if !swaps_matrix_axes(a, b) {
                 return None;
             }
-            match &object.kind {
+            match arena.expr_kind(*object) {
                 ExprKind::MemberAccess { object: owner, member: field }
-                    if is_self_expr(owner, ctx.self_sym) =>
+                    if is_self_expr(arena, *owner, ctx.self_sym) =>
                 {
                     Some((*field, WeightUse::Transposed))
                 }
@@ -369,15 +415,16 @@ fn weight_operand(right: &Expr, ctx: &RewriteContext<'_>) -> Option<(Symbol, Wei
 ///
 /// The matcher is shared across all adapter kinds; only the synthesized
 /// replacement differs. In probe mode the site matches in either form.
-pub fn match_adapter_site<'a, 'b>(
-    expr: &'b Expr,
+pub fn match_adapter_site<'a>(
+    arena: &AstArena,
+    expr: ExprId,
     ctx: &'a RewriteContext<'a>,
-) -> Option<(&'a AdapterSite, &'b Expr, WeightUse)> {
-    let (left, right) = match &expr.kind {
-        ExprKind::BinaryOp { left, op: BinOp::MatMul, right } => (left.as_ref(), right.as_ref()),
+) -> Option<(&'a AdapterSite, ExprId, WeightUse)> {
+    let (left, right) = match arena.expr_kind(expr) {
+        ExprKind::BinaryOp { left, op: BinOp::MatMul, right } => (*left, *right),
         _ => return None,
     };
-    let (member, form) = weight_operand(right, ctx)?;
+    let (member, form) = weight_operand(arena, right, ctx)?;
     // Resolve member symbol to a string via the context's field_symbols
     // reverse lookup.
     let member_name = ctx
@@ -395,51 +442,36 @@ pub fn match_adapter_site<'a, 'b>(
 /// Build a `MemberAccess { self, <field>_name }` expression whose
 /// resolution at codegen time will come from `synth_overrides`.
 fn make_synth_member_access(
+    arena: &mut AstArena,
     ctx: &mut RewriteContext<'_>,
-    object_self: Expr,
+    object_self: ExprId,
     field_name: &str,
     span: nsl_errors::Span,
     sentinel_sym: Symbol,
-) -> Expr {
-    let node_id = NodeId::next();
-    ctx.synth_overrides
-        .insert(node_id, field_name.to_string());
-    Expr {
-        kind: ExprKind::MemberAccess {
-            object: Box::new(object_self),
+) -> ExprId {
+    let expr_id = arena.alloc_expr(
+        ExprKind::MemberAccess {
+            object: object_self,
             member: sentinel_sym,
         },
         span,
-        id: node_id,
-    }
+    );
+    let node_id = arena.expr_id(expr_id);
+    ctx.synth_overrides
+        .insert(node_id, field_name.to_string());
+    expr_id
 }
 
-fn make_self_expr(span: nsl_errors::Span) -> Expr {
-    Expr {
-        kind: ExprKind::SelfRef,
-        span,
-        id: NodeId::next(),
-    }
+fn make_self_expr(arena: &mut AstArena, span: nsl_errors::Span) -> ExprId {
+    arena.alloc_expr(ExprKind::SelfRef, span)
 }
 
-fn make_bin(op: BinOp, left: Expr, right: Expr, span: nsl_errors::Span) -> Expr {
-    Expr {
-        kind: ExprKind::BinaryOp {
-            left: Box::new(left),
-            op,
-            right: Box::new(right),
-        },
-        span,
-        id: NodeId::next(),
-    }
+fn make_bin(arena: &mut AstArena, op: BinOp, left: ExprId, right: ExprId, span: nsl_errors::Span) -> ExprId {
+    arena.alloc_expr(ExprKind::BinaryOp { left, op, right }, span)
 }
 
-fn make_float(v: f64, span: nsl_errors::Span) -> Expr {
-    Expr {
-        kind: ExprKind::FloatLiteral(v),
-        span,
-        id: NodeId::next(),
-    }
+fn make_float(arena: &mut AstArena, v: f64, span: nsl_errors::Span) -> ExprId {
+    arena.alloc_expr(ExprKind::FloatLiteral(v), span)
 }
 
 /// Whether an adapter site may be rewritten to the fused single-FFI call.
@@ -470,20 +502,21 @@ pub(crate) fn fused_path_selected(target_sm: Option<u32>) -> bool {
 /// Renamed from its B.2.1 name to preserve the dispatch seam; the
 /// unfused body now lives in `synthesize_lora_unfused_triple`.
 pub fn synthesize_lora_adapted(
-    original: Expr,
-    lhs: &Expr,
+    arena: &mut AstArena,
+    original: ExprId,
+    lhs: ExprId,
     site: &AdapterSite,
     ctx: &mut RewriteContext<'_>,
-) -> Expr {
+) -> ExprId {
     let is_fused = matches!(
         site.fusion_decision,
         Some(crate::wrga_fusion::FusionTarget::EpilogueFusedLora { .. })
     );
     let sm_ok = fused_path_selected(ctx.target_sm);
     if is_fused && sm_ok && lora_kernel_handle(site, ctx).is_some() {
-        return synthesize_lora_fused_call(original, lhs, site, ctx);
+        return synthesize_lora_fused_call(arena, original, lhs, site, ctx);
     }
-    synthesize_lora_unfused_triple(original, lhs, site, ctx)
+    synthesize_lora_unfused_triple(arena, original, lhs, site, ctx)
 }
 
 /// The runtime handle of the fused LoRA kernel synthesized for `site`'s
@@ -535,12 +568,13 @@ fn gatedlora_kernel_handle(site: &AdapterSite, ctx: &RewriteContext<'_>) -> Opti
 /// sentinel Symbol; the real FFI name is stashed in
 /// `ctx.synth_call_overrides` keyed by the callee's NodeId.
 pub fn synthesize_lora_fused_call(
-    original: Expr,
-    lhs: &Expr,
+    arena: &mut AstArena,
+    original: ExprId,
+    lhs: ExprId,
     site: &AdapterSite,
     ctx: &mut RewriteContext<'_>,
-) -> Expr {
-    let span = original.span;
+) -> ExprId {
+    let span = arena.expr_span(original);
     let sentinel = ctx
         .field_symbols
         .values()
@@ -549,21 +583,21 @@ pub fn synthesize_lora_fused_call(
         .expect("RewriteContext must have at least one field symbol");
 
     // Recover `self.W` from the original `x @ self.W` matmul we're replacing.
-    let self_w = match &original.kind {
-        ExprKind::BinaryOp { right, .. } => (**right).clone(),
+    let self_w = match arena.expr_kind(original) {
+        ExprKind::BinaryOp { right, .. } => *right,
         _ => {
             // Shouldn't happen — `match_adapter_site` guarantees a
             // matmul-shaped original.  Fall back to unfused to be safe.
-            return synthesize_lora_unfused_triple(original, lhs, site, ctx);
+            return synthesize_lora_unfused_triple(arena, original, lhs, site, ctx);
         }
     };
 
     let a_name = format!("lora_A_{}", site.site_id);
     let b_name = format!("lora_B_{}", site.site_id);
-    let self_a = make_self_expr(span);
-    let ma_a = make_synth_member_access(ctx, self_a, &a_name, span, sentinel);
-    let self_b = make_self_expr(span);
-    let ma_b = make_synth_member_access(ctx, self_b, &b_name, span, sentinel);
+    let self_a = make_self_expr(arena, span);
+    let ma_a = make_synth_member_access(arena, ctx, self_a, &a_name, span, sentinel);
+    let self_b = make_self_expr(arena, span);
+    let ma_b = make_synth_member_access(arena, ctx, self_b, &b_name, span, sentinel);
 
     let rank = site.rank.max(1) as f64;
     let alpha = site.alpha.max(1) as f64;
@@ -576,58 +610,36 @@ pub fn synthesize_lora_fused_call(
 
     // Build the callee Ident with a sentinel symbol + override entry
     // pointing at the FFI name.
-    let callee_id = NodeId::next();
+    let callee = arena.alloc_expr(ExprKind::Ident(sentinel), span);
+    let callee_id = arena.expr_id(callee);
     ctx.synth_call_overrides
         .insert(callee_id, "nsl_adapter_fused_lora_matmul".to_string());
-    let callee = Expr {
-        kind: ExprKind::Ident(sentinel),
-        span,
-        id: callee_id,
-    };
 
-    let args = vec![
-        Arg { name: None, value: lhs.clone(), span },
+    let scale_lit = make_float(arena, scale, span);
+    let kh_lit = arena.alloc_expr(ExprKind::IntLiteral(kernel_handle), span);
+    let args = arena.alloc_args([
+        Arg { name: None, value: lhs, span },
         Arg { name: None, value: self_w, span },
         Arg { name: None, value: ma_a, span },
         Arg { name: None, value: ma_b, span },
-        Arg {
-            name: None,
-            value: make_float(scale, span),
-            span,
-        },
-        Arg {
-            name: None,
-            value: Expr {
-                kind: ExprKind::IntLiteral(kernel_handle),
-                span,
-                id: NodeId::next(),
-            },
-            span,
-        },
-    ];
+        Arg { name: None, value: scale_lit, span },
+        Arg { name: None, value: kh_lit, span },
+    ]);
 
-    Expr {
-        kind: ExprKind::Call {
-            callee: Box::new(callee),
-            args,
-        },
-        span,
-        id: NodeId::next(),
-    }
+    arena.alloc_expr(ExprKind::Call { callee, args }, span)
 }
 
 /// B.2.1's original body, preserved verbatim.  Synthesize
 /// `original + ((lhs @ self.lora_A_<site>) @ self.lora_B_<site>) * scale`.
 /// `original` is the already-recursively-rewritten `x @ self.W` matmul.
-/// `lhs` is a reference to the (already-rewritten) x expression — it
-/// will be cloned for the second matmul chain.
 pub fn synthesize_lora_unfused_triple(
-    original: Expr,
-    lhs: &Expr,
+    arena: &mut AstArena,
+    original: ExprId,
+    lhs: ExprId,
     site: &AdapterSite,
     ctx: &mut RewriteContext<'_>,
-) -> Expr {
-    let span = original.span;
+) -> ExprId {
+    let span = arena.expr_span(original);
     // Sentinel Symbol: reuse any Symbol from field_symbols (any arbitrary
     // interned symbol works — the override map overrides its resolution).
     let sentinel = ctx
@@ -640,20 +652,21 @@ pub fn synthesize_lora_unfused_triple(
     let a_name = format!("lora_A_{}", site.site_id);
     let b_name = format!("lora_B_{}", site.site_id);
 
-    let self_a = make_self_expr(span);
-    let ma_a = make_synth_member_access(ctx, self_a, &a_name, span, sentinel);
-    let x_at_a = make_bin(BinOp::MatMul, lhs.clone(), ma_a, span);
+    let self_a = make_self_expr(arena, span);
+    let ma_a = make_synth_member_access(arena, ctx, self_a, &a_name, span, sentinel);
+    let x_at_a = make_bin(arena, BinOp::MatMul, lhs, ma_a, span);
 
-    let self_b = make_self_expr(span);
-    let ma_b = make_synth_member_access(ctx, self_b, &b_name, span, sentinel);
-    let xa_at_b = make_bin(BinOp::MatMul, x_at_a, ma_b, span);
+    let self_b = make_self_expr(arena, span);
+    let ma_b = make_synth_member_access(arena, ctx, self_b, &b_name, span, sentinel);
+    let xa_at_b = make_bin(arena, BinOp::MatMul, x_at_a, ma_b, span);
 
     let rank = site.rank.max(1) as f64;
     let alpha = site.alpha.max(1) as f64;
     let scale = alpha / rank;
-    let scaled = make_bin(BinOp::Mul, xa_at_b, make_float(scale, span), span);
+    let scale_lit = make_float(arena, scale, span);
+    let scaled = make_bin(arena, BinOp::Mul, xa_at_b, scale_lit, span);
 
-    make_bin(BinOp::Add, original, scaled, span)
+    make_bin(arena, BinOp::Add, original, scaled, span)
 }
 
 /// Synthesize `(original) * self.ia3_scale_<site>`.
@@ -664,19 +677,20 @@ pub fn synthesize_lora_unfused_triple(
 /// Broadcast semantics: matmul result has shape `[..., d_out]`, scale has
 /// shape `[d_out]`, standard NSL tensor broadcasting applies.
 pub fn synthesize_ia3_adapted(
-    original: Expr,
+    arena: &mut AstArena,
+    original: ExprId,
     site: &AdapterSite,
     ctx: &mut RewriteContext<'_>,
-) -> Expr {
+) -> ExprId {
     let is_fused = matches!(
         site.fusion_decision,
         Some(crate::wrga_fusion::FusionTarget::ActivationFusedIa3)
     );
     let sm_ok = fused_path_selected(ctx.target_sm);
     if is_fused && sm_ok && ia3_kernel_handle(site, ctx).is_some() {
-        return synthesize_ia3_fused_call(original, site, ctx);
+        return synthesize_ia3_fused_call(arena, original, site, ctx);
     }
-    synthesize_ia3_unfused_mul(original, site, ctx)
+    synthesize_ia3_unfused_mul(arena, original, site, ctx)
 }
 
 /// As [`lora_kernel_handle`], for IA³: its handles follow the LoRA and
@@ -699,11 +713,12 @@ fn ia3_kernel_handle(site: &AdapterSite, ctx: &RewriteContext<'_>) -> Option<i64
 /// B.3 Task 4: single-Call fused IA³ entry —
 /// `nsl_adapter_fused_ia3_matmul(x, self.W, self.ia3_scale_<site>, handle)`.
 pub fn synthesize_ia3_fused_call(
-    original: Expr,
+    arena: &mut AstArena,
+    original: ExprId,
     site: &AdapterSite,
     ctx: &mut RewriteContext<'_>,
-) -> Expr {
-    let span = original.span;
+) -> ExprId {
+    let span = arena.expr_span(original);
     let sentinel = ctx
         .field_symbols
         .values()
@@ -711,60 +726,43 @@ pub fn synthesize_ia3_fused_call(
         .copied()
         .expect("RewriteContext must have at least one field symbol");
 
-    let (lhs_expr, self_w) = match &original.kind {
-        ExprKind::BinaryOp { left, right, .. } => ((**left).clone(), (**right).clone()),
-        _ => return synthesize_ia3_unfused_mul(original, site, ctx),
+    let (lhs_expr, self_w) = match arena.expr_kind(original) {
+        ExprKind::BinaryOp { left, right, .. } => (*left, *right),
+        _ => return synthesize_ia3_unfused_mul(arena, original, site, ctx),
     };
 
     let scale_name = format!("ia3_scale_{}", site.site_id);
-    let self_s = make_self_expr(span);
-    let ma_scale = make_synth_member_access(ctx, self_s, &scale_name, span, sentinel);
+    let self_s = make_self_expr(arena, span);
+    let ma_scale = make_synth_member_access(arena, ctx, self_s, &scale_name, span, sentinel);
 
     // -1 is unreachable from `synthesize_ia3_adapted`, which takes this path
     // only for a site with a kernel.
     let kernel_handle: i64 = ia3_kernel_handle(site, ctx).unwrap_or(-1);
 
-    let callee_id = NodeId::next();
+    let callee = arena.alloc_expr(ExprKind::Ident(sentinel), span);
+    let callee_id = arena.expr_id(callee);
     ctx.synth_call_overrides
         .insert(callee_id, "nsl_adapter_fused_ia3_matmul".to_string());
-    let callee = Expr {
-        kind: ExprKind::Ident(sentinel),
-        span,
-        id: callee_id,
-    };
 
-    let args = vec![
+    let kh_lit = arena.alloc_expr(ExprKind::IntLiteral(kernel_handle), span);
+    let args = arena.alloc_args([
         Arg { name: None, value: lhs_expr, span },
         Arg { name: None, value: self_w, span },
         Arg { name: None, value: ma_scale, span },
-        Arg {
-            name: None,
-            value: Expr {
-                kind: ExprKind::IntLiteral(kernel_handle),
-                span,
-                id: NodeId::next(),
-            },
-            span,
-        },
-    ];
+        Arg { name: None, value: kh_lit, span },
+    ]);
 
-    Expr {
-        kind: ExprKind::Call {
-            callee: Box::new(callee),
-            args,
-        },
-        span,
-        id: NodeId::next(),
-    }
+    arena.alloc_expr(ExprKind::Call { callee, args }, span)
 }
 
 /// B.2.1's original IA³ body, preserved verbatim.
 pub fn synthesize_ia3_unfused_mul(
-    original: Expr,
+    arena: &mut AstArena,
+    original: ExprId,
     site: &AdapterSite,
     ctx: &mut RewriteContext<'_>,
-) -> Expr {
-    let span = original.span;
+) -> ExprId {
+    let span = arena.expr_span(original);
     let sentinel = ctx
         .field_symbols
         .values()
@@ -773,10 +771,10 @@ pub fn synthesize_ia3_unfused_mul(
         .expect("RewriteContext must have at least one field symbol");
 
     let scale_name = format!("ia3_scale_{}", site.site_id);
-    let self_s = make_self_expr(span);
-    let ma_scale = make_synth_member_access(ctx, self_s, &scale_name, span, sentinel);
+    let self_s = make_self_expr(arena, span);
+    let ma_scale = make_synth_member_access(arena, ctx, self_s, &scale_name, span, sentinel);
 
-    make_bin(BinOp::Mul, original, ma_scale, span)
+    make_bin(arena, BinOp::Mul, original, ma_scale, span)
 }
 
 /// B.3.1: synthesize a single `Call` to `nsl_adapter_fused_gatedlora_matmul`
@@ -792,12 +790,13 @@ pub fn synthesize_ia3_unfused_mul(
 /// avoid colliding with LoRA handles of the same shape); it is `-1` when the
 /// key is not registered.
 pub fn synthesize_gatedlora_fused_call(
-    original: Expr,
-    lhs: &Expr,
+    arena: &mut AstArena,
+    original: ExprId,
+    lhs: ExprId,
     site: &AdapterSite,
     ctx: &mut RewriteContext<'_>,
-) -> Expr {
-    let span = original.span;
+) -> ExprId {
+    let span = arena.expr_span(original);
     let sentinel = ctx
         .field_symbols
         .values()
@@ -806,12 +805,12 @@ pub fn synthesize_gatedlora_fused_call(
         .expect("RewriteContext must have at least one field symbol");
 
     // Recover `self.W` from the original `x @ self.W` matmul.
-    let self_w = match &original.kind {
-        ExprKind::BinaryOp { right, .. } => (**right).clone(),
+    let self_w = match arena.expr_kind(original) {
+        ExprKind::BinaryOp { right, .. } => *right,
         _ => {
             // Shouldn't happen — match_adapter_site guarantees a
             // matmul-shaped original.  Fall back to unfused to be safe.
-            return synthesize_gatedlora_unfused(original, lhs, site, ctx);
+            return synthesize_gatedlora_unfused(arena, original, lhs, site, ctx);
         }
     };
 
@@ -819,12 +818,12 @@ pub fn synthesize_gatedlora_fused_call(
     let b_name = format!("lora_B_{}", site.site_id);
     let g_name = format!("gate_{}", site.site_id);
 
-    let self_a = make_self_expr(span);
-    let ma_a = make_synth_member_access(ctx, self_a, &a_name, span, sentinel);
-    let self_b = make_self_expr(span);
-    let ma_b = make_synth_member_access(ctx, self_b, &b_name, span, sentinel);
-    let self_g = make_self_expr(span);
-    let ma_g = make_synth_member_access(ctx, self_g, &g_name, span, sentinel);
+    let self_a = make_self_expr(arena, span);
+    let ma_a = make_synth_member_access(arena, ctx, self_a, &a_name, span, sentinel);
+    let self_b = make_self_expr(arena, span);
+    let ma_b = make_synth_member_access(arena, ctx, self_b, &b_name, span, sentinel);
+    let self_g = make_self_expr(arena, span);
+    let ma_g = make_synth_member_access(arena, ctx, self_g, &g_name, span, sentinel);
 
     let rank = site.rank.max(1) as f64;
     let alpha = site.alpha.max(1) as f64;
@@ -832,69 +831,33 @@ pub fn synthesize_gatedlora_fused_call(
 
     let kernel_handle: i64 = gatedlora_kernel_handle(site, ctx).unwrap_or(-1);
 
-    let callee_id = NodeId::next();
+    let callee = arena.alloc_expr(ExprKind::Ident(sentinel), span);
+    let callee_id = arena.expr_id(callee);
     ctx.synth_call_overrides
         .insert(callee_id, "nsl_adapter_fused_gatedlora_matmul".to_string());
-    let callee = Expr {
-        kind: ExprKind::Ident(sentinel),
-        span,
-        id: callee_id,
-    };
 
-    let args = vec![
-        Arg { name: None, value: lhs.clone(), span },
+    let scale_lit = make_float(arena, scale, span);
+    let kh_lit = arena.alloc_expr(ExprKind::IntLiteral(kernel_handle), span);
+    let args = arena.alloc_args([
+        Arg { name: None, value: lhs, span },
         Arg { name: None, value: self_w, span },
         Arg { name: None, value: ma_a, span },
         Arg { name: None, value: ma_b, span },
-        Arg { name: None, value: make_float(scale, span), span },
+        Arg { name: None, value: scale_lit, span },
         Arg { name: None, value: ma_g, span },
-        Arg {
-            name: None,
-            value: Expr {
-                kind: ExprKind::IntLiteral(kernel_handle),
-                span,
-                id: NodeId::next(),
-            },
-            span,
-        },
-    ];
+        Arg { name: None, value: kh_lit, span },
+    ]);
 
-    Expr {
-        kind: ExprKind::Call {
-            callee: Box::new(callee),
-            args,
-        },
-        span,
-        id: NodeId::next(),
-    }
+    arena.alloc_expr(ExprKind::Call { callee, args }, span)
 }
 
-/// Synthesize
-/// `original + sigmoid(self.gate_<site>) * ((x @ self.lora_A_<site>) @ self.lora_B_<site>) * scale`.
-///
-/// # Step-0 invariant (LOAD-BEARING — DO NOT REMOVE)
-///
-/// `gate_<site>` is initialized to zeros. `sigmoid(0) == 0.5`, NOT 0.
-/// The gate is HALF-OPEN at step 0. Base-model equivalence at step 0
-/// depends ENTIRELY on `lora_B = 0` zeroing the entire adapter
-/// contribution. If `lora_B`'s init is changed from zero, the equivalence
-/// invariant breaks silently. Task 5 Build 4 is the load-bearing runtime
-/// assertion that catches such regressions.
-///
-/// # Fused-dispatch (B.3.1)
-///
-/// When `site.fusion_decision == Some(EpilogueFusedGatedLora)` AND
-/// `ctx.target_sm >= 80`, emits a single `Call` to
-/// `nsl_adapter_fused_gatedlora_matmul(x, W, A, B, scale, gate, kernel_handle)`
-/// instead of the AST sigmoid+triple+scale expression.  The kernel handle is
-/// resolved via `ctx.fused_gatedlora_kernel_order` (see
-/// `synthesize_gatedlora_fused_call`), not stubbed.
 pub fn synthesize_gatedlora_adapted(
-    original: Expr,
-    lhs: &Expr,
+    arena: &mut AstArena,
+    original: ExprId,
+    lhs: ExprId,
     site: &AdapterSite,
     ctx: &mut RewriteContext<'_>,
-) -> Expr {
+) -> ExprId {
     // Fused-dispatch branch (B.3.1): mirror synthesize_lora_adapted's pattern.
     let is_fused = matches!(
         site.fusion_decision,
@@ -902,21 +865,22 @@ pub fn synthesize_gatedlora_adapted(
     );
     let sm_ok = fused_path_selected(ctx.target_sm);
     if is_fused && sm_ok && gatedlora_kernel_handle(site, ctx).is_some() {
-        return synthesize_gatedlora_fused_call(original, lhs, site, ctx);
+        return synthesize_gatedlora_fused_call(arena, original, lhs, site, ctx);
     }
-    synthesize_gatedlora_unfused(original, lhs, site, ctx)
+    synthesize_gatedlora_unfused(arena, original, lhs, site, ctx)
 }
 
 /// Unfused GatedLoRA body, preserved verbatim from B.3.
 /// Synthesize
 /// `original + sigmoid(self.gate_<site>) * ((x @ self.lora_A_<site>) @ self.lora_B_<site>) * scale`.
 pub fn synthesize_gatedlora_unfused(
-    original: Expr,
-    lhs: &Expr,
+    arena: &mut AstArena,
+    original: ExprId,
+    lhs: ExprId,
     site: &AdapterSite,
     ctx: &mut RewriteContext<'_>,
-) -> Expr {
-    let span = original.span;
+) -> ExprId {
+    let span = arena.expr_span(original);
     let sentinel = ctx
         .field_symbols
         .values()
@@ -929,152 +893,167 @@ pub fn synthesize_gatedlora_unfused(
     let g_name = format!("gate_{}", site.site_id);
 
     // LoRA contribution: (x @ A) @ B
-    let self_a = make_self_expr(span);
-    let ma_a = make_synth_member_access(ctx, self_a, &a_name, span, sentinel);
-    let x_at_a = make_bin(BinOp::MatMul, lhs.clone(), ma_a, span);
+    let self_a = make_self_expr(arena, span);
+    let ma_a = make_synth_member_access(arena, ctx, self_a, &a_name, span, sentinel);
+    let x_at_a = make_bin(arena, BinOp::MatMul, lhs, ma_a, span);
 
-    let self_b = make_self_expr(span);
-    let ma_b = make_synth_member_access(ctx, self_b, &b_name, span, sentinel);
-    let xa_at_b = make_bin(BinOp::MatMul, x_at_a, ma_b, span);
+    let self_b = make_self_expr(arena, span);
+    let ma_b = make_synth_member_access(arena, ctx, self_b, &b_name, span, sentinel);
+    let xa_at_b = make_bin(arena, BinOp::MatMul, x_at_a, ma_b, span);
 
     // sigmoid(self.gate_<site>)
-    let self_g = make_self_expr(span);
-    let ma_g = make_synth_member_access(ctx, self_g, &g_name, span, sentinel);
+    let self_g = make_self_expr(arena, span);
+    let ma_g = make_synth_member_access(arena, ctx, self_g, &g_name, span, sentinel);
     let sigmoid_sym = ctx
         .field_symbols
         .values()
         .next()
         .copied()
         .expect("sentinel symbol required");
-    // Build sigmoid callee as a plain Ident. Codegen's expr::calls
-    // resolves "sigmoid" by name, so we need an Ident whose Symbol
-    // stringifies to "sigmoid" — use the compiler's synth_member_names
-    // override is not available for Call callees; instead, the caller
-    // is expected to resolve the sigmoid symbol via the shared interner
-    // and place it in `field_symbols` under the key "sigmoid" BEFORE
-    // invoking the rewrite. Production callers (adapter_inject pipeline)
-    // must ensure this. In unit tests we register it explicitly.
     let sigmoid_ident_sym = ctx
         .field_symbols
         .get("sigmoid")
         .copied()
         .unwrap_or(sigmoid_sym);
-    let sigmoid_callee = Expr {
-        kind: ExprKind::Ident(sigmoid_ident_sym),
-        span,
-        id: NodeId::next(),
-    };
-    let sigmoid_call = Expr {
-        kind: ExprKind::Call {
-            callee: Box::new(sigmoid_callee),
-            args: vec![Arg { name: None, value: ma_g, span }],
+    let sigmoid_callee = arena.alloc_expr(ExprKind::Ident(sigmoid_ident_sym), span);
+    let sigmoid_args = arena.alloc_args([Arg { name: None, value: ma_g, span }]);
+    let sigmoid_call = arena.alloc_expr(
+        ExprKind::Call {
+            callee: sigmoid_callee,
+            args: sigmoid_args,
         },
         span,
-        id: NodeId::next(),
-    };
+    );
 
     // sigmoid(gate) * ((x @ A) @ B)
-    let gated = make_bin(BinOp::Mul, sigmoid_call, xa_at_b, span);
+    let gated = make_bin(arena, BinOp::Mul, sigmoid_call, xa_at_b, span);
 
     let rank = site.rank.max(1) as f64;
     let alpha = site.alpha.max(1) as f64;
     let scale = alpha / rank;
-    let scaled = make_bin(BinOp::Mul, gated, make_float(scale, span), span);
+    let scale_lit = make_float(arena, scale, span);
+    let scaled = make_bin(arena, BinOp::Mul, gated, scale_lit, span);
 
-    make_bin(BinOp::Add, original, scaled, span)
+    make_bin(arena, BinOp::Add, original, scaled, span)
 }
 
 /// Post-order recursive walk. Recurses into children first, THEN checks
 /// pattern and may replace the current node with a synthesized adapted
 /// expression. This avoids re-visiting the synthesized output.
-pub fn rewrite_expr(mut expr: Expr, ctx: &mut RewriteContext<'_>) -> Expr {
+pub fn rewrite_expr(
+    arena: &mut AstArena,
+    expr_id: ExprId,
+    ctx: &mut RewriteContext<'_>,
+) -> ExprId {
+    let span = arena.expr_span(expr_id);
     // Recurse into children first.
-    expr.kind = match expr.kind {
+    let new_kind = match arena.expr_kind(expr_id).clone() {
         ExprKind::BinaryOp { left, op, right } => ExprKind::BinaryOp {
-            left: Box::new(rewrite_expr(*left, ctx)),
+            left: rewrite_expr(arena, left, ctx),
             op,
-            right: Box::new(rewrite_expr(*right, ctx)),
+            right: rewrite_expr(arena, right, ctx),
         },
         ExprKind::UnaryOp { op, operand } => ExprKind::UnaryOp {
             op,
-            operand: Box::new(rewrite_expr(*operand, ctx)),
+            operand: rewrite_expr(arena, operand, ctx),
         },
         ExprKind::Pipe { left, right } => ExprKind::Pipe {
-            left: Box::new(rewrite_expr(*left, ctx)),
-            right: Box::new(rewrite_expr(*right, ctx)),
+            left: rewrite_expr(arena, left, ctx),
+            right: rewrite_expr(arena, right, ctx),
         },
         ExprKind::MemberAccess { object, member } => ExprKind::MemberAccess {
-            object: Box::new(rewrite_expr(*object, ctx)),
+            object: rewrite_expr(arena, object, ctx),
             member,
         },
         ExprKind::Subscript { object, index } => ExprKind::Subscript {
-            object: Box::new(rewrite_expr(*object, ctx)),
-            index: Box::new(rewrite_subscript(*index, ctx)),
+            object: rewrite_expr(arena, object, ctx),
+            index: rewrite_subscript(arena, index, ctx),
         },
-        ExprKind::Call { callee, args } => ExprKind::Call {
-            callee: Box::new(rewrite_expr(*callee, ctx)),
-            args: args
+        ExprKind::Call { callee, args } => {
+            let callee = rewrite_expr(arena, callee, ctx);
+            let old_args: Vec<Arg> = arena.args(args).to_vec();
+            let new_args: Vec<Arg> = old_args
                 .into_iter()
-                .map(|a| Arg { name: a.name, value: rewrite_expr(a.value, ctx), span: a.span })
-                .collect(),
-        },
+                .map(|a| Arg {
+                    name: a.name,
+                    value: rewrite_expr(arena, a.value, ctx),
+                    span: a.span,
+                })
+                .collect();
+            let args = arena.alloc_args(new_args);
+            ExprKind::Call { callee, args }
+        }
         ExprKind::ListLiteral(items) => {
-            ExprKind::ListLiteral(items.into_iter().map(|e| rewrite_expr(e, ctx)).collect())
+            let old: Vec<ExprId> = arena.exprs(items).to_vec();
+            let new_ids: Vec<ExprId> = old.into_iter().map(|e| rewrite_expr(arena, e, ctx)).collect();
+            ExprKind::ListLiteral(arena.alloc_exprs(new_ids))
         }
         ExprKind::TupleLiteral(items) => {
-            ExprKind::TupleLiteral(items.into_iter().map(|e| rewrite_expr(e, ctx)).collect())
+            let old: Vec<ExprId> = arena.exprs(items).to_vec();
+            let new_ids: Vec<ExprId> = old.into_iter().map(|e| rewrite_expr(arena, e, ctx)).collect();
+            ExprKind::TupleLiteral(arena.alloc_exprs(new_ids))
         }
-        ExprKind::DictLiteral(pairs) => ExprKind::DictLiteral(
-            pairs
+        ExprKind::DictLiteral(pairs) => {
+            let old: Vec<(ExprId, ExprId)> = arena.pair_exprs(pairs).to_vec();
+            let new_pairs: Vec<(ExprId, ExprId)> = old
                 .into_iter()
-                .map(|(k, v)| (rewrite_expr(k, ctx), rewrite_expr(v, ctx)))
-                .collect(),
-        ),
-        ExprKind::FString(parts) => ExprKind::FString(
-            parts
+                .map(|(k, v)| (rewrite_expr(arena, k, ctx), rewrite_expr(arena, v, ctx)))
+                .collect();
+            ExprKind::DictLiteral(arena.alloc_pair_exprs(new_pairs))
+        }
+        ExprKind::FString(parts) => {
+            let old: Vec<FStringPart> = arena.fstring_parts(parts).to_vec();
+            let new_parts: Vec<FStringPart> = old
                 .into_iter()
                 .map(|p| match p {
                     FStringPart::Text(t) => FStringPart::Text(t),
                     FStringPart::Spec(s) => FStringPart::Spec(s),
-                    FStringPart::Expr(e) => FStringPart::Expr(rewrite_expr(e, ctx)),
+                    FStringPart::Expr(e) => FStringPart::Expr(rewrite_expr(arena, e, ctx)),
                 })
-                .collect(),
-        ),
-        ExprKind::Paren(inner) => ExprKind::Paren(Box::new(rewrite_expr(*inner, ctx))),
+                .collect();
+            ExprKind::FString(arena.alloc_fstring_parts(new_parts))
+        }
+        ExprKind::Paren(inner) => ExprKind::Paren(rewrite_expr(arena, inner, ctx)),
         ExprKind::IfExpr { condition, then_expr, else_expr } => ExprKind::IfExpr {
-            condition: Box::new(rewrite_expr(*condition, ctx)),
-            then_expr: Box::new(rewrite_expr(*then_expr, ctx)),
-            else_expr: Box::new(rewrite_expr(*else_expr, ctx)),
+            condition: rewrite_expr(arena, condition, ctx),
+            then_expr: rewrite_expr(arena, then_expr, ctx),
+            else_expr: rewrite_expr(arena, else_expr, ctx),
         },
-        ExprKind::BlockExpr(block) => ExprKind::BlockExpr(rewrite_block(block, ctx)),
+        ExprKind::BlockExpr(block) => ExprKind::BlockExpr(rewrite_block(arena, block, ctx)),
         ExprKind::Range { start, end, inclusive } => ExprKind::Range {
-            start: start.map(|e| Box::new(rewrite_expr(*e, ctx))),
-            end: end.map(|e| Box::new(rewrite_expr(*e, ctx))),
+            start: start.map(|e| rewrite_expr(arena, e, ctx)),
+            end: end.map(|e| rewrite_expr(arena, e, ctx)),
             inclusive,
         },
-        ExprKind::ListComp { element, generators } => ExprKind::ListComp {
-            element: Box::new(rewrite_expr(*element, ctx)),
-            generators: generators
-                .into_iter()
-                .map(|g| CompGenerator {
-                    pattern: g.pattern,
-                    iterable: rewrite_expr(g.iterable, ctx),
-                    conditions: g.conditions.into_iter().map(|c| rewrite_expr(c, ctx)).collect(),
-                })
-                .collect(),
-        },
-        // Catch-all: leaf kinds (literals, idents, SelfRef, Error, Lambda body
-        // — we deliberately do not descend into Lambda bodies because the
-        // rewrite targets model-method bodies, and lambdas introduce a new
-        // scope where `self` may not bind the outer model.)
+        ExprKind::ListComp { element, generators } => {
+            let element = rewrite_expr(arena, element, ctx);
+            let old_gens = arena.comp_gens(generators).to_vec();
+            let mut new_gens = Vec::with_capacity(old_gens.len());
+            for mut g in old_gens {
+                g.iterable = rewrite_expr(arena, g.iterable, ctx);
+                let old_conds = arena.exprs(g.conditions).to_vec();
+                let new_conds: Vec<ExprId> =
+                    old_conds.into_iter().map(|c| rewrite_expr(arena, c, ctx)).collect();
+                g.conditions = arena.alloc_exprs(new_conds);
+                new_gens.push(g);
+            }
+            ExprKind::ListComp {
+                element,
+                generators: arena.alloc_comp_gens(new_gens),
+            }
+        }
+        // Catch-all: leaf kinds (literals, idents, SelfRef, Error, Lambda body)
         other => other,
     };
+    let old_id = arena.expr_id(expr_id);
+    let rewritten = arena.alloc_expr(new_kind, span);
+    let new_id = arena.expr_id(rewritten);
+    ctx.copied_node_types.push((old_id, new_id));
 
     // Post-order pattern match on the rewritten node.
-    if let Some((site, lhs, form)) = match_adapter_site(&expr, ctx) {
+    if let Some((site, lhs, form)) = match_adapter_site(arena, rewritten, ctx) {
         // Clone the site handle before we mutate ctx.
         let site_copy: AdapterSite = site.clone();
-        let lhs_clone = lhs.clone();
         let counts = ctx
             .use_counts
             .entry(site_copy.target_field.clone())
@@ -1084,94 +1063,127 @@ pub fn rewrite_expr(mut expr: Expr, ctx: &mut RewriteContext<'_>) -> Expr {
             WeightUse::Transposed => counts.transposed += 1,
         }
         if ctx.probe {
-            return expr;
+            return rewritten;
         }
-        return match site_copy.kind {
-            AdapterKind::Lora => synthesize_lora_adapted(expr, &lhs_clone, &site_copy, ctx),
-            AdapterKind::Ia3 => synthesize_ia3_adapted(expr, &site_copy, ctx),
+        let synth = match site_copy.kind {
+            AdapterKind::Lora => synthesize_lora_adapted(arena, rewritten, lhs, &site_copy, ctx),
+            AdapterKind::Ia3 => synthesize_ia3_adapted(arena, rewritten, &site_copy, ctx),
             AdapterKind::GatedLora => {
-                synthesize_gatedlora_adapted(expr, &lhs_clone, &site_copy, ctx)
+                synthesize_gatedlora_adapted(arena, rewritten, lhs, &site_copy, ctx)
             }
         };
+        let synth_id = arena.expr_id(synth);
+        ctx.copied_node_types.push((old_id, synth_id));
+        return synth;
     }
 
-    expr
+    rewritten
 }
 
-fn rewrite_subscript(sub: SubscriptKind, ctx: &mut RewriteContext<'_>) -> SubscriptKind {
-    match sub {
-        SubscriptKind::Index(e) => SubscriptKind::Index(rewrite_expr(e, ctx)),
+fn rewrite_subscript(
+    arena: &mut AstArena,
+    sub_id: nsl_ast::SubscriptId,
+    ctx: &mut RewriteContext<'_>,
+) -> nsl_ast::SubscriptId {
+    let new_sub = match arena.subscript(sub_id).clone() {
+        SubscriptKind::Index(e) => SubscriptKind::Index(rewrite_expr(arena, e, ctx)),
         SubscriptKind::Slice { lower, upper, step } => SubscriptKind::Slice {
-            lower: lower.map(|e| rewrite_expr(e, ctx)),
-            upper: upper.map(|e| rewrite_expr(e, ctx)),
-            step: step.map(|e| rewrite_expr(e, ctx)),
+            lower: lower.map(|e| rewrite_expr(arena, e, ctx)),
+            upper: upper.map(|e| rewrite_expr(arena, e, ctx)),
+            step: step.map(|e| rewrite_expr(arena, e, ctx)),
         },
         SubscriptKind::MultiDim(parts) => {
-            SubscriptKind::MultiDim(parts.into_iter().map(|p| rewrite_subscript(p, ctx)).collect())
+            let old = arena.subscript_slice(parts).to_vec();
+            let new_parts: Vec<_> = old
+                .into_iter()
+                .map(|p| rewrite_subscript(arena, p, ctx))
+                .collect();
+            SubscriptKind::MultiDim(arena.alloc_subscripts(new_parts))
         }
-    }
+    };
+    arena.alloc_subscript(new_sub)
 }
 
-fn rewrite_block(block: Block, ctx: &mut RewriteContext<'_>) -> Block {
+fn rewrite_block(arena: &mut AstArena, block: Block, ctx: &mut RewriteContext<'_>) -> Block {
+    let old = arena.stmts(block.stmts).to_vec();
+    let new_stmts: Vec<StmtId> = old.into_iter().map(|s| rewrite_stmt(arena, s, ctx)).collect();
     Block {
-        stmts: block.stmts.into_iter().map(|s| rewrite_stmt(s, ctx)).collect(),
+        stmts: arena.alloc_stmts(new_stmts),
         span: block.span,
     }
 }
 
-pub fn rewrite_stmt(stmt: Stmt, ctx: &mut RewriteContext<'_>) -> Stmt {
-    let kind = match stmt.kind {
-        StmtKind::Expr(e) => StmtKind::Expr(rewrite_expr(e, ctx)),
-        StmtKind::Return(opt) => StmtKind::Return(opt.map(|e| rewrite_expr(e, ctx))),
+pub fn rewrite_stmt(
+    arena: &mut AstArena,
+    stmt_id: StmtId,
+    ctx: &mut RewriteContext<'_>,
+) -> StmtId {
+    let span = arena.stmt_span(stmt_id);
+    let kind = match arena.stmt_kind(stmt_id).clone() {
+        StmtKind::Expr(e) => StmtKind::Expr(rewrite_expr(arena, e, ctx)),
+        StmtKind::Return(opt) => StmtKind::Return(opt.map(|e| rewrite_expr(arena, e, ctx))),
         StmtKind::VarDecl { is_const, pattern, type_ann, value } => StmtKind::VarDecl {
             is_const,
             pattern,
             type_ann,
-            value: value.map(|e| rewrite_expr(e, ctx)),
+            value: value.map(|e| rewrite_expr(arena, e, ctx)),
         },
         StmtKind::Assign { target, op, value } => StmtKind::Assign {
-            target: rewrite_expr(target, ctx),
+            target: rewrite_expr(arena, target, ctx),
             op,
-            value: rewrite_expr(value, ctx),
+            value: rewrite_expr(arena, value, ctx),
         },
-        StmtKind::If { condition, then_block, elif_clauses, else_block } => StmtKind::If {
-            condition: rewrite_expr(condition, ctx),
-            then_block: rewrite_block(then_block, ctx),
-            elif_clauses: elif_clauses
+        StmtKind::If { condition, then_block, elif_clauses, else_block } => {
+            let condition = rewrite_expr(arena, condition, ctx);
+            let then_block = rewrite_block(arena, then_block, ctx);
+            let old_elifs = arena.elifs(elif_clauses).to_vec();
+            let new_elifs: Vec<_> = old_elifs
                 .into_iter()
-                .map(|(c, b)| (rewrite_expr(c, ctx), rewrite_block(b, ctx)))
-                .collect(),
-            else_block: else_block.map(|b| rewrite_block(b, ctx)),
-        },
+                .map(|(c, b)| (rewrite_expr(arena, c, ctx), rewrite_block(arena, b, ctx)))
+                .collect();
+            let elif_clauses = arena.alloc_elifs(new_elifs);
+            let else_block = else_block.map(|b| rewrite_block(arena, b, ctx));
+            StmtKind::If {
+                condition,
+                then_block,
+                elif_clauses,
+                else_block,
+            }
+        }
         StmtKind::For { pattern, iterable, body } => StmtKind::For {
             pattern,
-            iterable: rewrite_expr(iterable, ctx),
-            body: rewrite_block(body, ctx),
+            iterable: rewrite_expr(arena, iterable, ctx),
+            body: rewrite_block(arena, body, ctx),
         },
         StmtKind::While { condition, body } => StmtKind::While {
-            condition: rewrite_expr(condition, ctx),
-            body: rewrite_block(body, ctx),
+            condition: rewrite_expr(arena, condition, ctx),
+            body: rewrite_block(arena, body, ctx),
         },
         StmtKind::WhileLet { pattern, expr, body } => StmtKind::WhileLet {
             pattern,
-            expr: rewrite_expr(expr, ctx),
-            body: rewrite_block(body, ctx),
+            expr: rewrite_expr(arena, expr, ctx),
+            body: rewrite_block(arena, body, ctx),
         },
-        StmtKind::Match { subject, arms } => StmtKind::Match {
-            subject: rewrite_expr(subject, ctx),
-            arms: arms
+        StmtKind::Match { subject, arms } => {
+            let subject = rewrite_expr(arena, subject, ctx);
+            let old_arms = arena.match_arms(arms).to_vec();
+            let new_arms: Vec<MatchArm> = old_arms
                 .into_iter()
                 .map(|a| MatchArm {
                     pattern: a.pattern,
-                    guard: a.guard.map(|g| rewrite_expr(g, ctx)),
-                    body: rewrite_block(a.body, ctx),
+                    guard: a.guard.map(|g| rewrite_expr(arena, g, ctx)),
+                    body: rewrite_block(arena, a.body, ctx),
                     span: a.span,
                 })
-                .collect(),
-        },
+                .collect();
+            StmtKind::Match {
+                subject,
+                arms: arena.alloc_match_arms(new_arms),
+            }
+        }
         other => other,
     };
-    Stmt { kind, span: stmt.span, id: stmt.id }
+    arena.alloc_stmt(kind, span)
 }
 
 #[cfg(test)]
@@ -1204,28 +1216,20 @@ mod tests {
         }
     }
 
-    fn ident(sym: Symbol) -> Expr {
-        Expr { kind: ExprKind::Ident(sym), span: dummy_span(), id: NodeId::next() }
+    fn ident(arena: &mut AstArena, sym: Symbol) -> ExprId {
+        arena.alloc_expr(ExprKind::Ident(sym), dummy_span())
     }
 
-    fn self_ref() -> Expr {
-        Expr { kind: ExprKind::SelfRef, span: dummy_span(), id: NodeId::next() }
+    fn self_ref(arena: &mut AstArena) -> ExprId {
+        arena.alloc_expr(ExprKind::SelfRef, dummy_span())
     }
 
-    fn member(object: Expr, sym: Symbol) -> Expr {
-        Expr {
-            kind: ExprKind::MemberAccess { object: Box::new(object), member: sym },
-            span: dummy_span(),
-            id: NodeId::next(),
-        }
+    fn member(arena: &mut AstArena, object: ExprId, sym: Symbol) -> ExprId {
+        arena.alloc_expr(ExprKind::MemberAccess { object, member: sym }, dummy_span())
     }
 
-    fn bin(left: Expr, op: BinOp, right: Expr) -> Expr {
-        Expr {
-            kind: ExprKind::BinaryOp { left: Box::new(left), op, right: Box::new(right) },
-            span: dummy_span(),
-            id: NodeId::next(),
-        }
+    fn bin(arena: &mut AstArena, left: ExprId, op: BinOp, right: ExprId) -> ExprId {
+        arena.alloc_expr(ExprKind::BinaryOp { left, op, right }, dummy_span())
     }
 
     fn make_ctx<'a>(
@@ -1263,26 +1267,28 @@ mod tests {
 
     #[test]
     fn ia3_rewrite_multiplies_matmul_result_by_scale() {
+        let mut arena = AstArena::new();
         let site = mk_site_with_kind("w", AdapterKind::Ia3);
         let mut interner = Interner::new();
         let x_sym: Symbol = interner.get_or_intern("x").into();
         let (mut ctx, w_sym) = make_ctx(vec![&site], &mut interner, "w");
 
-        let x = ident(x_sym);
-        let sw = member(self_ref(), w_sym);
-        let matmul = bin(x, BinOp::MatMul, sw);
+        let x = ident(&mut arena, x_sym);
+        let s = self_ref(&mut arena);
+        let sw = member(&mut arena, s, w_sym);
+        let matmul = bin(&mut arena, x, BinOp::MatMul, sw);
 
-        let out = rewrite_expr(matmul, &mut ctx);
+        let out = rewrite_expr(&mut arena, matmul, &mut ctx);
         // Expected: (x @ self.w) * self.ia3_scale_<site>
-        match &out.kind {
+        match arena.expr_kind(out) {
             ExprKind::BinaryOp { op: BinOp::Mul, left, right } => {
                 // left: matmul x @ self.w
-                match &left.kind {
+                match arena.expr_kind(*left) {
                     ExprKind::BinaryOp { op: BinOp::MatMul, .. } => {}
                     other => panic!("expected MatMul on left, got {:?}", other),
                 }
                 // right: MemberAccess (self, ia3_scale_<site>)
-                match &right.kind {
+                match arena.expr_kind(*right) {
                     ExprKind::MemberAccess { .. } => {}
                     other => panic!("expected MemberAccess on right, got {:?}", other),
                 }
@@ -1304,6 +1310,7 @@ mod tests {
         //   without simultaneously changing the gate's init will silently break
         //   the equivalence invariant. Task 5 Build 4 is the load-bearing
         //   runtime assertion.
+        let mut arena = AstArena::new();
         let site = mk_site_with_kind("w", AdapterKind::GatedLora);
         let mut interner = Interner::new();
         let x_sym: Symbol = interner.get_or_intern("x").into();
@@ -1311,36 +1318,37 @@ mod tests {
         let (mut ctx, w_sym) = make_ctx(vec![&site], &mut interner, "w");
         ctx.field_symbols.insert("sigmoid".to_string(), sig_sym);
 
-        let x = ident(x_sym);
-        let sw = member(self_ref(), w_sym);
-        let matmul = bin(x, BinOp::MatMul, sw);
+        let x = ident(&mut arena, x_sym);
+        let s = self_ref(&mut arena);
+        let sw = member(&mut arena, s, w_sym);
+        let matmul = bin(&mut arena, x, BinOp::MatMul, sw);
 
-        let out = rewrite_expr(matmul, &mut ctx);
+        let out = rewrite_expr(&mut arena, matmul, &mut ctx);
         // Top-level should be Add (original + scaled gated LoRA).
-        match &out.kind {
+        match arena.expr_kind(out) {
             ExprKind::BinaryOp { op: BinOp::Add, left, right } => {
                 // left: original matmul
-                match &left.kind {
+                match arena.expr_kind(*left) {
                     ExprKind::BinaryOp { op: BinOp::MatMul, .. } => {}
                     other => panic!("expected original MatMul on left, got {:?}", other),
                 }
                 // right: Mul(..., scale_float)
-                match &right.kind {
+                match arena.expr_kind(*right) {
                     ExprKind::BinaryOp { op: BinOp::Mul, left: inner_left, right: inner_right } => {
                         // inner_right must be a float literal (alpha/rank scale)
-                        match &inner_right.kind {
+                        match arena.expr_kind(*inner_right) {
                             ExprKind::FloatLiteral(_) => {}
                             other => panic!("expected scale FloatLiteral, got {:?}", other),
                         }
                         // inner_left: Mul(sigmoid(gate), (x @ A) @ B)
-                        match &inner_left.kind {
+                        match arena.expr_kind(*inner_left) {
                             ExprKind::BinaryOp {
                                 op: BinOp::Mul,
                                 left: gate_side,
                                 right: lora_side,
                             } => {
                                 // gate_side: sigmoid(self.gate_<site>)
-                                match &gate_side.kind {
+                                match arena.expr_kind(*gate_side) {
                                     ExprKind::Call { .. } => {}
                                     other => panic!(
                                         "expected sigmoid Call, got {:?}",
@@ -1348,7 +1356,7 @@ mod tests {
                                     ),
                                 }
                                 // lora_side: (x @ A) @ B
-                                match &lora_side.kind {
+                                match arena.expr_kind(*lora_side) {
                                     ExprKind::BinaryOp { op: BinOp::MatMul, .. } => {}
                                     other => panic!(
                                         "expected LoRA chain MatMul, got {:?}",
@@ -1374,18 +1382,20 @@ mod tests {
 
     #[test]
     fn rewrite_expr_replaces_matching_matmul_with_scaled_sum() {
+        let mut arena = AstArena::new();
         let site = mk_site("w");
         let mut interner = Interner::new();
         let x_sym: Symbol = interner.get_or_intern("x").into();
         let (mut ctx, w_sym) = make_ctx(vec![&site], &mut interner, "w");
 
-        let x = ident(x_sym);
-        let sw = member(self_ref(), w_sym);
-        let matmul = bin(x, BinOp::MatMul, sw);
+        let x = ident(&mut arena, x_sym);
+        let s = self_ref(&mut arena);
+        let sw = member(&mut arena, s, w_sym);
+        let matmul = bin(&mut arena, x, BinOp::MatMul, sw);
 
-        let out = rewrite_expr(matmul, &mut ctx);
+        let out = rewrite_expr(&mut arena, matmul, &mut ctx);
         // Output should be Add (scaled LoRA wrapper).
-        match out.kind {
+        match arena.expr_kind(out) {
             ExprKind::BinaryOp { op: BinOp::Add, .. } => {}
             other => panic!("expected Add wrapper, got {:?}", other),
         }

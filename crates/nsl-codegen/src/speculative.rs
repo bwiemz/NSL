@@ -1,5 +1,6 @@
 //! M33: Speculative decoding codegen — @speculative extraction.
 
+use nsl_ast::arena::AstArena;
 use nsl_ast::decl::Decorator;
 use nsl_ast::expr::ExprKind;
 use nsl_ast::Symbol;
@@ -37,11 +38,13 @@ pub struct SpeculativeInfo {
 }
 
 pub fn extract_speculative_decorator<'a>(
+    arena: &AstArena,
     decorators: &[Decorator],
     resolve_sym: &dyn Fn(Symbol) -> &'a str,
 ) -> Option<SpeculativeInfo> {
     for deco in decorators {
-        if deco.name.len() == 1 && resolve_sym(deco.name[0]) == "speculative" {
+        let names = arena.symbols(deco.name);
+        if names.len() == 1 && resolve_sym(names[0]) == "speculative" {
             let mut draft_model: Option<String> = None;
             let mut num_tokens: usize = 5;
             let mut temperature: f32 = 0.0;
@@ -53,53 +56,53 @@ pub fn extract_speculative_decorator<'a>(
             let mut ngram_size: usize = 3;
             let mut lookahead_window: usize = 5;
 
-            if let Some(ref args) = deco.args {
-                for arg in args {
+            if let Some(args) = deco.args {
+                for arg in arena.args(args) {
                     if let Some(name_sym) = arg.name {
                         let name = resolve_sym(name_sym);
                         match name {
                             "draft_model" => {
-                                if let ExprKind::StringLiteral(ref s) = arg.value.kind {
-                                    draft_model = Some(s.clone());
+                                if let ExprKind::StringLiteral(sid) = arena.expr_kind(arg.value) {
+                                    draft_model = Some(arena.str(*sid).to_owned());
                                 }
                             }
                             "method" => {
-                                if let ExprKind::StringLiteral(ref s) = arg.value.kind {
-                                    method_str = s.clone();
+                                if let ExprKind::StringLiteral(sid) = arena.expr_kind(arg.value) {
+                                    method_str = arena.str(*sid).to_owned();
                                 }
                             }
                             "num_tokens" => {
-                                if let ExprKind::IntLiteral(v) = &arg.value.kind {
+                                if let ExprKind::IntLiteral(v) = arena.expr_kind(arg.value) {
                                     num_tokens = *v as usize;
                                 }
                             }
                             "temperature" => {
-                                if let ExprKind::FloatLiteral(v) = &arg.value.kind {
+                                if let ExprKind::FloatLiteral(v) = arena.expr_kind(arg.value) {
                                     temperature = *v as f32;
                                 }
                             }
                             "tree_width" => {
-                                if let ExprKind::IntLiteral(v) = &arg.value.kind {
+                                if let ExprKind::IntLiteral(v) = arena.expr_kind(arg.value) {
                                     tree_width = *v as usize;
                                 }
                             }
                             "token_budget" => {
-                                if let ExprKind::IntLiteral(v) = &arg.value.kind {
+                                if let ExprKind::IntLiteral(v) = arena.expr_kind(arg.value) {
                                     token_budget = *v as usize;
                                 }
                             }
                             "expansion_k" => {
-                                if let ExprKind::IntLiteral(v) = &arg.value.kind {
+                                if let ExprKind::IntLiteral(v) = arena.expr_kind(arg.value) {
                                     expansion_k = *v as usize;
                                 }
                             }
                             "ngram" | "ngram_size" => {
-                                if let ExprKind::IntLiteral(v) = &arg.value.kind {
+                                if let ExprKind::IntLiteral(v) = arena.expr_kind(arg.value) {
                                     ngram_size = *v as usize;
                                 }
                             }
                             "window" | "lookahead_window" => {
-                                if let ExprKind::IntLiteral(v) = &arg.value.kind {
+                                if let ExprKind::IntLiteral(v) = arena.expr_kind(arg.value) {
                                     lookahead_window = *v as usize;
                                 }
                             }
@@ -180,7 +183,8 @@ mod tests {
 
     #[test]
     fn test_extract_empty() {
-        let result = extract_speculative_decorator(&[], &|_| "");
+        let arena = AstArena::new();
+        let result = extract_speculative_decorator(&arena, &[], &|_| "");
         assert!(result.is_none());
     }
 

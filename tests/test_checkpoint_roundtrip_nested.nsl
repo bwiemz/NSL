@@ -1,13 +1,13 @@
 model Inner:
-    w: Tensor = full([2, 2], 2.0)
+    param w: Tensor = full([2, 2], 2.0)
 
     fn forward(self, x: Tensor) -> Tensor:
         return x @ self.w
 
 model Outer:
-    stem: Tensor = full([2, 2], 1.0)
-    inner: Inner = Inner()
-    blocks: [Inner; 2] = Inner()
+    param stem: Tensor = full([2, 2], 1.0)
+    param inner: Inner = Inner()
+    param blocks: [Inner; 2] = Inner()
 
     fn forward(self, x: Tensor) -> Tensor:
         let y = x @ self.stem

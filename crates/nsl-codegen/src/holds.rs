@@ -16,9 +16,13 @@ use std::collections::HashSet;
 
 use cranelift_codegen::ir::{types as cl_types, Value};
 use cranelift_frontend::FunctionBuilder;
-use nsl_ast::expr::{Expr, ExprKind};
-use nsl_ast::pattern::{Pattern, PatternKind};
-use nsl_ast::stmt::{Block, Stmt, StmtKind};
+use nsl_ast::arena::AstArena;
+use nsl_ast::expr::ExprKind;
+use nsl_ast::ExprId;
+use nsl_ast::pattern::PatternKind;
+use nsl_ast::PatternId;
+use nsl_ast::stmt::{Block, StmtKind};
+use nsl_ast::StmtId;
 use nsl_ast::visitor::{walk_expr, walk_pattern, walk_stmt, Visitor};
 use nsl_ast::Symbol;
 use nsl_semantic::types::Type;
@@ -87,38 +91,39 @@ struct Rebound {
 }
 
 impl Rebound {
-    fn all(&mut self, block: &Block) {
+    fn all(&mut self, arena: &AstArena, block: &Block) {
         let inside = std::mem::replace(&mut self.inside, true);
-        self.visit_block(block);
+        self.visit_block(arena, block);
         self.inside = inside;
     }
 }
 
 impl Visitor for Rebound {
-    fn visit_stmt(&mut self, stmt: &Stmt) {
+    fn visit_stmt(&mut self, arena: &AstArena, stmt: StmtId) {
         if self.inside
-            && let StmtKind::Assign { target, .. } = &stmt.kind
-            && let ExprKind::Ident(name) = target.kind
+            && let StmtKind::Assign { target, .. } = arena.stmt_kind(stmt)
+            && let ExprKind::Ident(name) = arena.expr_kind(*target)
         {
-            self.names.insert(name);
+            self.names.insert(*name);
         }
-        walk_stmt(self, stmt);
+        walk_stmt(self, arena, stmt);
     }
 
-    fn visit_expr(&mut self, expr: &Expr) {
-        match &expr.kind {
-            ExprKind::BlockExpr(block) => self.all(block),
-            _ => walk_expr(self, expr),
+    fn visit_expr(&mut self, arena: &AstArena, expr: ExprId) {
+        match arena.expr_kind(expr) {
+            ExprKind::BlockExpr(block) => self.all(arena, block),
+            _ => walk_expr(self, arena, expr),
         }
     }
 
-    fn visit_pattern(&mut self, pattern: &Pattern) {
+    fn visit_pattern(&mut self, arena: &AstArena, pattern: PatternId) {
         if self.inside
-            && let PatternKind::Ident(name) | PatternKind::Rest(Some(name)) = pattern.kind
+            && let PatternKind::Ident(name) | PatternKind::Rest(Some(name)) =
+                arena.pattern_kind(pattern)
         {
-            self.names.insert(name);
+            self.names.insert(*name);
         }
-        walk_pattern(self, pattern);
+        walk_pattern(self, arena, pattern);
     }
 }
 
@@ -141,54 +146,55 @@ fn block_ended(builder: &FunctionBuilder) -> bool {
 }
 
 impl Compiler<'_> {
-    /// The locals `stmt` may bind again while what it read from them is still
-    /// in use: in a block expression among its own expressions, or in the arms
-    /// or body that run while what a `match`, `for` or `while let` read is
-    /// still bound. The statements inside `stmt` answer for their own reads.
-    fn rebound_under(&self, stmt: &Stmt) -> HashSet<Symbol> {
+    fn rebound_under(&self, stmt: StmtId) -> HashSet<Symbol> {
+        let arena = self.arena.as_ref();
         let mut found = Rebound::default();
-        let lends = |expr: &Expr| can_refer_to_tensor(self.node_type(expr.id));
-        match &stmt.kind {
+        let lends = |expr: ExprId| can_refer_to_tensor(self.node_type(arena.expr_id(expr)));
+        match arena.stmt_kind(stmt) {
             StmtKind::VarDecl { value, .. } | StmtKind::Return(value) => {
-                value.iter().for_each(|value| found.visit_expr(value));
+                value.iter().for_each(|&value| found.visit_expr(arena, value));
             }
             StmtKind::Assign { target, value, .. } => {
-                found.visit_expr(target);
-                found.visit_expr(value);
+                found.visit_expr(arena, *target);
+                found.visit_expr(arena, *value);
             }
-            StmtKind::Expr(expr) => found.visit_expr(expr),
+            StmtKind::Expr(expr) => found.visit_expr(arena, *expr),
             StmtKind::If { condition, elif_clauses, .. } => {
-                found.visit_expr(condition);
-                elif_clauses.iter().for_each(|(condition, _)| found.visit_expr(condition));
+                found.visit_expr(arena, *condition);
+                arena
+                    .elifs(*elif_clauses)
+                    .iter()
+                    .for_each(|&(condition, _)| found.visit_expr(arena, condition));
             }
-            StmtKind::While { condition, .. } => found.visit_expr(condition),
+            StmtKind::While { condition, .. } => found.visit_expr(arena, *condition),
             StmtKind::For { iterable, body, .. } => {
-                found.visit_expr(iterable);
-                // A loop over a tensor takes a reference to it itself.
-                if lends(iterable) && !self.node_type(iterable.id).is_tensor() {
-                    found.all(body);
+                found.visit_expr(arena, *iterable);
+                if lends(*iterable) && !self.node_type(arena.expr_id(*iterable)).is_tensor() {
+                    found.all(arena, body);
                 }
             }
             StmtKind::WhileLet { expr, body, .. } => {
-                found.visit_expr(expr);
-                if lends(expr) {
-                    found.all(body);
+                found.visit_expr(arena, *expr);
+                if lends(*expr) {
+                    found.all(arena, body);
                 }
             }
             StmtKind::Match { subject, arms } => {
-                found.visit_expr(subject);
-                for arm in arms {
-                    if let Some(guard) = &arm.guard {
-                        found.visit_expr(guard);
+                found.visit_expr(arena, *subject);
+                for arm in arena.match_arms(*arms) {
+                    if let Some(guard) = arm.guard {
+                        found.visit_expr(arena, guard);
                     }
-                    if lends(subject) {
-                        found.all(&arm.body);
+                    if lends(*subject) {
+                        found.all(arena, &arm.body);
                     }
                 }
             }
-            StmtKind::GradBlock(grad) => found.visit_expr(&grad.targets),
-            // No expression of their own that a local is read in; what is
-            // inside them is compiled statement by statement.
+            StmtKind::GradBlock(grad) => found.visit_expr(arena, grad.targets),
+            StmtKind::Fail(e) => found.visit_expr(arena, *e),
+            StmtKind::Provide { body, .. } | StmtKind::WithGrad { body, .. } => {
+                found.all(arena, body);
+            }
             StmtKind::Decorated { .. }
             | StmtKind::FnDef(_)
             | StmtKind::ModelDef(_)
@@ -209,9 +215,7 @@ impl Compiler<'_> {
         found.names
     }
 
-    /// Call before compiling `stmt`, and [`Compiler::end_statement_holds`]
-    /// after it.
-    pub(crate) fn begin_statement_holds(&self, state: &mut FuncState, stmt: &Stmt) -> Outer {
+    pub(crate) fn begin_statement_holds(&self, state: &mut FuncState, stmt: StmtId) -> Outer {
         let rebound = self.rebound_under(stmt);
         state.holds.statements += 1;
         Outer {
@@ -232,31 +236,27 @@ impl Compiler<'_> {
         Ok(())
     }
 
-    /// `expr` was just read as `value`: take a reference to it if the tensor
-    /// may be released while the value is still in use.
     pub(crate) fn take_statement_hold(
         &mut self,
         builder: &mut FunctionBuilder,
         state: &mut FuncState,
-        expr: &Expr,
+        expr: ExprId,
         value: Value,
     ) -> Result<(), CodegenError> {
         if state.holds.statements == 0
             || state.flags.in_dtype_method
             || builder.func.dfg.value_type(value) != cl_types::I64
-            || !self.node_type(expr.id).is_tensor()
+            || !self.node_type(self.arena.expr_id(expr)).is_tensor()
         {
             return Ok(());
         }
-        let releasable = match &expr.kind {
+        let releasable = match *self.arena.expr_kind(expr) {
             ExprKind::Ident(name) => {
-                state.holds.rebound.contains(name) && state.variables.contains_key(name)
+                state.holds.rebound.contains(&name) && state.variables.contains_key(&name)
             }
-            // A store into a field releases what it held, also from inside a
-            // call, so the statement does not have to show one.
             ExprKind::MemberAccess { member, .. } => {
                 self.field_read_takes_reference(expr)
-                    && self.stored_refs.field_reassigned(self.resolve_sym(*member))
+                    && self.stored_refs.field_reassigned(self.resolve_sym(member))
             }
             _ => false,
         };

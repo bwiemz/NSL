@@ -21,9 +21,9 @@ model Blk:
     # `_`-prefixed: excluded from the parameter list, therefore never moved by
     # the optimizer and never restored from a checkpoint — which is exactly
     # what makes folding its value into the emitted code sound.
-    _scale: Tensor = full([1], 0.5)
-    w_up: Tensor = randn([64, 128]) * 0.15
-    w_down: Tensor = randn([128, 64]) * 0.15
+    buffer _scale: Tensor = full([1], 0.5)
+    param w_up: Tensor = randn([64, 128]) * 0.15
+    param w_down: Tensor = randn([128, 64]) * 0.15
 
     fn forward(self, h: Tensor) -> Tensor:
         let s = self._scale.item()
@@ -31,9 +31,9 @@ model Blk:
         return h + f * s
 
 model TinyMLP:
-    w_in: Tensor = randn([32, 64]) * 0.2
-    blocks: [Blk; 2] = Blk()
-    w_out: Tensor = randn([64, 32]) * 0.2
+    param w_in: Tensor = randn([32, 64]) * 0.2
+    param blocks: [Blk; 2] = Blk()
+    param w_out: Tensor = randn([64, 32]) * 0.2
 
     fn forward_train(self, x: Tensor) -> Tensor:
         let h = x @ self.w_in

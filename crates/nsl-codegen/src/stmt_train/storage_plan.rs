@@ -50,7 +50,7 @@
 use std::collections::{HashMap, HashSet};
 
 use crate::compiler::Compiler;
-use crate::wengert::{PrimalOp, VarId, WengertList, WengertOp};
+use crate::wengert::{PrimalOp, VarId, WengertOpRef, WengertTape};
 
 /// A value's storage dtype.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
@@ -137,45 +137,40 @@ enum Slice {
     },
 }
 
-fn producers(list: &WengertList) -> HashMap<VarId, &WengertOp> {
-    list.ops.iter().map(|op| (op.result, op)).collect()
+fn producers(list: &WengertTape) -> HashMap<VarId, WengertOpRef<'_>> {
+    list.iter().map(|op| (op.result, op)).collect()
 }
 
-fn readers(list: &WengertList) -> HashMap<VarId, Vec<&WengertOp>> {
-    let mut m: HashMap<VarId, Vec<&WengertOp>> = HashMap::new();
-    for op in &list.ops {
+fn readers(list: &WengertTape) -> HashMap<VarId, Vec<WengertOpRef<'_>>> {
+    let mut m: HashMap<VarId, Vec<WengertOpRef<'_>>> = HashMap::new();
+    for op in list.iter() {
         if matches!(op.op, PrimalOp::FreeTensor) {
             continue;
         }
-        for &i in &op.inputs {
+        for &i in op.inputs {
             m.entry(i).or_default().push(op);
         }
     }
     m
 }
 
-fn is_param(prod: &HashMap<VarId, &WengertOp>, v: VarId) -> bool {
+fn is_param(prod: &HashMap<VarId, WengertOpRef<'_>>, v: VarId) -> bool {
     prod.get(&v).is_some_and(|op| matches!(op.op, PrimalOp::Param(_)))
 }
 
 /// `Matmul(x, W)` with `W` a parameter: `Some(x)`.
-fn matmul_of_param(prod: &HashMap<VarId, &WengertOp>, v: VarId) -> Option<VarId> {
+fn matmul_of_param(prod: &HashMap<VarId, WengertOpRef<'_>>, v: VarId) -> Option<VarId> {
     let op = prod.get(&v)?;
     (matches!(op.op, PrimalOp::Matmul) && op.inputs.len() == 2 && is_param(prod, op.inputs[1])).then(|| op.inputs[0])
 }
 
-/// Whether `v` is read, directly or through transposes, reshapes and
-/// copies of it, by at least one GEMM and by nothing else (a `shape` read
-/// aside): rule 4b's GEMM-ready gradient. A summed input gradient's GEMM
-/// (`matmul_acc`, `source_ad::fuse_dgrad_accumulate`) counts when `v` is one
-/// of its two GEMM operands, not its accumulator.
-fn feeds_only_gemms(rd: &HashMap<VarId, Vec<&WengertOp>>, v: VarId) -> bool {
+fn feeds_only_gemms(rd: &HashMap<VarId, Vec<WengertOpRef<'_>>>, v: VarId) -> bool {
     let mut stack = vec![v];
     let mut gemms = 0usize;
     while let Some(x) = stack.pop() {
         for r in rd.get(&x).map(Vec::as_slice).unwrap_or_default() {
             if matches!(r.op, PrimalOp::Matmul)
-                || (is_passthrough(&r.op, "matmul_acc")
+                || (is_passthrough(r.op, "matmul_acc")
                     && r.inputs.len() == 3
                     && r.inputs[..2].contains(&x)
                     && r.inputs[2] != x)
@@ -281,32 +276,30 @@ pub(crate) fn mxfp8_with_param_dtype(
 /// projections of a transformer block; the LM head (fused linear
 /// cross-entropy) and attention are not GEMMs of the plan.
 pub fn mx_projection_gemms(
-    primal: &WengertList,
-    adjoint: &WengertList,
+    primal: &WengertTape,
+    adjoint: &WengertTape,
     out: &HashMap<VarId, Storage>,
 ) -> HashSet<VarId> {
-    let producer: HashMap<VarId, &WengertOp> = primal
-        .ops
+    let producer: HashMap<VarId, WengertOpRef<'_>> = primal
         .iter()
-        .chain(adjoint.ops.iter())
+        .chain(adjoint.iter())
         .map(|op| (op.result, op))
         .collect();
-    let is_param = |v: VarId| matches!(producer.get(&v).map(|op| &op.op), Some(PrimalOp::Param(_)));
+    let is_param = |v: VarId| matches!(producer.get(&v).map(|op| op.op), Some(PrimalOp::Param(_)));
     let is_weight = |v: VarId| {
         is_param(v)
             || producer.get(&v).is_some_and(|op| {
                 matches!(op.op, PrimalOp::Transpose { dim0, dim1 }
-                    if (dim0, dim1) == (usize::MAX - 1, usize::MAX) || (dim0, dim1) == (0, 1))
+                    if (*dim0, *dim1) == (usize::MAX - 1, usize::MAX) || (*dim0, *dim1) == (0, 1))
                     && op.inputs.len() == 1
                     && is_param(op.inputs[0])
             })
     };
     primal
-        .ops
         .iter()
-        .chain(adjoint.ops.iter())
+        .chain(adjoint.iter())
         .filter(|op| out.contains_key(&op.result))
-        .filter(|op| match &op.op {
+        .filter(|op| match op.op {
             PrimalOp::Matmul => op.inputs.len() == 2 && is_weight(op.inputs[1]),
             PrimalOp::Passthrough(n) if n == "matmul_acc" => {
                 op.inputs.len() == 3 && is_weight(op.inputs[1])
@@ -317,7 +310,7 @@ pub fn mx_projection_gemms(
         .collect()
 }
 
-fn only_reader<'a>(rd: &HashMap<VarId, Vec<&'a WengertOp>>, v: VarId) -> Option<&'a WengertOp> {
+fn only_reader<'a>(rd: &HashMap<VarId, Vec<WengertOpRef<'a>>>, v: VarId) -> Option<WengertOpRef<'a>> {
     match rd.get(&v).map(Vec::as_slice) {
         Some([one]) => Some(*one),
         _ => None,
@@ -326,11 +319,11 @@ fn only_reader<'a>(rd: &HashMap<VarId, Vec<&'a WengertOp>>, v: VarId) -> Option<
 
 /// The SwiGLU and GELU MLP slices of the forward whose values have exactly the
 /// slice's consumers (rule 1).
-fn find_slices(primal: &WengertList, opts: StoragePlanOptions) -> Vec<Slice> {
+fn find_slices(primal: &WengertTape, opts: StoragePlanOptions) -> Vec<Slice> {
     let prod = producers(primal);
     let rd = readers(primal);
     let mut out = Vec::new();
-    for op in &primal.ops {
+    for op in primal.iter() {
         // GELU MLP: `n = rmsnorm(...)` -> `a = n @ W_up` -> `p = gelu(a)` -> `d = p @ W_down`
         if matches!(op.op, PrimalOp::Gelu) && op.inputs.len() == 1 {
             let (p, a) = (op.result, op.inputs[0]);
@@ -502,7 +495,7 @@ fn is_dtype_preserving(op: &PrimalOp) -> bool {
 ///
 /// Returns `(bf16_seeds, norm_outputs, attention_block_count)`.
 fn find_attention_seeds(
-    primal: &WengertList,
+    primal: &WengertTape,
     opts: StoragePlanOptions,
 ) -> (Vec<VarId>, Vec<VarId>, usize) {
     let prod = producers(primal);
@@ -538,7 +531,7 @@ fn find_attention_seeds(
     let mut seeds = Vec::new();
     let mut norms = Vec::new();
     let mut attn_blocks = 0usize;
-    for op in &primal.ops {
+    for op in primal.iter() {
         if !matches!(
             op.op,
             PrimalOp::ScaledDotProductAttention { .. } | PrimalOp::ScaledDotProductAttentionPacked
@@ -674,8 +667,8 @@ fn find_attention_seeds(
 /// parameter f32. Returns `(VarId, list index)` pairs, every `Param` op of a
 /// qualifying parameter (in either list) included, ordered by VarId.
 pub fn select_bf16_params(
-    primal: &WengertList,
-    adjoint: &WengertList,
+    primal: &WengertTape,
+    adjoint: &WengertTape,
     index_of: &dyn Fn(&str) -> Option<usize>,
 ) -> Vec<(VarId, usize)> {
     let mut rd = readers(primal);
@@ -724,8 +717,8 @@ pub fn select_bf16_params(
     // Every Param op of a name: a parameter is one storage however many
     // loads of it the lists hold, so it qualifies only if all of them do.
     let mut by_name: HashMap<&str, Vec<VarId>> = HashMap::new();
-    for op in primal.ops.iter().chain(adjoint.ops.iter()) {
-        if let PrimalOp::Param(name) = &op.op {
+    for op in primal.iter().chain(adjoint.iter()) {
+        if let PrimalOp::Param(name) = op.op {
             by_name.entry(name.as_str()).or_default().push(op.result);
         }
     }
@@ -768,14 +761,14 @@ impl Planner<'_> {
         self.is_bf16(t) && !self.norm_out.contains(&t) && !self.param_view.contains(&t)
     }
 
-    fn set(&mut self, op: &WengertOp, st: Storage) {
+    fn set(&mut self, op: WengertOpRef<'_>, st: Storage) {
         self.plan.out.insert(op.result, st);
         if st == Storage::Bf16 {
             self.plan.bf16.insert(op.result);
         }
     }
 
-    fn refuse(op: &WengertOp, list: &str, why: &str) -> String {
+    fn refuse(op: WengertOpRef<'_>, list: &str, why: &str) -> String {
         format!(
             "precision=\"bf16\": the storage plan cannot lower {list} op {:?} (result VarId {}, inputs {:?}): \
              {why}. This is a compiler limitation of the bf16 activation slice, not a program error; \
@@ -785,7 +778,7 @@ impl Planner<'_> {
     }
 
     /// All of `vs` bf16, or none (`Err` names the op otherwise).
-    fn all_or_none(&self, op: &WengertOp, list: &str, vs: &[VarId]) -> Result<bool, String> {
+    fn all_or_none(&self, op: WengertOpRef<'_>, list: &str, vs: &[VarId]) -> Result<bool, String> {
         let n = vs.iter().filter(|&&v| self.is_bf16(v)).count();
         if n != 0 && n != vs.len() {
             return Err(Self::refuse(op, list, "its tensor operands mix bf16 and f32 storage"));
@@ -795,7 +788,7 @@ impl Planner<'_> {
 
     /// Rules 2-6 for one op of the forward (`in_adjoint` false) or the
     /// backward.
-    fn visit(&mut self, op: &WengertOp, in_adjoint: bool, rd_adj: &HashMap<VarId, Vec<&WengertOp>>) -> Result<(), String> {
+    fn visit(&mut self, op: WengertOpRef<'_>, in_adjoint: bool, rd_adj: &HashMap<VarId, Vec<WengertOpRef<'_>>>) -> Result<(), String> {
         let list = if in_adjoint { "backward" } else { "forward" };
         if matches!(op.op, PrimalOp::FreeTensor) || self.plan.out.contains_key(&op.result) {
             return Ok(());
@@ -806,11 +799,11 @@ impl Planner<'_> {
             if self.norm_out.contains(&orig) {
                 self.norm_out.insert(op.result);
             }
-            if self.is_bf16(orig) && has_dt_lowering_with_options(&op.op, self.opts) {
+            if self.is_bf16(orig) && has_dt_lowering_with_options(op.op, self.opts) {
                 self.set(op, Storage::Bf16);
                 return Ok(());
             }
-            if self.plan.out.get(&orig) == Some(&Storage::F32) && has_dt_lowering_with_options(&op.op, self.opts) {
+            if self.plan.out.get(&orig) == Some(&Storage::F32) && has_dt_lowering_with_options(op.op, self.opts) {
                 self.set(op, Storage::F32);
                 if self.plan.param_gemm.contains(&orig) {
                     self.plan.param_gemm.insert(op.result);
@@ -829,19 +822,19 @@ impl Planner<'_> {
 
     fn visit_general(
         &mut self,
-        op: &WengertOp,
+        op: WengertOpRef<'_>,
         in_adjoint: bool,
         reads_bf16: bool,
         list: &str,
-        rd_adj: &HashMap<VarId, Vec<&WengertOp>>,
+        rd_adj: &HashMap<VarId, Vec<WengertOpRef<'_>>>,
     ) -> Result<(), String> {
         // The single reader `reduce_to_shape(this, target)`: whose gradient this is.
         let target = || {
             only_reader(rd_adj, op.result)
-                .filter(|r| is_passthrough(&r.op, "reduce_to_shape") && r.inputs[0] == op.result)
+                .filter(|r| is_passthrough(r.op, "reduce_to_shape") && r.inputs[0] == op.result)
                 .map(|r| r.inputs[1])
         };
-        match &op.op {
+        match op.op {
             o if is_dtype_preserving(o) => {
                 if op.inputs.first().is_some_and(|&i| self.is_bf16(i)) {
                     self.plan.bf16.insert(op.result);
@@ -992,15 +985,15 @@ impl Planner<'_> {
 /// Plan the step's storage. `clones` maps each CCR recompute clone in
 /// `adjoint` to the primal value it recomputes (empty without CCR).
 #[cfg(test)]
-pub fn plan(primal: &WengertList, adjoint: &WengertList, clones: &HashMap<VarId, VarId>) -> Result<StoragePlan, String> {
+pub fn plan(primal: &WengertTape, adjoint: &WengertTape, clones: &HashMap<VarId, VarId>) -> Result<StoragePlan, String> {
     plan_with_params(primal, adjoint, clones, &[], &HashSet::new(), true)
 }
 
 /// [`plan`] with `params` (the `Param` VarIds of [`select_bf16_params`])
 /// stored bf16 and `rope_grad_bf16` controlling rule 4b.
 pub fn plan_with_params(
-    primal: &WengertList,
-    adjoint: &WengertList,
+    primal: &WengertTape,
+    adjoint: &WengertTape,
     clones: &HashMap<VarId, VarId>,
     stubs: &[(VarId, VarId)],
     params: &HashSet<VarId>,
@@ -1022,8 +1015,8 @@ pub fn plan_with_params(
 
 /// Full storage plan entry point parameterized by [`StoragePlanOptions`].
 pub fn plan_with_options(
-    primal: &WengertList,
-    adjoint: &WengertList,
+    primal: &WengertTape,
+    adjoint: &WengertTape,
     clones: &HashMap<VarId, VarId>,
     stubs: &[(VarId, VarId)],
     params: &HashSet<VarId>,
@@ -1074,15 +1067,15 @@ pub fn plan_with_options(
     }
     pl.norm_out.extend(attn_norms);
     let rd_adj = readers(adjoint);
-    for op in &primal.ops {
+    for op in primal.iter() {
         pl.visit(op, false, &rd_adj)?;
     }
-    for op in &adjoint.ops {
+    for op in adjoint.iter() {
         pl.visit(op, true, &rd_adj)?;
     }
     // Rule 6 for the planned ops themselves.
-    for op in primal.ops.iter().chain(adjoint.ops.iter()) {
-        if pl.plan.out.contains_key(&op.result) && !has_dt_lowering_with_options(&op.op, opts) {
+    for op in primal.iter().chain(adjoint.iter()) {
+        if pl.plan.out.contains_key(&op.result) && !has_dt_lowering_with_options(op.op, opts) {
             return Err(Planner::refuse(op, "this", "planned op without a dtype-explicit lowering"));
         }
     }
@@ -1091,9 +1084,9 @@ pub fn plan_with_options(
 
 /// Every binding of `compile_train_block_inner` the storage plan reads.
 pub(crate) struct StoragePlanInputs<'a> {
-    pub(crate) adjoint: &'a WengertList,
+    pub(crate) adjoint: &'a WengertTape,
     pub(crate) ccr_plan: &'a Option<crate::ccr::CcrPlan>,
-    pub(crate) effective_primal: &'a WengertList,
+    pub(crate) effective_primal: &'a WengertTape,
     /// The train block's `precision=` resolved to bf16.
     pub(crate) precision_bf16: bool,
     /// The train block's `param_dtype=`, when not f32 (admitted already).
@@ -1234,39 +1227,52 @@ impl Compiler<'_> {
 
 /// Every train and distill block of the program, at any depth (inside
 /// functions, models and decorators too).
-fn count_train_and_distill_blocks(stmts: &[nsl_ast::stmt::Stmt]) -> usize {
-    use nsl_ast::stmt::{Stmt, StmtKind};
+fn count_train_and_distill_blocks(
+    arena: &nsl_ast::arena::AstArena,
+    stmts: &[nsl_ast::StmtId],
+) -> usize {
+    use nsl_ast::arena::AstArena;
+    use nsl_ast::stmt::StmtKind;
+use nsl_ast::StmtId;
     use nsl_ast::visitor::{Visitor, walk_stmt};
     struct Count(usize);
     impl Visitor for Count {
-        fn visit_stmt(&mut self, stmt: &Stmt) {
+        fn visit_stmt(&mut self, arena: &AstArena, stmt_id: StmtId) {
             if matches!(
-                stmt.kind,
+                arena.stmt_kind(stmt_id),
                 StmtKind::TrainBlock(_) | StmtKind::DistillBlock(_)
             ) {
                 self.0 += 1;
             }
-            walk_stmt(self, stmt);
+            walk_stmt(self, arena, stmt_id);
         }
     }
     let mut c = Count(0);
-    for s in stmts {
-        c.visit_stmt(s);
+    for &s in stmts {
+        c.visit_stmt(arena, s);
     }
     c.0
 }
 
 /// The train blocks `main` runs directly (through decorators).
-fn top_level_train_blocks<'a>(stmts: &'a [nsl_ast::stmt::Stmt], out: &mut Vec<&'a nsl_ast::block::TrainBlock>) {
-    fn visit<'a>(s: &'a nsl_ast::stmt::Stmt, out: &mut Vec<&'a nsl_ast::block::TrainBlock>) {
-        match &s.kind {
+fn top_level_train_blocks<'a>(
+    arena: &'a nsl_ast::arena::AstArena,
+    stmts: &[nsl_ast::StmtId],
+    out: &mut Vec<&'a nsl_ast::block::TrainBlock>,
+) {
+    fn visit<'a>(
+        arena: &'a nsl_ast::arena::AstArena,
+        stmt_id: nsl_ast::StmtId,
+        out: &mut Vec<&'a nsl_ast::block::TrainBlock>,
+    ) {
+        match arena.stmt_kind(stmt_id) {
             nsl_ast::stmt::StmtKind::TrainBlock(t) => out.push(t),
-            nsl_ast::stmt::StmtKind::Decorated { stmt, .. } => visit(stmt, out),
+            nsl_ast::stmt::StmtKind::Decorated { stmt, .. } => visit(arena, *stmt, out),
             _ => {}
         }
     }
-    for s in stmts {
-        visit(s, out);
+    for &s in stmts {
+        visit(arena, s, out);
     }
 }
 
@@ -1279,19 +1285,20 @@ impl Compiler<'_> {
     /// compile re-checks its key (`admit_bf16_activation_storage`).
     pub(crate) fn resolve_program_precision(
         &mut self,
-        stmts: &[nsl_ast::stmt::Stmt],
+        stmts: &[nsl_ast::StmtId],
     ) -> Result<(), crate::CodegenError> {
         use nsl_semantic::train_config::{
             ParamDtype, Precision, TrainConfigPurpose, resolve_train_config,
         };
         let mut blocks = Vec::new();
-        top_level_train_blocks(stmts, &mut blocks);
+        top_level_train_blocks(&self.arena, stmts, &mut blocks);
         // A block whose config does not resolve is reported by its own
         // compile; here it counts as the default.
         let configs: Vec<_> = blocks
             .iter()
             .map(|t| {
                 resolve_train_config(
+                    &self.arena,
                     t,
                     &|sym| self.resolve_sym(sym).to_string(),
                     TrainConfigPurpose::UserTrainBlock,
@@ -1396,7 +1403,7 @@ impl Compiler<'_> {
         // before this resolution, where no block-level check could see the
         // program's format. Under a program that records MXFP8 each would
         // train other arithmetic under that record.
-        if any_mx && count_train_and_distill_blocks(stmts) > blocks.len() {
+        if any_mx && count_train_and_distill_blocks(&self.arena, stmts) > blocks.len() {
             return Err(crate::CodegenError::new(
                 "this program runs its projection GEMMs in MXFP8 (gemm_dtype=\"mxfp8\", or \
                  NSL_MXFP8_GEMMS=1), and it also has a train block inside a function, or a distill \
@@ -1458,12 +1465,14 @@ mod tests {
         assert!(gemm_dtype_needs_bf16(None).ends_with("unset NSL_MXFP8_GEMMS"));
     }
 
+    use crate::wengert::WengertOp;
+
     fn op(result: VarId, op: PrimalOp, inputs: &[VarId]) -> WengertOp {
         WengertOp { id: result, result, op, inputs: inputs.to_vec(), saved_for_backward: false, checkpointed: false }
     }
 
-    fn list(ops: Vec<WengertOp>) -> WengertList {
-        WengertList { ops, output: 0, var_names: HashMap::new(), var_types: HashMap::new() }
+    fn list(ops: Vec<WengertOp>) -> WengertTape {
+        WengertTape::from_ops(ops, 0)
     }
 
     fn pt(name: &str) -> PrimalOp {
@@ -1476,7 +1485,7 @@ mod tests {
     /// `--checkpoint-blocks --checkpoint-selective --fuse-rmsnorm-backward`
     /// (VarIds and op order taken from a real compile's lists): the primal
     /// MLP, and its backward with CCR's clones of `h`, `n`, `s`, `p`.
-    fn block() -> (WengertList, WengertList, HashMap<VarId, VarId>) {
+    fn block() -> (WengertTape, WengertTape, HashMap<VarId, VarId>) {
         let rms = PrimalOp::RMSNorm { eps: NormEps::Var(131) };
         let primal = list(vec![
             op(18, pt("x_in"), &[]),
@@ -1545,13 +1554,13 @@ mod tests {
         let (primal, adjoint, clones) = block();
         let want = plan(&primal, &adjoint, &clones).expect("plans");
         let mut late = adjoint.clone();
-        let pos = |l: &WengertList, v: VarId| l.ops.iter().position(|o| o.result == v).unwrap();
+        let pos = |l: &WengertTape, v: VarId| l.find_producer_idx(v).unwrap();
         // Move the clones of `s` and `p` (752, 753) to right before the
         // reduce onto `p`'s clone (502), i.e. after the dgrad (501).
-        let s_clone = late.ops.remove(pos(&late, 752));
-        let p_clone = late.ops.remove(pos(&late, 753));
+        let s_clone = late.remove(pos(&late, 752));
+        let p_clone = late.remove(pos(&late, 753));
         let at = pos(&late, 502);
-        late.ops.splice(at..at, [s_clone, p_clone]);
+        late.splice_ops(at, 0, [s_clone, p_clone]);
         assert!(pos(&late, 501) < pos(&late, 753), "the fixture must put the dgrad first");
         let got = plan(&primal, &late, &clones).expect("plans");
         assert_eq!(got.out.get(&501), Some(&Storage::Bf16), "the dgrad of p's gradient");
@@ -1559,18 +1568,13 @@ mod tests {
         assert_eq!(got.bf16, want.bf16);
     }
 
-    /// [`block`] after the SwiGLU fusion: the forward `s = silu(a); p = s*u`
-    /// is one `p = swiglu(a, u)`; the backward's up adjoint reads `a`
-    /// instead of the recomputed `s`; and, with the recompute folded into
-    /// the backward (`fold`), CCR clones nothing for `p` (its shape is read
-    /// through a stub) and the down projection's weight gradient reads the
-    /// backward's own `h = swiglu(a, u)`.
-    fn fused_block(fold: bool) -> (WengertList, WengertList, HashMap<VarId, VarId>, Vec<(VarId, VarId)>) {
+    fn fused_block(fold: bool) -> (WengertTape, WengertTape, HashMap<VarId, VarId>, Vec<(VarId, VarId)>) {
         let (mut primal, _, _) = block();
-        primal.ops.retain(|o| o.result != 135);
-        for o in primal.ops.iter_mut().filter(|o| o.result == 138) {
-            o.op = pt("swiglu");
-            o.inputs = vec![134, 137];
+        let drop_idx = primal.find_producer_idx(135);
+        primal.retain(|i| Some(i) != drop_idx);
+        if let Some(i) = primal.find_producer_idx(138) {
+            primal.ops[i] = pt("swiglu");
+            primal.set_inputs(i, &[134, 137]);
         }
         let rms = PrimalOp::RMSNorm { eps: NormEps::Var(131) };
         // `p`'s value in the backward: the clone (753) or the fold's `h` (900);
@@ -1699,12 +1703,14 @@ mod tests {
     /// [`block`] with the gate/up input-gradient sum accumulated by the gate dgrad's
     /// GEMM (`source_ad::fuse_dgrad_accumulate`: `520 = matmul_acc(516, 517, 512)`,
     /// the gate dgrad 518 and its reduce 519 gone).
-    fn block_with_dgrad_accumulation() -> (WengertList, WengertList, HashMap<VarId, VarId>) {
+    fn block_with_dgrad_accumulation() -> (WengertTape, WengertTape, HashMap<VarId, VarId>) {
         let (primal, mut adjoint, clones) = block();
-        adjoint.ops.retain(|o| o.result != 518 && o.result != 519);
-        for o in adjoint.ops.iter_mut().filter(|o| o.result == 520) {
-            o.op = pt("matmul_acc");
-            o.inputs = vec![516, 517, 512];
+        let drop: HashSet<VarId> = [518, 519].into_iter().collect();
+        let flags: Vec<bool> = adjoint.results.iter().map(|r| drop.contains(r)).collect();
+        adjoint.retain(|i| !flags[i]);
+        if let Some(i) = adjoint.find_producer_idx(520) {
+            adjoint.ops[i] = pt("matmul_acc");
+            adjoint.set_inputs(i, &[516, 517, 512]);
         }
         (primal, adjoint, clones)
     }
@@ -1739,7 +1745,7 @@ mod tests {
         // (rules 4-6), so the accumulation is planned bf16 as the unfused sum was.
         let (primal, mut adjoint, clones) = block_with_dgrad_accumulation();
         let bf16_sum = op(990, pt("matmul_acc"), &[508, 510, 509]);
-        adjoint.ops.push(bf16_sum);
+        adjoint.push_op(bf16_sum);
         let got_b = plan(&primal, &adjoint, &clones).expect("plans");
         assert_eq!(got_b.out.get(&509), Some(&Storage::Bf16), "the fixture's accumulator is bf16");
         assert_eq!(got_b.out.get(&990), Some(&Storage::Bf16));
@@ -1764,7 +1770,7 @@ mod tests {
         assert_eq!(sel, vec![(126, 0), (133, 2), (136, 3), (139, 4)]);
         // An embedding gather of a matrix keeps it f32.
         let (mut primal, adjoint, _) = block();
-        primal.ops.push(op(950, PrimalOp::Embedding, &[133, 18]));
+        primal.push_op(op(950, PrimalOp::Embedding, &[133, 18]));
         let sel = select_bf16_params(&primal, &adjoint, &index_of);
         assert!(sel.iter().all(|&(v, _)| v != 133), "{sel:?}");
         assert_eq!(sel.len(), 3);
@@ -1825,11 +1831,11 @@ mod tests {
     #[test]
     fn a_dropout_tail_plans_bf16_through_dropout_and_keeps_residual_f32() {
         let (mut primal, adjoint, clones) = block();
-        let add = primal.ops.pop().expect("residual add");
+        let add = primal.pop().expect("residual add");
         assert_eq!(add.result, 144);
-        primal.ops.push(op(141, PrimalOp::DropoutMask { p: 0.1 }, &[140]));
-        primal.ops.push(op(143, PrimalOp::Dropout { p: 0.1 }, &[140, 141]));
-        primal.ops.push(op(144, PrimalOp::Add, &[129, 143]));
+        primal.push_op(op(141, PrimalOp::DropoutMask { p: 0.1 }, &[140]));
+        primal.push_op(op(143, PrimalOp::Dropout { p: 0.1 }, &[140, 141]));
+        primal.push_op(op(144, PrimalOp::Add, &[129, 143]));
 
         let got = plan(&primal, &adjoint, &clones).expect("plans");
         assert_eq!(got.slices, 1);
@@ -1862,7 +1868,7 @@ mod tests {
     #[test]
     fn a_block_whose_norm_output_has_another_reader_stays_f32() {
         let (mut primal, adjoint, clones) = block();
-        primal.ops.push(op(900, PrimalOp::Relu, &[132]));
+        primal.push_op(op(900, PrimalOp::Relu, &[132]));
         let got = plan(&primal, &adjoint, &clones).expect("plans");
         assert_eq!(got.slices, 0);
         assert!(got.out.is_empty() && got.bf16.is_empty());
@@ -1871,7 +1877,7 @@ mod tests {
     #[test]
     fn an_unlowerable_reader_of_a_bf16_value_is_a_compile_error() {
         let (primal, mut adjoint, clones) = block();
-        adjoint.ops.push(op(901, PrimalOp::Softmax { dim: -1 }, &[503]));
+        adjoint.push_op(op(901, PrimalOp::Softmax { dim: -1 }, &[503]));
         let err = plan(&primal, &adjoint, &clones).expect_err("must refuse");
         assert!(err.contains("Softmax") && err.contains("901"), "{err}");
     }
@@ -1894,7 +1900,7 @@ mod tests {
         let (primal, adjoint, _) = block();
         let mut primal = primal;
         // Break the slice: silu's output read twice.
-        primal.ops.push(op(902, PrimalOp::Add, &[135, 135]));
+        primal.push_op(op(902, PrimalOp::Add, &[135, 135]));
         let got = plan(&primal, &adjoint, &HashMap::new()).expect("plans");
         assert_eq!(got, StoragePlan::default());
     }
@@ -1913,7 +1919,7 @@ mod tests {
     ///
     /// and its backward. This step has no recompute clones (CCR clones only
     /// the looped blocks; the MLP test above covers clone dtypes).
-    fn attention_block() -> (WengertList, WengertList) {
+    fn attention_block() -> (WengertTape, WengertTape) {
         let rms = PrimalOp::RMSNorm { eps: NormEps::Var(5) };
         let primal = list(vec![
             op(0, PrimalOp::Input("batch".into()), &[]),
@@ -2153,7 +2159,7 @@ mod tests {
         assert_eq!(strip(&on), strip(&off));
         // k's adjoint also read by a non-GEMM (an elementwise op): f32.
         let mut adj2 = adjoint.clone();
-        adj2.ops.push(op(300, PrimalOp::Mul, &[166, 166]));
+        adj2.push_op(op(300, PrimalOp::Mul, &[166, 166]));
         let p2 = plan(&primal, &adj2, &HashMap::new()).expect("plans");
         assert_eq!(p2.out.get(&144), Some(&F32));
         assert_eq!(p2.out.get(&152), Some(&Bf16));
@@ -2169,14 +2175,19 @@ mod tests {
     fn rule_4b_counts_a_dgrad_accumulation_as_a_gemm() {
         use Storage::{Bf16, F32};
         let (primal, mut adjoint) = attention_block();
-        adjoint.ops.retain(|o| ![181, 188, 190].contains(&o.result));
-        for o in adjoint.ops.iter_mut() {
-            match o.result {
-                182 => (o.op, o.inputs) = (pt("matmul_acc"), vec![168, 180, 176]),
-                189 => (o.op, o.inputs) = (pt("matmul_acc"), vec![172, 187, 182]),
-                217 => o.inputs[0] = 189,
-                _ => {}
-            }
+        let drop: HashSet<VarId> = [181, 188, 190].into_iter().collect();
+        let flags: Vec<bool> = adjoint.results.iter().map(|r| drop.contains(r)).collect();
+        adjoint.retain(|i| !flags[i]);
+        if let Some(i) = adjoint.find_producer_idx(182) {
+            adjoint.ops[i] = pt("matmul_acc");
+            adjoint.set_inputs(i, &[168, 180, 176]);
+        }
+        if let Some(i) = adjoint.find_producer_idx(189) {
+            adjoint.ops[i] = pt("matmul_acc");
+            adjoint.set_inputs(i, &[172, 187, 182]);
+        }
+        if let Some(i) = adjoint.find_producer_idx(217) {
+            adjoint.inputs_mut(i)[0] = 189;
         }
         let got = plan(&primal, &adjoint, &HashMap::new()).expect("plans");
         for (v, st) in [(144, Bf16), (152, Bf16), (182, F32), (189, F32)] {
@@ -2197,7 +2208,7 @@ mod tests {
             (Some(&F32), Some(&F32))
         );
         let mut acc = adjoint.clone();
-        acc.ops.push(op(301, pt("matmul_acc"), &[164, 187, 172]));
+        acc.push_op(op(301, pt("matmul_acc"), &[164, 187, 172]));
         let p = plan(&primal, &acc, &HashMap::new()).expect("plans");
         assert_eq!(
             (p.out.get(&144), p.out.get(&152)),
@@ -2212,19 +2223,22 @@ mod tests {
     #[test]
     fn an_attention_dropout_tail_plans_bf16_with_regen_and_f32_without() {
         let (mut primal, mut adjoint) = attention_block();
-        let mse = primal.ops.pop().expect("loss");
-        let add = primal.ops.pop().expect("residual add");
+        let mse = primal.pop().expect("loss");
+        let add = primal.pop().expect("residual add");
         assert_eq!((add.result, mse.result), (88, 89));
-        primal.ops.push(op(900, PrimalOp::DropoutMask { p: 0.1 }, &[86]));
-        primal.ops.push(op(901, PrimalOp::Dropout { p: 0.1 }, &[86, 900]));
-        primal.ops.push(op(88, PrimalOp::Add, &[2, 901]));
-        primal.ops.push(mse);
-        let at = adjoint.ops.iter().position(|o| o.result == 97).expect("dY");
-        adjoint.ops[at] = op(97, pt("reduce_to_shape"), &[92, 901]);
-        adjoint.ops.insert(at + 1, op(902, pt("fused_ew:v1:mul(i0,i1);mul(p0,x3f8e38e4)"), &[97, 900]));
-        for o in adjoint.ops.iter_mut().filter(|o| matches!(o.result, 99 | 102)) {
-            for i in o.inputs.iter_mut().filter(|i| **i == 97) {
-                *i = 902;
+        primal.push_op(op(900, PrimalOp::DropoutMask { p: 0.1 }, &[86]));
+        primal.push_op(op(901, PrimalOp::Dropout { p: 0.1 }, &[86, 900]));
+        primal.push_op(op(88, PrimalOp::Add, &[2, 901]));
+        primal.push_op(mse);
+        let at = adjoint.find_producer_idx(97).expect("dY");
+        adjoint.remove(at);
+        adjoint.insert(at, op(97, pt("reduce_to_shape"), &[92, 901]));
+        adjoint.insert(at + 1, op(902, pt("fused_ew:v1:mul(i0,i1);mul(p0,x3f8e38e4)"), &[97, 900]));
+        for target_v in [99, 102] {
+            if let Some(i) = adjoint.find_producer_idx(target_v) {
+                for slot in adjoint.inputs_mut(i).iter_mut().filter(|v| **v == 97) {
+                    *slot = 902;
+                }
             }
         }
         use Storage::{Bf16, F32};
@@ -2249,11 +2263,10 @@ mod tests {
         // the u32 key stays non-bf16, and the residual add (88) writes f32.
         let regen = crate::source_ad::dropout_backward_name(0.1);
         let at = adjoint
-            .ops
-            .iter()
-            .position(|o| o.result == 902)
+            .find_producer_idx(902)
             .expect("the dropout backward");
-        adjoint.ops[at] = op(902, pt(&regen), &[97, 900]);
+        adjoint.remove(at);
+        adjoint.insert(at, op(902, pt(&regen), &[97, 900]));
         let got = plan(&primal, &adjoint, &HashMap::new()).expect("plans regen mode");
         assert_eq!((got.slices, got.attention), (0, 1));
         assert_eq!(got.out.get(&86), Some(&Bf16));
@@ -2272,7 +2285,7 @@ mod tests {
     fn a_dropout_backward_reading_a_bf16_value_plans_bf16_or_refuses_when_disabled() {
         let (primal, mut adjoint, clones) = block();
         let regen = crate::source_ad::dropout_backward_name(0.1);
-        adjoint.ops.push(op(903, pt(&regen), &[503, 132]));
+        adjoint.push_op(op(903, pt(&regen), &[503, 132]));
         let got = plan(&primal, &adjoint, &clones).expect("admitted with dropout_bf16=true");
         assert_eq!(got.out.get(&903), Some(&Storage::Bf16));
         assert!(got.bf16.contains(&903));

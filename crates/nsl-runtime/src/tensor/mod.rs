@@ -39,7 +39,6 @@ pub use ad_ops::*;
 pub use fused_chain::*;
 pub use array_ops::*;
 
-use std::cell::Cell;
 use std::collections::HashMap;
 use std::ffi::c_void;
 use std::sync::OnceLock;
@@ -90,29 +89,10 @@ pub(crate) fn fbip_record_alloc() {
 // adjoint pass leaves it clear so backward FBIP still reclaims memory). It is a
 // counter, not a bool, so nested grad blocks compose. Thread-local to match the
 // tape and the single-threaded execution of a compiled grad block.
-thread_local! {
-    static INPLACE_SUPPRESS_DEPTH: std::cell::Cell<u32> = const { std::cell::Cell::new(0) };
-}
-
-/// True while FBIP in-place mutation is suppressed (source-AD forward pass).
-///
-/// Note: the guard is intentionally cleared before the adjoint pass, so CCR
-/// activation *recompute* during backward runs unsuppressed. That is safe in the
-/// common case (recomputed inputs are model params / refcount > 1), but a future
-/// `--checkpoint-blocks` path that recomputes a uniquely-owned input feeding an
-/// input-reading activation would need the guard raised around the recompute too.
-/// Currently unreferenced: its only consumers were the (permanently
-/// disabled) refcount-elision predicates. Kept — source-AD still emits the
-/// paired nsl_set_inplace_suppressed scopes, and any future compiler-proven
-/// in-place path must consult this guard again.
-// Deliberately unreferenced: its only consumers were the (permanently
-// disabled) refcount-elision predicates. Source-AD still emits the paired
-// `nsl_set_inplace_suppressed` scopes, so any future compiler-proven
-// in-place path must consult this guard again.
 #[allow(dead_code)]
 #[inline]
 pub(crate) fn inplace_suppressed() -> bool {
-    INPLACE_SUPPRESS_DEPTH.with(|c| c.get() > 0)
+    crate::context::GradCtx::current().inplace_suppressed()
 }
 
 /// Enter (`on != 0`) or leave (`on == 0`) the in-place-suppression scope.
@@ -120,50 +100,17 @@ pub(crate) fn inplace_suppressed() -> bool {
 /// nested grad blocks compose; the leave saturates at zero.
 #[unsafe(no_mangle)]
 pub extern "C" fn nsl_set_inplace_suppressed(on: i64) {
-    INPLACE_SUPPRESS_DEPTH.with(|c| {
-        let d = c.get();
-        c.set(if on != 0 { d + 1 } else { d.saturating_sub(1) });
-    });
-}
-
-// ---------------------------------------------------------------------------
-// Tensor scope — lightweight arena for training loops
-// ---------------------------------------------------------------------------
-// Tracks all tensors allocated since scope_begin. scope_end frees any with
-// refcount==1 (temporaries). Tensors still referenced (model weights, outputs
-// explicitly kept) survive because their refcount > 1.
-thread_local! {
-    // Using UnsafeCell for zero-overhead scope tracking (no RefCell borrow checks).
-    // Safety: single-threaded access guaranteed by thread_local + no reentrancy during push.
-    static TENSOR_SCOPE: Cell<*mut Vec<i64>> = const { Cell::new(std::ptr::null_mut()) };
-}
-
-/// Register a newly-allocated tensor with the active scope (if any).
-#[inline]
-pub(crate) fn scope_track(tensor_ptr: i64) {
-    TENSOR_SCOPE.with(|s| {
-        let ptr = s.get();
-        if !ptr.is_null() {
-            unsafe { (*ptr).push(tensor_ptr) };
-        }
-    });
-}
-
-// ---------------------------------------------------------------------------
-// Global training mode (thread-local)
-// ---------------------------------------------------------------------------
-thread_local! {
-    static TRAINING_MODE: Cell<bool> = const { Cell::new(false) };
+    crate::context::GradCtx::current().set_inplace_suppressed(on != 0);
 }
 
 #[unsafe(no_mangle)]
 pub extern "C" fn nsl_set_training_mode(mode: i8) {
-    TRAINING_MODE.with(|t| t.set(mode != 0));
+    crate::context::GradCtx::current().set_training(mode != 0);
 }
 
 #[unsafe(no_mangle)]
 pub extern "C" fn nsl_is_training() -> i8 {
-    TRAINING_MODE.with(|t| t.get() as i8)
+    crate::context::GradCtx::current().is_training() as i8
 }
 
 /// Magic marker for live NslTensor instances ("NSLT" in ASCII) and the
@@ -223,11 +170,11 @@ fn bad_handle(ptr: i64, why: BadHandle) -> ! {
 /// Whether `to_onnx` is recording the ops being run.
 #[inline]
 pub(crate) fn is_tracing() -> bool {
-    #[cfg(feature = "interop")]
+    #[cfg(feature = "interop-onnx")]
     {
         crate::trace::is_tracing()
     }
-    #[cfg(not(feature = "interop"))]
+    #[cfg(not(feature = "interop-onnx"))]
     {
         false
     }
@@ -692,7 +639,6 @@ impl NslTensor {
                 ptr, t.data, t.len, t.ndim, t.device, t.data_owner
             );
         }
-        scope_track(ptr);
         ptr
     }
 
@@ -1133,7 +1079,6 @@ pub(crate) fn with_host_row_major<const N: usize, R>(
 
 /// A new reference to the tensor `ptr` on the host, its elements laid out row by
 /// row, for a caller that holds on to them: [`with_host_row_major`] otherwise.
-#[cfg(feature = "interop")]
 pub(crate) fn host_row_major(ptr: i64) -> i64 {
     let _untaped = autodiff::TapePause::new();
     let host = nsl_tensor_to_device(ptr, 0);
@@ -1159,7 +1104,7 @@ pub(crate) fn create_tensor_with_shape_rs(shape: &[i64]) -> i64 {
 
 #[unsafe(no_mangle)]
 pub extern "C" fn nsl_tensor_get(tensor_ptr: i64, indices_list: i64) -> f64 {
-    #[cfg(feature = "interop")]
+    #[cfg(feature = "interop-onnx")]
     crate::trace::refuse_read(tensor_ptr);
     let tensor = NslTensor::from_ptr(tensor_ptr);
     let indices = NslList::from_ptr(indices_list);
@@ -1233,7 +1178,7 @@ fn refuse_host_write_to_device(tensor: &NslTensor) {
 }
 
 fn tensor_set_impl(tensor_ptr: i64, indices_list: i64, value: f64, keep: f64) {
-    #[cfg(feature = "interop")]
+    #[cfg(feature = "interop-onnx")]
     crate::trace::refuse_write(tensor_ptr);
     let tensor = NslTensor::from_ptr_ref(tensor_ptr);
     let indices = NslList::from_ptr(indices_list);
@@ -1256,7 +1201,7 @@ fn tensor_set_impl(tensor_ptr: i64, indices_list: i64, value: f64, keep: f64) {
 
 #[unsafe(no_mangle)]
 pub extern "C" fn nsl_tensor_item(tensor_ptr: i64) -> f64 {
-    #[cfg(feature = "interop")]
+    #[cfg(feature = "interop-onnx")]
     crate::trace::refuse_read(tensor_ptr);
     let tensor = NslTensor::from_ptr(tensor_ptr);
     if tensor.len != 1 {
@@ -1572,7 +1517,7 @@ pub extern "C" fn nsl_tensor_clone(tensor_ptr: i64) -> i64 {
     ));
     nsl_tensor_free(c_ptr);
     let out = NslTensor::publish(result);
-    #[cfg(feature = "interop")]
+    #[cfg(feature = "interop-onnx")]
     crate::trace::record(crate::trace::OpType::Identity, &[tensor_ptr], out, vec![]);
     out
 }
@@ -2132,7 +2077,7 @@ pub(crate) fn evict_bf16_cast_image(t: &NslTensor) {
 
 #[unsafe(no_mangle)]
 pub extern "C" fn nsl_tensor_copy_data(dst_ptr: i64, src_ptr: i64) {
-    #[cfg(feature = "interop")]
+    #[cfg(feature = "interop-onnx")]
     crate::trace::refuse_write(dst_ptr);
     if dst_ptr == 0 || src_ptr == 0 {
         crate::nsl_log!(WARN, "nsl", "nsl: copy_data called with null ptr (dst={}, src={})", dst_ptr, src_ptr);
@@ -2480,7 +2425,7 @@ pub extern "C" fn nsl_tensor_zeros_like_host_f32(template_ptr: i64) -> i64 {
 
 #[unsafe(no_mangle)]
 pub extern "C" fn nsl_tensor_add_inplace(dst_ptr: i64, src_ptr: i64) {
-    #[cfg(feature = "interop")]
+    #[cfg(feature = "interop-onnx")]
     crate::trace::refuse_write(dst_ptr);
     // A dtype mismatch is refused (C5 step 4). It used to be cast into dst's
     // dtype here, for CPU-f64 gradient chains on a GPU run -- which stopped
@@ -5340,7 +5285,7 @@ pub extern "C" fn nsl_tensor_bias_add(tensor_ptr: i64, bias_ptr: i64) -> i64 {
         // No refcount bumps — identity-only fields (tape_ids after assign_ids)
         autodiff::maybe_record(autodiff::TapeOp::BiasAdd { tensor: tensor_ptr, bias: bias_ptr, out: out_ptr });
     }
-    #[cfg(feature = "interop")]
+    #[cfg(feature = "interop-onnx")]
     crate::trace::record(crate::trace::OpType::Add, &[tensor_ptr, bias_ptr], out_ptr, vec![]);
 
     out_ptr
@@ -6430,16 +6375,14 @@ mod tests {
         // Begin a fresh recording session on this thread directly — the
         // FFI `nsl_tape_start` needs an NslList of params, which this
         // in-crate test does not need to fabricate.
-        crate::autodiff::TAPE.with(|t| {
-            let mut tape = t.borrow_mut();
+        crate::context::with_tape_mut(|tape| {
             crate::autodiff::release_tape_op_refs(&tape.ops);
             tape.ops.clear();
             tape.recording = true;
             tape.pause_depth = 0;
         });
         let out = nsl_tensor_dropout(a, 0.5, 1);
-        let mask = crate::autodiff::TAPE.with(|t| {
-            let tape = t.borrow();
+        let mask = crate::context::with_tape(|tape| {
             tape.ops.iter().rev().find_map(|op| match op {
                 crate::autodiff::TapeOp::Dropout { saved_mask, .. } => Some(*saved_mask),
                 _ => None,
@@ -6470,17 +6413,15 @@ mod tests {
     #[test]
     fn cpu_tape_mode_maxpool2d_keeps_no_input_ref() {
         let x = create_tensor_with_shape_rs(&[1, 1, 4, 4]);
-        crate::autodiff::TAPE.with(|t| {
-            let mut tape = t.borrow_mut();
+        crate::context::with_tape_mut(|tape| {
             crate::autodiff::release_tape_op_refs(&tape.ops);
             tape.ops.clear();
             tape.recording = true;
             tape.pause_depth = 0;
         });
         let out = nsl_tensor_maxpool2d(x, 2, 2, 2, 0);
-        let recorded = crate::autodiff::TAPE.with(|t| {
-            t.borrow()
-                .ops
+        let recorded = crate::context::with_tape(|t| {
+            t.ops
                 .iter()
                 .any(|op| matches!(op, crate::autodiff::TapeOp::MaxPool2d { .. }))
         });
@@ -6513,8 +6454,7 @@ mod tests {
         let rc = |p: i64| NslTensor::from_ptr(p).refcount.load(Ordering::SeqCst);
         let (rc_t, rc_tr) = (rc(t), rc(tr));
 
-        crate::autodiff::TAPE.with(|tape| {
-            let mut tape = tape.borrow_mut();
+        crate::context::with_tape_mut(|tape| {
             crate::autodiff::release_tape_op_refs(&tape.ops);
             tape.ops.clear();
             tape.recording = true;
@@ -6526,7 +6466,7 @@ mod tests {
                 let vals: Vec<f64> = (0..6).map(|i| unsafe { *bv.data_f64().add(i) }).collect();
                 (a == t, vals, b != tr && bv.strides_are_row_major(), z, rc(t))
             });
-        let ops_recorded = crate::autodiff::TAPE.with(|tape| tape.borrow().ops.len());
+        let ops_recorded = crate::context::with_tape(|tape| tape.ops.len());
         crate::autodiff::nsl_tape_stop();
         let (rc_t_after, rc_tr_after) = (rc(t), rc(tr));
         nsl_tensor_free(tr);
@@ -8072,12 +8012,20 @@ pub extern "C" fn nsl_gpu_reset_mem_stats() {
 pub extern "C" fn nsl_gpu_drain_cache() {
     // Called once per training step, so this is the natural reporting interval.
     crate::host_profile::report_and_reset("step");
+    #[cfg(feature = "cuda")]
+    if !crate::cuda::step_graph::is_capturing() {
+        crate::cuda::bf16_cast_cache::clear_transient();
+    }
     // P5 item 19: while cuda-graph capture is armed, the per-step transient
     // drain would churn every transient address (no region could ever
     // digest-stabilize) AND physically unmap memory that already-captured
     // graphs reference — skip it. OOM recovery still drains via pool_drain,
     // which taints any active region first.
     if crate::cuda::graph_capture::cuda_graphs_armed() {
+        return;
+    }
+    #[cfg(feature = "cuda")]
+    if crate::cuda::step_graph::has_captured() {
         return;
     }
     // NSL_SKIP_GPU_DRAIN=1: never release at a step boundary, even a bloated

@@ -28,7 +28,8 @@
 
 use std::collections::HashSet;
 
-use nsl_ast::expr::{Expr, ExprKind};
+use nsl_ast::arena::{AstArena, ExprId};
+use nsl_ast::expr::ExprKind;
 use nsl_ast::visitor::{walk_expr, Visitor};
 
 use crate::compiler::Compiler;
@@ -102,29 +103,29 @@ struct EmbedTableScan<'r> {
 }
 
 impl Visitor for EmbedTableScan<'_> {
-    fn visit_expr(&mut self, expr: &Expr) {
-        if let ExprKind::Call { callee, args } = &expr.kind {
-            let callee_is_lookup = match &callee.kind {
-                ExprKind::Ident(sym) => (self.resolve)(*sym) == "embedding_lookup",
+    fn visit_expr(&mut self, arena: &AstArena, expr: ExprId) {
+        if let ExprKind::Call { callee, args } = *arena.expr_kind(expr) {
+            let callee_is_lookup = match *arena.expr_kind(callee) {
+                ExprKind::Ident(sym) => (self.resolve)(sym) == "embedding_lookup",
                 // Method form: `table.embedding_lookup(ids)` — the object IS
                 // the table argument.
                 ExprKind::MemberAccess { member, .. } => {
-                    (self.resolve)(*member) == "embedding_lookup"
+                    (self.resolve)(member) == "embedding_lookup"
                 }
                 _ => false,
             };
             if callee_is_lookup {
-                let table_expr: Option<&Expr> = match &callee.kind {
+                let table_expr: Option<ExprId> = match *arena.expr_kind(callee) {
                     ExprKind::MemberAccess { object, .. } => Some(object),
-                    _ => args.first().map(|a| &a.value),
+                    _ => arena.args(args).first().map(|a| a.value),
                 };
-                match table_expr.map(|e| &e.kind) {
+                match table_expr.map(|e| *arena.expr_kind(e)) {
                     Some(ExprKind::MemberAccess { object, member })
-                        if matches!(object.kind, ExprKind::SelfRef)
-                            || matches!(&object.kind, ExprKind::Ident(s)
-                                if (self.resolve)(*s) == "self") =>
+                        if matches!(arena.expr_kind(object), ExprKind::SelfRef)
+                            || matches!(*arena.expr_kind(object), ExprKind::Ident(s)
+                                if (self.resolve)(s) == "self") =>
                     {
-                        self.tables.insert((self.resolve)(*member));
+                        self.tables.insert((self.resolve)(member));
                     }
                     _ => {
                         self.unattributed = true;
@@ -132,7 +133,7 @@ impl Visitor for EmbedTableScan<'_> {
                 }
             }
         }
-        walk_expr(self, expr);
+        walk_expr(self, arena, expr);
     }
 }
 
@@ -193,13 +194,14 @@ impl Compiler<'_> {
         let mut warnings: Vec<String> = Vec::new();
         let resolve = |sym: nsl_ast::Symbol| self.resolve_sym(sym).to_string();
         for (type_name, methods) in &self.models.model_method_bodies {
+            let model_arena = self.model_arena(type_name);
             for (method_name, fn_def) in methods {
                 let mut scan = EmbedTableScan {
                     resolve: &resolve,
                     tables: HashSet::new(),
                     unattributed: false,
                 };
-                scan.visit_block(&fn_def.body);
+                scan.visit_block(model_arena, &fn_def.body);
                 if scan.unattributed {
                     warnings.push(format!(
                         "{type_name}.{method_name} calls embedding_lookup with a \

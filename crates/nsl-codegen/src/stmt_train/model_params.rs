@@ -60,6 +60,7 @@ impl Compiler<'_> {
         want_checkpoint_names: bool,
         csla_active: bool,
         fase_deferred: bool,
+        #[allow(unused_variables)]
         fase_plan: &crate::fase::FasePlan,
     ) -> Result<ModelParams, CodegenError> {
         // Get the model pointer from state
@@ -317,6 +318,7 @@ impl Compiler<'_> {
         let cpdt_moment_lists_consumed: Option<(Vec<u16>, Vec<u16>)>;
         // Whether WGGO's moment-bit decision reached storage for this block:
         // the only thing `--wggo-moment-precision` can change.
+        #[allow(unused_mut)]
         let mut wggo_moments_lowered = false;
         let cpdt_precision_dtypes: Option<(Value, Value)> = {
             let dtype_data: Option<(Vec<u16>, Vec<u16>)> = {
@@ -342,17 +344,13 @@ impl Compiler<'_> {
                 //   reintroduces a non-wrapping optimizer arm.
                 let wrapped_path_active = true;
 
-                // WGGO-plan moment bits take precedence when the plan
-                // actually decided sub-32 storage for any layer: per the
-                // paper, the Level-2 ILP chooses p_m/p_v (gated by an
-                // informed sensitivity signal via `prec_allowed` — a plan
-                // with no weight/calibration evidence carries 32/32 and
-                // lands in the None arm here). Params are joined to layers
-                // with the same `layer_prefix` the graph builder used;
-                // unmatched params stay F32. Requires the Deferred plan
-                // (both dispatch arms wrap m/v in the dequant→step→quant
-                // envelope). A sub-32-bit first moment is stored BF16 and
-                // the second moment stays f32 (`cpdt_precision_exec`).
+                #[cfg(not(feature = "experimental-cpdt"))]
+                {
+                    let _ = wrapped_path_active;
+                    None
+                }
+                #[cfg(feature = "experimental-cpdt")]
+                {
                 let wggo_bits: Option<(Vec<u16>, Vec<u16>)> = if fase_deferred {
                     self.bus.wggo_overrides().and_then(|o| {
                         crate::cpdt_precision_exec::build_dtype_lists_from_overrides(
@@ -520,6 +518,7 @@ impl Compiler<'_> {
                         Some((m, v))
                     }
                     MPA::Inactive => None,
+                }
                 }
             };
             cpdt_moment_lists_consumed = dtype_data.clone();
@@ -731,6 +730,12 @@ impl Compiler<'_> {
             }
             None
         } else {
+            #[cfg(not(feature = "experimental-fase"))]
+            {
+                None
+            }
+            #[cfg(feature = "experimental-fase")]
+            {
             let modes = crate::fase_codegen_table::build_param_mode_table(
                 &param_paths,
                 &model_var_name,
@@ -751,6 +756,7 @@ impl Compiler<'_> {
                     )
                 }
                 None => None,
+            }
             }
         };
         if csla_active && mode_table_base.is_some() {

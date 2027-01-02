@@ -27,7 +27,7 @@ fn cannot_be_passed(arg: &Type, param: &Type) -> bool {
 }
 
 impl<'a> TypeChecker<'a> {
-    pub(crate) fn check_binary_op(&mut self, left: &Expr, op: BinOp, right: &Expr, span: Span) -> Type {
+    pub(crate) fn check_binary_op(&mut self, left: ExprId, op: BinOp, right: ExprId, span: Span) -> Type {
         let lty = self.check_expr(left);
         let rty = self.check_expr(right);
 
@@ -252,7 +252,7 @@ impl<'a> TypeChecker<'a> {
         }
     }
 
-    pub(crate) fn check_unary_op(&mut self, op: UnaryOp, operand: &Expr, _span: Span) -> Type {
+    pub(crate) fn check_unary_op(&mut self, op: UnaryOp, operand: ExprId, _span: Span) -> Type {
         let ty = self.check_expr(operand);
         match op {
             UnaryOp::Neg => match &ty {
@@ -267,11 +267,11 @@ impl<'a> TypeChecker<'a> {
 
     /// The device a `.to(...)` argument names: `cuda`, `cuda(n)` or `cpu`,
     /// unless a user binding shadows the name.
-    fn device_operand(&self, arg: &Expr) -> Option<Device> {
-        let (sym, called) = match &arg.kind {
-            ExprKind::Ident(sym) => (*sym, false),
-            ExprKind::Call { callee, .. } => match &callee.kind {
-                ExprKind::Ident(sym) => (*sym, true),
+    fn device_operand(&self, arg: ExprId) -> Option<Device> {
+        let (sym, called) = match *self.arena.expr_kind(arg) {
+            ExprKind::Ident(sym) => (sym, false),
+            ExprKind::Call { callee, .. } => match *self.arena.expr_kind(callee) {
+                ExprKind::Ident(sym) => (sym, true),
                 _ => return None,
             },
             _ => return None,
@@ -291,8 +291,8 @@ impl<'a> TypeChecker<'a> {
     /// Refuse `x.to(device)` when the (device, dtype) table refuses x's
     /// dtype there. For a model, every tensor field, through sub-models and
     /// model arrays, is what moves.
-    fn check_device_move(&mut self, object: &Expr, device: &Device, span: Span) {
-        let Some(ty) = self.type_map.get(&object.id).cloned() else { return };
+    fn check_device_move(&mut self, object: ExprId, device: &Device, span: Span) {
+        let Some(ty) = self.type_map.get(&self.arena.expr_id(object)).cloned() else { return };
         if let Some((_, dtype, _)) = ty.as_tensor_parts() {
             if let Some(msg) = device_refusal(device, *dtype) {
                 self.diagnostics.push(Diagnostic::error(msg).with_label(span, "moved here"));
@@ -368,71 +368,69 @@ impl<'a> TypeChecker<'a> {
     /// a` then `a.f(...)`), or a method called on a value whose type is such
     /// a model. Every other call (builtins, receivers of unknown type) is
     /// left alone — its parameter names are not visible here.
-    fn check_named_argument_order(&mut self, callee: &Expr, args: &[Arg]) {
+    fn check_named_argument_order(&mut self, callee: ExprId, args: &[Arg]) {
         if args.iter().all(|a| a.name.is_none()) {
             return;
         }
-        // A model instance that hides another meaning of its name is written
-        // out as its `forward`, and checked there.
-        if let ExprKind::Ident(sym) = callee.kind
+        let callee_id = self.arena.expr_id(callee);
+        let callee_kind = *self.arena.expr_kind(callee);
+        if let ExprKind::Ident(sym) = callee_kind
             && self.calls_shadowing_value(sym)
-            && !matches!(self.type_map.get(&callee.id), Some(Type::Function { .. }))
+            && !matches!(self.type_map.get(&callee_id), Some(Type::Function { .. }))
         {
             return;
         }
         let forward = Symbol(self.interner.get_or_intern_static("forward"));
         let mut instance = false;
-        let (names, callable) = match &callee.kind {
-            // `m(x = a)` binds the parameters of `m.forward`.
+        let (names, callable) = match callee_kind {
             ExprKind::Ident(sym)
-                if !self.model_ctor_params.contains_key(sym)
-                    && !self.imported_models.contains(sym)
-                    && matches!(self.type_map.get(&callee.id), Some(Type::Model { .. })) =>
+                if !self.model_ctor_params.contains_key(&sym)
+                    && !self.imported_models.contains(&sym)
+                    && matches!(self.type_map.get(&callee_id), Some(Type::Model { .. })) =>
             {
-                let Some(Type::Model { name, .. }) = self.type_map.get(&callee.id) else {
+                let Some(Type::Model { name, .. }) = self.type_map.get(&callee_id) else {
                     return;
                 };
                 instance = true;
-                (self.method_param_names(*name, forward), *sym)
+                (self.method_param_names(*name, forward), sym)
             }
             ExprKind::Ident(sym) => {
-                let key = (None, *sym);
+                let key = (None, sym);
                 let names = self
                     .call_param_names
                     .get(&key)
                     .or_else(|| self.import_param_names.direct.get(&key))
                     .cloned();
-                let fields = || match self.type_map.get(&callee.id) {
+                let fields = || match self.type_map.get(&callee_id) {
                     Some(Type::Struct { fields, .. }) => {
                         Some(fields.iter().map(|(name, _)| *name).collect())
                     }
                     _ => None,
                 };
-                (names.or_else(fields), *sym)
+                (names.or_else(fields), sym)
             }
-            ExprKind::MemberAccess { object, member } => match self.type_map.get(&object.id) {
-                Some(Type::Model { name, .. }) => (self.method_param_names(*name, *member), *member),
-                // `alias.f(...)` after `import m as alias`.
-                Some(Type::Module { .. }) => {
-                    let names = match &object.kind {
-                        ExprKind::Ident(alias) => self
-                            .import_param_names
-                            .modules
-                            .get(alias)
-                            .and_then(|table| table.get(&(None, *member))),
-                        _ => None,
-                    };
-                    (names.cloned(), *member)
+            ExprKind::MemberAccess { object, member } => {
+                match self.type_map.get(&self.arena.expr_id(object)) {
+                    Some(Type::Model { name, .. }) => (self.method_param_names(*name, member), member),
+                    Some(Type::Module { .. }) => {
+                        let names = match *self.arena.expr_kind(object) {
+                            ExprKind::Ident(alias) => self
+                                .import_param_names
+                                .modules
+                                .get(&alias)
+                                .and_then(|table| table.get(&(None, member))),
+                            _ => None,
+                        };
+                        (names.cloned(), member)
+                    }
+                    _ => return,
                 }
-                _ => return,
-            },
+            }
             _ => return,
         };
         let Some(names) = names else {
             return;
         };
-        // `m(input = x)` runs, bound by position. Of `m(x)`, only the name of
-        // another parameter says that the program meant something else.
         let misplaced = |i: usize, n: Symbol| {
             names.get(i) != Some(&n) && (!instance || names.contains(&n))
         };
@@ -441,9 +439,7 @@ impl<'a> TypeChecker<'a> {
         else {
             return;
         };
-        // These are the names of the function called so. A variable or
-        // parameter that hides it has none to compare with.
-        if let ExprKind::Ident(sym) = callee.kind
+        if let ExprKind::Ident(sym) = callee_kind
             && self.calls_shadowing_variable(sym)
         {
             let name = self.resolve_name(sym);
@@ -494,58 +490,61 @@ impl<'a> TypeChecker<'a> {
     /// these only when it restated them, so `fused_kl_ce(..., 1.7, 0.0)`
     /// passed. A function of that name declared in this module is the
     /// user's own and is left alone.
-    fn check_kl_ce_literals(&mut self, callee: &Expr, args: &[Arg]) {
-        let ExprKind::Ident(sym) = &callee.kind else {
+    fn check_kl_ce_literals(&mut self, callee: ExprId, args: &[Arg]) {
+        let ExprKind::Ident(sym) = *self.arena.expr_kind(callee) else {
             return;
         };
         if args.len() != 9
-            || self.call_param_names.contains_key(&(None, *sym))
-            || self.resolve_name(*sym) != "fused_kl_ce"
+            || self.call_param_names.contains_key(&(None, sym))
+            || self.resolve_name(sym) != "fused_kl_ce"
         {
             return;
         }
-        fn literal(e: &Expr) -> Option<f64> {
-            match &e.kind {
-                ExprKind::FloatLiteral(v) => Some(*v),
-                ExprKind::IntLiteral(v) => Some(*v as f64),
-                ExprKind::Paren(inner) => literal(inner),
+        fn literal(arena: &AstArena, e: ExprId) -> Option<f64> {
+            match *arena.expr_kind(e) {
+                ExprKind::FloatLiteral(v) => Some(v),
+                ExprKind::IntLiteral(v) => Some(v as f64),
+                ExprKind::Paren(inner) => literal(arena, inner),
                 ExprKind::UnaryOp { op: nsl_ast::operator::UnaryOp::Neg, operand } => {
-                    literal(operand).map(|v| -v)
+                    literal(arena, operand).map(|v| -v)
                 }
                 _ => None,
             }
         }
-        if let Some(alpha) = literal(&args[7].value)
+        if let Some(alpha) = literal(self.arena, args[7].value)
             && !(0.0..=1.0).contains(&alpha)
         {
             self.diagnostics.push(
                 Diagnostic::error(format!("fused_kl_ce: alpha = {alpha} is outside [0, 1]"))
                     .with_label(
-                        args[7].value.span,
+                        self.arena.expr_span(args[7].value),
                         "alpha weights the cross-entropy and 1 - alpha the KL term",
                     ),
             );
         }
-        if let Some(temperature) = literal(&args[8].value)
+        if let Some(temperature) = literal(self.arena, args[8].value)
             && temperature <= 0.0
         {
             self.diagnostics.push(
                 Diagnostic::error(format!(
                     "fused_kl_ce: temperature = {temperature} is not positive"
                 ))
-                .with_label(args[8].value.span, "the logits are divided by the temperature"),
+                .with_label(
+                    self.arena.expr_span(args[8].value),
+                    "the logits are divided by the temperature",
+                ),
             );
         }
     }
 
     /// Check argument `i` of a call against the parameter it is passed to.
     fn check_argument(&mut self, i: usize, arg: &Arg, ty: &Type, param: &Type) {
-        let ty = self.adapt_literal(&arg.value, ty.clone(), param);
+        let ty = self.adapt_literal(arg.value, ty.clone(), param);
         if is_assignable(&ty, param) {
             return;
         }
         let label = if is_float_scalar(&ty) && dtype_rank(param).0 == 1 {
-            float_where_int_hint(&arg.value)
+            float_where_int_hint(self.arena, arg.value)
         } else {
             "type mismatch"
         };
@@ -560,20 +559,18 @@ impl<'a> TypeChecker<'a> {
         );
     }
 
-    /// The callee and the further arguments of a pipe into a builtin, or into
-    /// a local value named like something else (which code generation would
-    /// take a pipe's name for). Not of one into a tensor field of the model
-    /// whose method this is, which multiplies by the field.
-    pub(crate) fn builtin_pipe_target<'e>(&mut self, right: &'e Expr) -> Option<(&'e Expr, &'e [Arg])> {
-        let (callee, rest): (&Expr, &[Arg]) = match &right.kind {
-            ExprKind::Call { callee, args } => (callee, args),
+    pub(crate) fn builtin_pipe_target(&self, right: ExprId) -> Option<(ExprId, &'a [Arg])> {
+        let (callee, rest): (ExprId, &'a [Arg]) = match *self.arena.expr_kind(right) {
+            ExprKind::Call { callee, args } => (callee, self.arena.args(args)),
             _ => (right, &[]),
         };
-        let ExprKind::Ident(sym) = callee.kind else { return None };
-        let self_sym = Symbol(self.interner.get_or_intern_static("self"));
-        let field = self.scopes.lookup(self.current_scope, self_sym).is_some_and(|(_, info)| {
-            matches!(&info.ty, Type::Model { fields, .. }
-                if fields.iter().any(|(field, ty)| *field == sym && ty.is_tensor()))
+        let ExprKind::Ident(sym) = *self.arena.expr_kind(callee) else { return None };
+        let field = self.interner.get("self").is_some_and(|raw_self| {
+            let self_sym = Symbol(raw_self);
+            self.scopes.lookup(self.current_scope, self_sym).is_some_and(|(_, info)| {
+                matches!(&info.ty, Type::Model { fields, .. }
+                    if fields.iter().any(|(field, ty)| *field == sym && ty.is_tensor()))
+            })
         });
         let builtin = self.scopes.lookup(self.current_scope, sym).is_some_and(|(_, info)| info.is_builtin);
         ((builtin || self.calls_shadowing_value(sym)) && !field).then_some((callee, rest))
@@ -602,7 +599,7 @@ impl<'a> TypeChecker<'a> {
 
     /// Note a call of a module-level or imported function with a model among
     /// its arguments ([`crate::ModelArgCall`]).
-    pub(crate) fn record_model_arguments(&mut self, callee: &Expr, arg_types: &[Type]) {
+    pub(crate) fn record_model_arguments(&mut self, callee: ExprId, arg_types: &[Type]) {
         let models: Vec<(usize, Type)> = arg_types
             .iter()
             .map(Type::strip_borrow)
@@ -613,39 +610,41 @@ impl<'a> TypeChecker<'a> {
         if models.is_empty() {
             return;
         }
-        let (function, module) = match &callee.kind {
-            ExprKind::Ident(sym) => match self.scopes.lookup(self.current_scope, *sym) {
+        let (function, module) = match *self.arena.expr_kind(callee) {
+            ExprKind::Ident(sym) => match self.scopes.lookup(self.current_scope, sym) {
                 Some((ScopeId::ROOT, info)) if !info.is_builtin && matches!(info.ty, Type::Function { .. }) => {
-                    (*sym, None)
+                    (sym, None)
                 }
                 _ => return,
             },
-            ExprKind::MemberAccess { object, member } => match &object.kind {
-                ExprKind::Ident(alias) if matches!(self.type_map.get(&object.id), Some(Type::Module { .. })) => {
-                    (*member, Some(*alias))
+            ExprKind::MemberAccess { object, member } => match *self.arena.expr_kind(object) {
+                ExprKind::Ident(alias)
+                    if matches!(self.type_map.get(&self.arena.expr_id(object)), Some(Type::Module { .. })) =>
+                {
+                    (member, Some(alias))
                 }
                 _ => return,
             },
             _ => return,
         };
-        self.model_calls.push(crate::ModelArgCall { callee: callee.id, function, module, args: models });
+        self.model_calls.push(crate::ModelArgCall {
+            callee: self.arena.expr_id(callee),
+            function,
+            module,
+            args: models,
+        });
     }
 
-    /// Whether a call of `callee`, typed as a model instance, is to be written
-    /// out as its `forward`. A bare name is compiled as the call it is, unless
-    /// it also names something else, and `nn.Linear(..)` constructs.
-    fn calls_forward_of(&self, callee: &Expr) -> bool {
-        match &callee.kind {
-            ExprKind::Ident(sym) => self.calls_shadowing_value(*sym),
+    fn calls_forward_of(&self, callee: ExprId) -> bool {
+        match *self.arena.expr_kind(callee) {
+            ExprKind::Ident(sym) => self.calls_shadowing_value(sym),
             ExprKind::MemberAccess { object, .. } => {
-                !matches!(self.type_map.get(&object.id), Some(Type::Module { .. }))
+                !matches!(self.type_map.get(&self.arena.expr_id(object)), Some(Type::Module { .. }))
             }
             _ => true,
         }
     }
 
-    /// What `forward` of a model with these methods returns. Without a return
-    /// annotation (or a known method) the type is not known.
     fn forward_return_type(&self, methods: &[(Symbol, Type)]) -> Type {
         match methods.iter().find(|(method, _)| self.resolve_name(*method) == "forward") {
             Some((_, Type::Function { ret, .. })) if **ret != Type::Void => ret.as_ref().clone(),
@@ -653,11 +652,9 @@ impl<'a> TypeChecker<'a> {
         }
     }
 
-    /// The parameters of `forward`, where `callee` is a model instance called
-    /// by its name (`m(x)`) and not a model being constructed.
-    fn instance_forward(&self, callee: &Expr, callee_ty: &Type) -> Option<Vec<Type>> {
-        let ExprKind::Ident(sym) = &callee.kind else { return None };
-        if self.model_ctor_params.contains_key(sym) || self.imported_models.contains(sym) {
+    fn instance_forward(&self, callee: ExprId, callee_ty: &Type) -> Option<Vec<Type>> {
+        let ExprKind::Ident(sym) = *self.arena.expr_kind(callee) else { return None };
+        if self.model_ctor_params.contains_key(&sym) || self.imported_models.contains(&sym) {
             return None;
         }
         let Type::Model { methods, .. } = callee_ty else { return None };
@@ -667,12 +664,12 @@ impl<'a> TypeChecker<'a> {
         }
     }
 
-    fn callee_kind(&self, callee: &Expr) -> Callee {
-        match &callee.kind {
-            ExprKind::Ident(sym) if !self.names_builtin(*sym) => Callee::Function,
+    fn callee_kind(&self, callee: ExprId) -> Callee {
+        match *self.arena.expr_kind(callee) {
+            ExprKind::Ident(sym) if !self.names_builtin(sym) => Callee::Function,
             ExprKind::MemberAccess { object, .. }
                 if matches!(
-                    self.type_map.get(&object.id).map(Type::strip_borrow),
+                    self.type_map.get(&self.arena.expr_id(object)).map(Type::strip_borrow),
                     Some(Type::Model { .. } | Type::Module { .. })
                 ) =>
             {
@@ -716,14 +713,10 @@ impl<'a> TypeChecker<'a> {
             // run pass a float tensor for `int32`, another shape, or a `T`
             // for `Optional<T>`.
             if callee == Callee::Instance && !cannot_be_passed(arg_ty, param_ty) {
-                // `[1, 2]` still fills a `List<float>` with floats.
-                self.adapt_literal(&args[i].value, arg_ty.clone(), param_ty);
+                self.adapt_literal(args[i].value, arg_ty.clone(), param_ty);
                 continue;
             }
             self.check_argument(i, &args[i], arg_ty, param_ty);
-            // A method or a module's function is handed anything that goes
-            // where a tensor's address does (tuples, by design of their
-            // ownership). A float does not, and failed the verifier.
             let held = match callee {
                 Callee::Function => true,
                 Callee::Member | Callee::Instance => {
@@ -741,11 +734,14 @@ impl<'a> TypeChecker<'a> {
         }
     }
 
-    pub(crate) fn check_call(&mut self, callee: &Expr, args: &[Arg], span: Span) -> Type {
-        self.callee = Some(callee.id);
+    pub(crate) fn check_call(&mut self, callee: ExprId, args: &[Arg], span: Span) -> Type {
+        let callee_id = self.arena.expr_id(callee);
+        let callee_kind = *self.arena.expr_kind(callee);
+        let callee_span = self.arena.expr_span(callee);
+        self.callee = Some(callee_id);
         let callee_ty = self.check_expr(callee);
 
-        let builtin = match callee.kind {
+        let builtin = match callee_kind {
             ExprKind::Ident(sym) if self.names_builtin(sym) => self.resolve_name(sym),
             _ => String::new(),
         };
@@ -759,60 +755,57 @@ impl<'a> TypeChecker<'a> {
                 Type::Function { params, .. } => params,
                 _ => forward.as_deref().unwrap_or_default(),
             };
-            args.iter().enumerate().map(|(i, a)| self.check_expr_as(&a.value, wanted.get(i))).collect()
+            args.iter()
+                .enumerate()
+                .map(|(i, a)| self.check_expr_as(a.value, wanted.get(i)))
+                .collect()
         };
-        self.note_diverging_call(callee.id, &builtin, args);
+        self.note_diverging_call(callee_id, &builtin, args);
         self.check_named_argument_order(callee, args);
         self.check_kl_ce_literals(callee, args);
         self.record_model_arguments(callee, &arg_types);
 
-        if let ExprKind::MemberAccess { object, member } = &callee.kind
-            && self.type_map.get(&object.id).is_some_and(|t| *t.strip_borrow() == Type::Str)
+        if let ExprKind::MemberAccess { object, member } = callee_kind
+            && self
+                .type_map
+                .get(&self.arena.expr_id(object))
+                .is_some_and(|t| *t.strip_borrow() == Type::Str)
         {
-            let method = self.resolve_name(*member);
+            let method = self.resolve_name(member);
             self.check_str_method(&method, args, &arg_types, span);
         }
 
-        if let (ExprKind::MemberAccess { object, member }, [arg]) = (&callee.kind, args)
-            && let Some(Type::List(elem)) = self.type_map.get(&object.id).cloned()
-            && matches!(self.resolve_name(*member).as_str(), "append" | "push")
+        if let (ExprKind::MemberAccess { object, member }, [arg]) = (callee_kind, args)
+            && let Some(Type::List(elem)) = self.type_map.get(&self.arena.expr_id(object)).cloned()
+            && matches!(self.resolve_name(member).as_str(), "append" | "push")
         {
             self.check_append(object, &elem, arg, &arg_types[0]);
         }
 
-        // C5 step 5: moving a tensor, or a model holding one, to a device
-        // that cannot hold its dtype is a compile error, not the runtime
-        // fatal at the upload.
-        if let ExprKind::MemberAccess { object, member } = &callee.kind
-            && self.resolve_name(*member) == "to"
+        if let ExprKind::MemberAccess { object, member } = callee_kind
+            && self.resolve_name(member) == "to"
             && let [arg] = args
-            && let Some(device) = self.device_operand(&arg.value)
+            && let Some(device) = self.device_operand(arg.value)
         {
+            if matches!(device, Device::Cuda(_)) {
+                self.current_local_effects |=
+                    crate::effects::EffectSet::GPU.without(self.active_provides);
+            }
             self.check_device_move(object, &device, span);
         }
 
-        // `t.to(dtype)` / `t.to(device)`: the converted tensor's dtype, so
-        // the conversion a dtype-mismatch error asks for is one the checker
-        // sees (C5 step 4). The names are the ones codegen converts by; anything
-        // else (a custom dtype, a device expression) keeps the method's
-        // Unknown-typed result.
-        if let ExprKind::MemberAccess { object, member } = &callee.kind
-            && self.resolve_name(*member) == "to"
+        if let ExprKind::MemberAccess { object, member } = callee_kind
+            && self.resolve_name(member) == "to"
             && let [arg] = args
-            && let ExprKind::Ident(target) = &arg.value.kind
+            && let ExprKind::Ident(target) = *self.arena.expr_kind(arg.value)
             && let Some((shape, dtype, device)) =
-                self.type_map.get(&object.id).and_then(|t| t.as_tensor_parts())
+                self.type_map.get(&self.arena.expr_id(object)).and_then(|t| t.as_tensor_parts())
         {
-            let converted = match self.resolve_name(*target).as_str() {
+            let converted = match self.resolve_name(target).as_str() {
                 "f64" => Some((DType::F64, device)),
                 "f32" | "float" => Some((DType::F32, device)),
                 "fp16" | "f16" => Some((DType::Fp16, device)),
                 "bf16" => Some((DType::Bf16, device)),
-                // A transfer keeps the dtype (C5 step 2). The device stays
-                // Unknown: the runtime moves a binary op's second operand to
-                // the first one's device (`reconcile_device`), so programs
-                // mix a moved tensor with host ones and run, and a precise
-                // device here would refuse them.
                 "cpu" | "cuda" => Some((*dtype, Device::Unknown)),
                 _ => None,
             };
@@ -823,40 +816,64 @@ impl<'a> TypeChecker<'a> {
 
         // M51: Track callee names for effect call graph construction
         let mut named = callee;
-        while let ExprKind::Paren(inner) = &named.kind {
+        while let ExprKind::Paren(inner) = *self.arena.expr_kind(named) {
             named = inner;
         }
-        if let ExprKind::Ident(sym) = &named.kind {
-            let callee_name = self.interner.resolve(sym.0).unwrap_or("").to_string();
-            // A parameter or variable holding a function is not the builtin
-            // or function of that name: its effects are not known, which the
-            // effect checker takes a name it has never heard of to mean.
-            let value = self.scopes.lookup(self.current_scope, *sym).is_some_and(|(sid, info)| {
-                !info.is_builtin && !self.fn_bindings.contains(&(sid, *sym))
-            });
-            if value {
-                self.current_callees.push(format!("<value {callee_name}>"));
-            } else if !callee_name.is_empty() {
-                self.current_callees.push(callee_name);
+        match *self.arena.expr_kind(named) {
+            ExprKind::Ident(sym) => {
+                let callee_name = self.interner.resolve(sym.0).unwrap_or("").to_string();
+                let looked = self.scopes.lookup(self.current_scope, sym);
+                let is_class = looked.is_some_and(|(sid, _)| self.class_bindings.contains(&(sid, sym)));
+                let value = looked.is_some_and(|(sid, info)| {
+                    !info.is_builtin && !self.fn_bindings.contains(&(sid, sym)) && !is_class
+                });
+                if is_class {
+                    // Model/struct constructor call: pure allocation unless field init has effects.
+                } else if value {
+                    if let Some((_, info)) = looked
+                        && let Type::Model { name, .. } = &info.ty
+                    {
+                        let mname = format!("{}.forward", self.resolve_name(*name));
+                        self.fn_callees_masked.push((mname.clone(), self.active_provides));
+                        self.current_callees.push(mname);
+                    } else {
+                        let tag = format!("<value {callee_name}>");
+                        self.fn_callees_masked.push((tag.clone(), self.active_provides));
+                        self.current_callees.push(tag);
+                    }
+                } else if !callee_name.is_empty() {
+                    self.fn_callees_masked.push((callee_name.clone(), self.active_provides));
+                    self.current_callees.push(callee_name);
+                }
             }
+            ExprKind::MemberAccess { object, member } => {
+                match self.type_map.get(&self.arena.expr_id(object)) {
+                    Some(Type::Model { name, .. }) => {
+                        let mname = self.resolve_name(member);
+                        if mname != "to" {
+                            let full = format!("{}.{}", self.resolve_name(*name), mname);
+                            self.fn_callees_masked.push((full.clone(), self.active_provides));
+                            self.current_callees.push(full);
+                        }
+                    }
+                    Some(Type::Module { exports }) => {
+                        if let Some(boxed_ty) = exports.get(&member)
+                            && !matches!(**boxed_ty, Type::Model { .. } | Type::Struct { .. })
+                        {
+                            let mname = self.resolve_name(member);
+                            self.fn_callees_masked.push((mname.clone(), self.active_provides));
+                            self.current_callees.push(mname);
+                        }
+                    }
+                    _ => {}
+                }
+            }
+            _ => {}
         }
 
         // Special type inference for enumerate(list) -> List(Tuple(Int, T))
-        if let ExprKind::Ident(sym) = &callee.kind {
-            // A USER declaration of this name (module fn, import, let)
-            // must win over every by-name special case below: the codegen
-            // dispatch hoist (compile_call, 2026-07-29) routes such calls
-            // to the registered fn, and the two resolutions have to agree
-            // — pre-hoist, `fn sum(x: Tensor) -> float` was typed by the
-            // BUILTIN reduction case here while codegen ran the builtin
-            // too (silent misdispatch); post-hoist, disagreeing typings
-            // became verifier errors. The distinguisher is the explicit
-            // `is_builtin` flag (only register_builtins sets it, and a
-            // user redeclaration sheds it) — NOT a span heuristic:
-            // synthesized glob imports carry DUMMY spans and would be
-            // mislabeled as builtins. The generic Function-type path
-            // below types user calls from the resolved declaration.
-            let user_declared = !self.names_builtin(*sym);
+        if let ExprKind::Ident(sym) = callee_kind {
+            let user_declared = !self.names_builtin(sym);
             if !user_declared {
             let name = self.interner.resolve(sym.0).unwrap_or("").to_string();
             if let Some(ty) = self.check_array_builtin(&name, args, &arg_types, span) {
@@ -930,7 +947,7 @@ impl<'a> TypeChecker<'a> {
             // `nsl_range` as an f64: a verifier error with no span.
             if name == "range" {
                 for (arg, ty) in args.iter().zip(&arg_types) {
-                    self.refuse_float_where_int("a range() argument", &arg.value, ty);
+                    self.refuse_float_where_int("a range() argument", arg.value, ty);
                 }
             }
 
@@ -990,7 +1007,7 @@ impl<'a> TypeChecker<'a> {
                 {
                     let shape = match name.as_str() {
                         "gather" => Shape::unknown(),
-                        _ => reduced_shape(shape, args),
+                        _ => reduced_shape(self.arena, shape, args),
                     };
                     return Type::Tensor { shape, dtype: *dtype, device };
                 }
@@ -1000,8 +1017,12 @@ impl<'a> TypeChecker<'a> {
         }
 
         // Tensor method shape inference (reshape, transpose)
-        if let ExprKind::MemberAccess { object, member } = &callee.kind {
-            let obj_ty = self.type_map.get(&object.id).cloned().unwrap_or(Type::Unknown);
+        if let ExprKind::MemberAccess { object, member } = callee_kind {
+            let obj_ty = self
+                .type_map
+                .get(&self.arena.expr_id(object))
+                .cloned()
+                .unwrap_or(Type::Unknown);
             if obj_ty.is_tensor() {
                 let method_name = self.interner.resolve(member.0).unwrap_or("").to_string();
                 if let Some(ty) = self.check_array_method(&obj_ty, &method_name, args, &arg_types, span) {
@@ -1016,15 +1037,13 @@ impl<'a> TypeChecker<'a> {
                                 && let Some((from, to)) =
                                     crate::shapes::reshape_mismatch(source_shape, &target_shape)
                             {
-                                // A warning: the declared shape may be stale,
-                                // and the runtime checks the real one.
                                 self.diagnostics.push(
                                     Diagnostic::warning(format!(
                                         "reshape changes the number of elements: {} to {}",
                                         crate::shapes::fmt_shape(source_shape),
                                         crate::shapes::fmt_shape(&target_shape),
                                     ))
-                                    .with_label(callee.span, format!("{from} elements cannot fill {to}")),
+                                    .with_label(callee_span, format!("{from} elements cannot fill {to}")),
                                 );
                             }
                             return Type::Tensor {
@@ -1033,12 +1052,6 @@ impl<'a> TypeChecker<'a> {
                                 device: device.clone(),
                             };
                         }
-                        // `expand` takes a target-shape list exactly like
-                        // `reshape`, but legitimately CHANGES the element
-                        // count (broadcasting size-1 dims), so no product
-                        // proof — the shape is taken as declared.
-                        // `extract_shape_from_args` degrades to an unknown
-                        // shape for non-literal lists.
                         "expand" => {
                             self.check_shape_list_dims("expand", args, span);
                             let target_shape = self.extract_shape_from_args(args);
@@ -1050,17 +1063,17 @@ impl<'a> TypeChecker<'a> {
                         }
                         "transpose" => {
                             for (arg, ty) in args.iter().zip(&arg_types) {
-                                self.refuse_tensor_where_number("a transpose() dimension", &arg.value, ty);
-                                self.refuse_float_where_int("a transpose() dimension", &arg.value, ty);
+                                self.refuse_tensor_where_number("a transpose() dimension", arg.value, ty);
+                                self.refuse_float_where_int("a transpose() dimension", arg.value, ty);
                             }
                             if let Type::Tensor { shape, dtype, device } = &obj_ty {
                                 if shape.rank() >= 2 && args.len() >= 2 {
-                                    let d0 = match &args[0].value.kind {
-                                        ExprKind::IntLiteral(n) => Some(*n as usize),
+                                    let d0 = match *self.arena.expr_kind(args[0].value) {
+                                        ExprKind::IntLiteral(n) => Some(n as usize),
                                         _ => None,
                                     };
-                                    let d1 = match &args[1].value.kind {
-                                        ExprKind::IntLiteral(n) => Some(*n as usize),
+                                    let d1 = match *self.arena.expr_kind(args[1].value) {
+                                        ExprKind::IntLiteral(n) => Some(n as usize),
                                         _ => None,
                                     };
                                     if let (Some(d0), Some(d1)) = (d0, d1)
@@ -1075,7 +1088,6 @@ impl<'a> TypeChecker<'a> {
                                         };
                                     }
                                 }
-                                // Can't determine statically — return unknown shape
                                 return Type::Tensor {
                                     shape: Shape::unknown(),
                                     dtype: *dtype,
@@ -1083,28 +1095,158 @@ impl<'a> TypeChecker<'a> {
                                 };
                             }
                         }
+                        "squeeze" => {
+                            for (arg, ty) in args.iter().zip(&arg_types) {
+                                self.refuse_tensor_where_number("a squeeze() dimension", arg.value, ty);
+                                self.refuse_float_where_int("a squeeze() dimension", arg.value, ty);
+                            }
+                            return Type::Tensor {
+                                shape: Shape::unknown(),
+                                dtype: *dtype,
+                                device: device.clone(),
+                            };
+                        }
                         _ => {}
                     }
                 }
             }
         }
 
-        // `self.layer(x)`, `blocks[i](x)`: what is called is a model instance,
-        // so this is its `forward`, which the front end writes out.
+        // Free-function `reshape(x, shape)`, `transpose(x, d0, d1)`, `squeeze(x[, dim])`
+        if let ExprKind::Ident(sym) = callee_kind
+            && self.names_builtin(sym)
+        {
+            match self.resolve_name(sym).as_str() {
+                "matmul" if args.len() == 2 => {
+                    return self.check_matmul_op(&arg_types[0], &arg_types[1], span);
+                }
+                "reshape" if args.len() == 2 => {
+                    let input_ty = arg_types[0].clone();
+                    if let Type::Tensor { dtype, device, .. } = &input_ty {
+                        self.check_shape_list_dims("reshape", &args[1..], span);
+                        let target_shape = self.extract_shape_from_args(&args[1..]);
+                        return Type::Tensor {
+                            shape: target_shape,
+                            dtype: *dtype,
+                            device: device.clone(),
+                        };
+                    }
+                }
+                "transpose" if args.len() == 3 => {
+                    for (arg, ty) in args[1..].iter().zip(&arg_types[1..]) {
+                        self.refuse_tensor_where_number("a transpose() dimension", arg.value, ty);
+                        self.refuse_float_where_int("a transpose() dimension", arg.value, ty);
+                    }
+                    if let Type::Tensor { shape, dtype, device } = &arg_types[0] {
+                        if shape.rank() >= 2 {
+                            let d0 = match *self.arena.expr_kind(args[1].value) {
+                                ExprKind::IntLiteral(n) => Some(n as usize),
+                                _ => None,
+                            };
+                            let d1 = match *self.arena.expr_kind(args[2].value) {
+                                ExprKind::IntLiteral(n) => Some(n as usize),
+                                _ => None,
+                            };
+                            if let (Some(d0), Some(d1)) = (d0, d1)
+                                && d0 < shape.rank()
+                                && d1 < shape.rank()
+                            {
+                                let mut new_dims = shape.dims.clone();
+                                new_dims.swap(d0, d1);
+                                return Type::Tensor {
+                                    shape: Shape { dims: new_dims },
+                                    dtype: *dtype,
+                                    device: device.clone(),
+                                };
+                            }
+                        }
+                        return Type::Tensor {
+                            shape: Shape::unknown(),
+                            dtype: *dtype,
+                            device: device.clone(),
+                        };
+                    }
+                }
+                "squeeze" => {
+                    if args.is_empty() || args.len() > 2 {
+                        self.diagnostics.push(
+                            Diagnostic::error(format!(
+                                "squeeze() takes 1 or 2 arguments (tensor[, dim]), got {}",
+                                args.len()
+                            ))
+                            .with_label(span, "wrong number of arguments"),
+                        );
+                    }
+                    if args.len() == 2 {
+                        self.refuse_tensor_where_number("a squeeze() dimension", args[1].value, &arg_types[1]);
+                        self.refuse_float_where_int("a squeeze() dimension", args[1].value, &arg_types[1]);
+                    }
+                    if let Some(Type::Tensor { dtype, device, .. }) = arg_types.first() {
+                        return Type::Tensor {
+                            shape: Shape::unknown(),
+                            dtype: *dtype,
+                            device: device.clone(),
+                        };
+                    }
+                    return Type::Tensor {
+                        shape: Shape::unknown(),
+                        dtype: DType::Unknown,
+                        device: Device::Unknown,
+                    };
+                }
+                "assert_close" => {
+                    if !(2..=4).contains(&args.len()) {
+                        self.diagnostics.push(
+                            Diagnostic::error(format!(
+                                "assert_close() takes 2 to 4 arguments (a, b[, tol] or a, b, rtol, atol), got {}",
+                                args.len()
+                            ))
+                            .with_label(span, "wrong number of arguments"),
+                        );
+                        return Type::Void;
+                    }
+                    let tensor_param = Type::Tensor {
+                        shape: Shape::unknown(),
+                        dtype: DType::Unknown,
+                        device: Device::Unknown,
+                    };
+                    for i in 0..2 {
+                        self.check_argument(i, &args[i], &arg_types[i], &tensor_param);
+                    }
+                    for i in 2..args.len() {
+                        let ty = &arg_types[i];
+                        self.refuse_tensor_where_number(
+                            "this assert_close() tolerance argument",
+                            args[i].value,
+                            ty,
+                        );
+                        if never_a_number(ty) {
+                            let got = self.describe(ty);
+                            self.error(
+                                format!("this assert_close() tolerance argument must be a number, not a {got}"),
+                                self.arena.expr_span(args[i].value),
+                                format!("this is a {got}"),
+                            );
+                        }
+                    }
+                    return Type::Void;
+                }
+                _ => {}
+            }
+        }
+
         if let Type::Model { methods, .. } = callee_ty.strip_borrow()
             && self.calls_forward_of(callee)
         {
-            self.rewrites.insert(callee.id, crate::Rewrite::CallForward);
+            self.rewrites.insert(callee_id, crate::Rewrite::CallForward);
             return self.forward_return_type(methods);
         }
 
-        // `scale(x)` where `scale` is a parameter or a variable and also the
-        // name of a function or a builtin: it is the value that is called.
-        if let ExprKind::Ident(sym) = callee.kind
+        if let ExprKind::Ident(sym) = callee_kind
             && !matches!(callee_ty, Type::Error)
             && self.calls_shadowing_value(sym)
         {
-            self.rewrites.insert(callee.id, crate::Rewrite::CallValue);
+            self.rewrites.insert(callee_id, crate::Rewrite::CallValue);
         }
 
         match &callee_ty {
@@ -1114,19 +1256,13 @@ impl<'a> TypeChecker<'a> {
                 *ret.clone()
             }
             Type::Model { name, methods, .. } => {
-                // `m(x)` on a model instance runs its `forward`, and is what
-                // that returns. (Typed as the model, the result of
-                // `float(m(x))` was the tensor's address.)
                 if let Some(params) = &forward {
                     self.check_arguments(args, &arg_types, params, Callee::Instance, span);
                     return self.forward_return_type(methods);
                 }
-                // A constructor call passes one argument per model parameter.
-                // A mismatch used to reach code generation and fail
-                // Cranelift's verifier on the call's argument count.
-                if let ExprKind::Ident(sym) = &callee.kind
-                    && *sym == *name
-                    && let Some(&(expected, has_default)) = self.model_ctor_params.get(sym)
+                if let ExprKind::Ident(sym) = callee_kind
+                    && sym == *name
+                    && let Some(&(expected, has_default)) = self.model_ctor_params.get(&sym)
                     && args.len() != expected
                 {
                     let model = self.resolve_name(*name);
@@ -1196,17 +1332,23 @@ impl<'a> TypeChecker<'a> {
             return;
         }
         let first = &args[0];
+        let first_id = self.arena.expr_id(first.value);
+        let first_span = self.arena.expr_span(first.value);
         let what = format!("{func}(): a shape dimension");
-        if let ExprKind::ListLiteral(elems) | ExprKind::TupleLiteral(elems) = &first.value.kind {
-            for elem in elems {
-                let ty = self.type_map.get(&elem.id).cloned().unwrap_or(Type::Unknown);
+        if let ExprKind::ListLiteral(elems) | ExprKind::TupleLiteral(elems) = *self.arena.expr_kind(first.value) {
+            for &elem in self.arena.exprs(elems) {
+                let ty = self
+                    .type_map
+                    .get(&self.arena.expr_id(elem))
+                    .cloned()
+                    .unwrap_or(Type::Unknown);
                 self.refuse_tensor_where_number(&what, elem, &ty);
                 if is_float_scalar(&ty) {
                     self.diagnostics.push(
                         Diagnostic::error(format!(
                             "{func}(): a shape dimension is a float, not an int"
                         ))
-                        .with_label(elem.span, float_where_int_hint(elem)),
+                        .with_label(self.arena.expr_span(elem), float_where_int_hint(self.arena, elem)),
                     );
                 } else {
                     self.refuse_non_dimension(&what, elem, &ty);
@@ -1214,20 +1356,20 @@ impl<'a> TypeChecker<'a> {
             }
             return;
         }
-        let shape_ty = self.type_map.get(&first.value.id).cloned().unwrap_or(Type::Unknown);
-        self.refuse_tensor_where_number(&format!("{func}(): a shape"), &first.value, &shape_ty);
+        let shape_ty = self.type_map.get(&first_id).cloned().unwrap_or(Type::Unknown);
+        self.refuse_tensor_where_number(&format!("{func}(): a shape"), first.value, &shape_ty);
         let dims: &[Type] = match shape_ty.strip_borrow() {
             Type::List(elem) => std::slice::from_ref(elem.as_ref()),
             Type::Tuple(elems) => elems,
             ty if is_float_scalar(ty) => {
                 self.diagnostics.push(
                     Diagnostic::error(format!("{func}(): the shape is a float, not an int"))
-                        .with_label(first.value.span, float_where_int_hint(&first.value)),
+                        .with_label(first_span, float_where_int_hint(self.arena, first.value)),
                 );
                 return;
             }
             ty if dtype_rank(ty).0 == 1 => {
-                self.rewrites.insert(first.value.id, crate::Rewrite::ListOfOne);
+                self.rewrites.insert(first_id, crate::Rewrite::ListOfOne);
                 return;
             }
             ty => {
@@ -1235,7 +1377,7 @@ impl<'a> TypeChecker<'a> {
                     let got = self.describe(ty);
                     self.error(
                         format!("{func}(): a shape is an int or a list of ints, not a {got}"),
-                        first.value.span,
+                        first_span,
                         format!("this is a {got}"),
                     );
                 }
@@ -1243,50 +1385,51 @@ impl<'a> TypeChecker<'a> {
             }
         };
         for dim in dims {
-            self.refuse_tensor_where_number(&what, &first.value, dim);
+            self.refuse_tensor_where_number(&what, first.value, dim);
             if is_float_scalar(dim) {
                 self.diagnostics.push(
                     Diagnostic::error(format!(
                         "{func}(): the shape is a list of floats, not of ints"
                     ))
                     .with_label(
-                        first.value.span,
+                        first_span,
                         "a dimension must be an int: `/` is true division; use `//` for integer \
                          division, or `int(...)`",
                     ),
                 );
                 return;
             }
-            self.refuse_non_dimension(&what, &first.value, dim);
+            self.refuse_non_dimension(&what, first.value, dim);
         }
     }
 
     /// Refuse a dimension that is a bool, a str, a container or the like.
-    fn refuse_non_dimension(&mut self, what: &str, expr: &Expr, ty: &Type) {
+    fn refuse_non_dimension(&mut self, what: &str, expr: ExprId, ty: &Type) {
         if matches!(ty.strip_borrow(), Type::Bool) || never_a_number(ty) {
             let got = self.describe(ty);
-            self.error(format!("{what} must be an int, not a {got}"), expr.span, format!("this is a {got}"));
-        }
-    }
-
-    /// Refuse a float where an int is required (`what` names the position).
-    pub(crate) fn refuse_float_where_int(&mut self, what: &str, expr: &Expr, ty: &Type) {
-        if is_float_scalar(ty) {
-            self.diagnostics.push(
-                Diagnostic::error(format!("{what} must be an int, not a float"))
-                    .with_label(expr.span, float_where_int_hint(expr)),
+            self.error(
+                format!("{what} must be an int, not a {got}"),
+                self.arena.expr_span(expr),
+                format!("this is a {got}"),
             );
         }
     }
 
-    /// Refuse a tensor where a plain number is required (`what` names the
-    /// position). A tensor is a handle at run time, so it would be read as its
-    /// address.
-    pub(crate) fn refuse_tensor_where_number(&mut self, what: &str, expr: &Expr, ty: &Type) {
+    /// Refuse a float where an int is required (`what` names the position).
+    pub(crate) fn refuse_float_where_int(&mut self, what: &str, expr: ExprId, ty: &Type) {
+        if is_float_scalar(ty) {
+            self.diagnostics.push(
+                Diagnostic::error(format!("{what} must be an int, not a float"))
+                    .with_label(self.arena.expr_span(expr), float_where_int_hint(self.arena, expr)),
+            );
+        }
+    }
+
+    pub(crate) fn refuse_tensor_where_number(&mut self, what: &str, expr: ExprId, ty: &Type) {
         if ty.is_tensor() {
             self.diagnostics.push(
                 Diagnostic::error(format!("{what} must be a number, not a tensor")).with_label(
-                    expr.span,
+                    self.arena.expr_span(expr),
                     "for a tensor of one element, take its value first: `int(t)` or `t.item()`",
                 ),
             );
@@ -1324,11 +1467,11 @@ impl<'a> TypeChecker<'a> {
         }
         if name == "copy_data"
             && let Some(dest) = args.first()
-            && self.is_copy_of_part(&dest.value)
+            && self.is_copy_of_part(dest.value)
         {
             self.diagnostics.push(
                 Diagnostic::error("copy_data() would write into a temporary copy, and the write would be lost")
-                    .with_label(dest.value.span, "a tensor index, `.slice()` and a dict entry read as a new tensor")
+                    .with_label(self.arena.expr_span(dest.value), "a tensor index, `.slice()` and a dict entry read as a new tensor")
                     .with_note("copy into the tensor itself, write one element with `t[i, j] = v`, or replace a dict entry with `d[\"k\"] = v`"),
             );
             return;
@@ -1344,7 +1487,11 @@ impl<'a> TypeChecker<'a> {
                 && (is_number(ty) || never_a_number(ty))
             {
                 let got = self.describe(ty);
-                self.error(format!("`{name}` takes a tensor, not a {got}"), arg.value.span, format!("this is a {got}"));
+                self.error(
+                    format!("`{name}` takes a tensor, not a {got}"),
+                    self.arena.expr_span(arg.value),
+                    format!("this is a {got}"),
+                );
             }
         }
         let numbers: std::ops::Range<usize> = match name {
@@ -1354,7 +1501,10 @@ impl<'a> TypeChecker<'a> {
             "sum" | "mean" | "reduce_max" | "clamp" => 1..3,
             "assert_eq" => {
                 if arg_types.iter().any(Type::is_tensor) {
-                    let at = args[0].value.span.merge(args[args.len() - 1].value.span);
+                    let at = self
+                        .arena
+                        .expr_span(args[0].value)
+                        .merge(self.arena.expr_span(args[args.len() - 1].value));
                     self.diagnostics.push(
                         Diagnostic::error("assert_eq() cannot compare tensors".to_string()).with_label(
                             at,
@@ -1366,17 +1516,15 @@ impl<'a> TypeChecker<'a> {
             }
             _ => return,
         };
-        // `dim` of a reduction may be a list of dims.
         let lists_allowed = matches!(name, "sum" | "mean" | "reduce_max");
-        // `range`'s float bounds have their own report.
         for i in numbers {
             if let (Some(arg), Some(ty)) = (args.get(i), arg_types.get(i)) {
-                self.refuse_tensor_where_number(&format!("this {name}() argument"), &arg.value, ty);
+                self.refuse_tensor_where_number(&format!("this {name}() argument"), arg.value, ty);
                 if never_a_number(ty) && !lists_allowed {
                     let got = self.describe(ty);
                     self.error(
                         format!("this {name}() argument must be a number, not a {got}"),
-                        arg.value.span,
+                        self.arena.expr_span(arg.value),
                         format!("this is a {got}"),
                     );
                 }
@@ -1384,71 +1532,69 @@ impl<'a> TypeChecker<'a> {
         }
     }
 
-    /// Whether `expr` reads as a new tensor that nothing else holds, so a
-    /// write into it is lost: part of a tensor (`t[0]`, `t[:, 1:3]`,
-    /// `t.slice(..)`), a dict entry, or a view of either. A list's or a model
-    /// array's element is the tensor itself, and `t.T`, `transpose` and
-    /// `reshape` write through, but not a `reshape` of a transposed tensor,
-    /// which has to copy.
-    fn is_copy_of_part(&self, expr: &Expr) -> bool {
-        let tensor = |e: &Expr| self.type_map.get(&e.id).is_some_and(Type::is_tensor);
-        let dict = |e: &Expr| matches!(self.type_map.get(&e.id), Some(Type::Dict(_, _)));
-        match &expr.kind {
+    fn is_copy_of_part(&self, expr: ExprId) -> bool {
+        let tensor = |e: ExprId| self.type_map.get(&self.arena.expr_id(e)).is_some_and(Type::is_tensor);
+        let dict = |e: ExprId| matches!(self.type_map.get(&self.arena.expr_id(e)), Some(Type::Dict(_, _)));
+        match *self.arena.expr_kind(expr) {
             ExprKind::Paren(inner) => self.is_copy_of_part(inner),
-            // A dict's value is copied where it is known to be a tensor.
             ExprKind::Subscript { object, .. } => tensor(object) || (dict(object) && tensor(expr)),
             ExprKind::MemberAccess { object, member } => {
                 (dict(object) && tensor(expr))
-                    || (tensor(object) && self.resolve_name(*member) == "T" && self.is_copy_of_part(object))
+                    || (tensor(object) && self.resolve_name(member) == "T" && self.is_copy_of_part(object))
             }
-            ExprKind::Call { callee, args } => match &callee.kind {
-                ExprKind::MemberAccess { object, member } if tensor(object) => {
-                    match self.resolve_name(*member).as_str() {
-                        "slice" | "select" => true,
-                        "reshape" | "contiguous" => self.is_copy_of_part(object) || self.is_transposed(object),
-                        "transpose" | "unsqueeze" | "expand" => self.is_copy_of_part(object),
-                        _ => false,
+            ExprKind::Call { callee, args } => {
+                let args = self.arena.args(args);
+                match *self.arena.expr_kind(callee) {
+                    ExprKind::MemberAccess { object, member } if tensor(object) => {
+                        match self.resolve_name(member).as_str() {
+                            "slice" | "select" => true,
+                            "reshape" | "contiguous" => self.is_copy_of_part(object) || self.is_transposed(object),
+                            "transpose" | "unsqueeze" | "expand" => self.is_copy_of_part(object),
+                            _ => false,
+                        }
                     }
-                }
-                ExprKind::Ident(sym) if self.names_builtin(*sym) => match self.resolve_name(*sym).as_str() {
-                    "tensor_slice" => true,
-                    "unsqueeze" => args.first().is_some_and(|a| self.is_copy_of_part(&a.value)),
-                    "contiguous" => args
-                        .first()
-                        .is_some_and(|a| self.is_copy_of_part(&a.value) || self.is_transposed(&a.value)),
+                    ExprKind::Ident(sym) if self.names_builtin(sym) => match self.resolve_name(sym).as_str() {
+                        "tensor_slice" | "slice" => true,
+                        "unsqueeze" | "squeeze" | "transpose" => {
+                            args.first().is_some_and(|a| self.is_copy_of_part(a.value))
+                        }
+                        "reshape" | "contiguous" => args
+                            .first()
+                            .is_some_and(|a| self.is_copy_of_part(a.value) || self.is_transposed(a.value)),
+                        _ => false,
+                    },
                     _ => false,
-                },
-                _ => false,
-            },
+                }
+            }
             _ => false,
         }
     }
 
-    /// Whether `expr` is written as a transposed view, or a view of one that
-    /// keeps its layout.
-    fn is_transposed(&self, expr: &Expr) -> bool {
-        match &expr.kind {
+    fn is_transposed(&self, expr: ExprId) -> bool {
+        match *self.arena.expr_kind(expr) {
             ExprKind::Paren(inner) => self.is_transposed(inner),
-            // `.T` of a tensor of one dimension is the tensor.
-            ExprKind::MemberAccess { object, member } if self.resolve_name(*member) == "T" => {
+            ExprKind::MemberAccess { object, member } if self.resolve_name(member) == "T" => {
                 let vector = self
                     .type_map
-                    .get(&object.id)
+                    .get(&self.arena.expr_id(object))
                     .and_then(Type::as_tensor_parts)
                     .is_some_and(|(shape, ..)| shape.rank() == 1);
                 !vector || self.is_transposed(object)
             }
-            ExprKind::Call { callee, args } => match &callee.kind {
-                ExprKind::MemberAccess { object, member } => match self.resolve_name(*member).as_str() {
-                    "transpose" => true,
-                    "unsqueeze" | "expand" => self.is_transposed(object),
+            ExprKind::Call { callee, args } => {
+                let args = self.arena.args(args);
+                match *self.arena.expr_kind(callee) {
+                    ExprKind::MemberAccess { object, member } => match self.resolve_name(member).as_str() {
+                        "transpose" => true,
+                        "unsqueeze" | "expand" => self.is_transposed(object),
+                        _ => false,
+                    },
+                    ExprKind::Ident(sym) if self.names_builtin(sym) && self.resolve_name(sym) == "unsqueeze" => {
+                        args.first().is_some_and(|a| self.is_transposed(a.value))
+                    }
                     _ => false,
-                },
-                ExprKind::Ident(sym) if self.names_builtin(*sym) && self.resolve_name(*sym) == "unsqueeze" => {
-                    args.first().is_some_and(|a| self.is_transposed(&a.value))
                 }
-                _ => false,
-            },
+            }
             _ => false,
         }
     }
@@ -1498,31 +1644,28 @@ impl<'a> TypeChecker<'a> {
             if name == "clamp" {
                 for (arg, ty) in args.iter().zip(arg_types).skip(1) {
                     if !(number(ty) || ty.is_indeterminate() || ty.is_tensor()) {
-                        self.refuse_math_argument(name, "a number", arg.value.span, ty);
+                        self.refuse_math_argument(name, "a number", self.arena.expr_span(arg.value), ty);
                     }
                 }
             }
             return None;
         }
-        // A bool is a number to `exp` and the like, as in `x * flag`, but
-        // has no negative and no range to be clamped to.
         let negates = matches!(name, "neg" | "clamp");
         if !takes_numbers || !number(subject) || (negates && matches!(subject.strip_borrow(), Type::Bool)) {
             let wanted = if takes_numbers { "a tensor or a number" } else { "a tensor" };
-            self.refuse_math_argument(name, wanted, args[0].value.span, subject);
+            self.refuse_math_argument(name, wanted, self.arena.expr_span(args[0].value), subject);
             return Some(Type::Error);
         }
         let whole = |t: &Type| !matches!(t.strip_borrow(), Type::Float | Type::F32 | Type::F64);
         match name {
             "neg" => Some(subject.strip_borrow().clone()),
-            // Python's `round(x, n)`: an int stays an int.
             "round" if args.len() == 2 => {
                 let digits = &arg_types[1];
                 if !(digits.is_indeterminate() || is_number(digits) && whole(digits)) {
                     let got = self.describe(digits);
                     self.error(
                         format!("round() takes an int count of digits, not a {got}"),
-                        args[1].value.span,
+                        self.arena.expr_span(args[1].value),
                         format!("this is a {got}"),
                     );
                     return Some(Type::Error);
@@ -1538,14 +1681,13 @@ impl<'a> TypeChecker<'a> {
                 for (arg, ty) in args.iter().zip(arg_types) {
                     if !(number(ty) && !matches!(ty.strip_borrow(), Type::Bool) || ty.is_indeterminate() || ty.is_tensor())
                     {
-                        self.refuse_math_argument(name, "a number", arg.value.span, ty);
+                        self.refuse_math_argument(name, "a number", self.arena.expr_span(arg.value), ty);
                         return Some(Type::Error);
                     }
                     all_whole &= whole(ty);
                 }
                 Some(if all_whole { Type::Int } else { Type::Float })
             }
-            // `abs` keeps the number's type; the rest are declared `float`.
             _ => None,
         }
     }
@@ -1558,67 +1700,67 @@ impl<'a> TypeChecker<'a> {
         self.error(format!("`{name}` takes {wanted}, not a {got}"), at, format!("this is a {got}"));
     }
 
-    /// The positions of a subscript are numbers. On a tensor, `t[i]` is
-    /// `tensor_subscript`'s to refuse, so only slice bounds are checked here.
     pub(crate) fn refuse_tensor_positions(
         &mut self,
-        kind: &nsl_ast::expr::SubscriptKind,
+        kind: nsl_ast::SubscriptId,
         tensor_object: bool,
     ) {
         use nsl_ast::expr::SubscriptKind;
-        let positions: Vec<&Expr> = match kind {
+        let positions: Vec<ExprId> = match *self.arena.subscript(kind) {
             SubscriptKind::Index(e) if !tensor_object => vec![e],
             SubscriptKind::Index(_) => vec![],
             SubscriptKind::Slice { lower, upper, step } => {
                 [lower, upper, step].into_iter().flatten().collect()
             }
             SubscriptKind::MultiDim(dims) => {
-                for d in dims {
+                for &d in self.arena.subscript_slice(dims) {
                     self.refuse_tensor_positions(d, tensor_object);
                 }
                 vec![]
             }
         };
         for e in positions {
-            let ty = self.type_map.get(&e.id).cloned().unwrap_or(Type::Unknown);
+            let ty = self
+                .type_map
+                .get(&self.arena.expr_id(e))
+                .cloned()
+                .unwrap_or(Type::Unknown);
             self.refuse_tensor_where_number("an index", e, &ty);
         }
     }
 
-    /// The index expressions of a subscript on a sequence are ints.
-    pub(crate) fn refuse_float_subscript(&mut self, kind: &nsl_ast::expr::SubscriptKind) {
+    pub(crate) fn refuse_float_subscript(&mut self, kind: nsl_ast::SubscriptId) {
         use nsl_ast::expr::SubscriptKind;
-        let check = |this: &mut Self, e: &Expr| {
-            let ty = this.type_map.get(&e.id).cloned().unwrap_or(Type::Unknown);
-            this.refuse_float_where_int("an index", e, &ty);
-        };
-        match kind {
-            SubscriptKind::Index(e) => check(self, e),
+        match *self.arena.subscript(kind) {
+            SubscriptKind::Index(e) => {
+                let ty = self.type_map.get(&self.arena.expr_id(e)).cloned().unwrap_or(Type::Unknown);
+                self.refuse_float_where_int("an index", e, &ty);
+            }
             SubscriptKind::Slice { lower, upper, step } => {
                 for e in [lower, upper, step].into_iter().flatten() {
-                    check(self, e);
+                    let ty = self.type_map.get(&self.arena.expr_id(e)).cloned().unwrap_or(Type::Unknown);
+                    self.refuse_float_where_int("an index", e, &ty);
                 }
             }
             SubscriptKind::MultiDim(dims) => {
-                for d in dims {
+                for &d in self.arena.subscript_slice(dims) {
                     self.refuse_float_subscript(d);
                 }
             }
         }
     }
 
-    /// The shape a literal list argument names; unknown for anything else.
     pub(crate) fn extract_shape_from_args(&self, args: &[Arg]) -> Shape {
         if args.is_empty() {
             return Shape::unknown();
         }
-        match &args[0].value.kind {
+        match *self.arena.expr_kind(args[0].value) {
             ExprKind::ListLiteral(elems) => {
                 let mut dims = Vec::new();
-                for elem in elems {
-                    match &elem.kind {
-                        ExprKind::IntLiteral(n) => dims.push(Dim::Concrete(*n)),
-                        ExprKind::Ident(sym) => dims.push(Dim::Symbolic(*sym)),
+                for &elem in self.arena.exprs(elems) {
+                    match *self.arena.expr_kind(elem) {
+                        ExprKind::IntLiteral(n) => dims.push(Dim::Concrete(n)),
+                        ExprKind::Ident(sym) => dims.push(Dim::Symbolic(sym)),
                         _ => return Shape::unknown(),
                     }
                 }
@@ -1628,8 +1770,8 @@ impl<'a> TypeChecker<'a> {
         }
     }
 
-    pub(crate) fn check_subscript_kind(&mut self, kind: &nsl_ast::expr::SubscriptKind) {
-        match kind {
+    pub(crate) fn check_subscript_kind(&mut self, kind: nsl_ast::SubscriptId) {
+        match *self.arena.subscript(kind) {
             nsl_ast::expr::SubscriptKind::Index(expr) => {
                 self.check_expr(expr);
             }
@@ -1639,7 +1781,7 @@ impl<'a> TypeChecker<'a> {
                 if let Some(e) = step { self.check_expr(e); }
             }
             nsl_ast::expr::SubscriptKind::MultiDim(dims) => {
-                for d in dims {
+                for &d in self.arena.subscript_slice(dims) {
                     self.check_subscript_kind(d);
                 }
             }
@@ -1681,15 +1823,15 @@ impl<'a> TypeChecker<'a> {
     /// parameter a dict may reach still has its keys read by name.
     pub(crate) fn refuse_read_of_untyped(
         &mut self,
-        object: &Expr,
+        object: ExprId,
         member: Symbol,
         span: Span,
     ) -> bool {
         let mut object = object;
-        while let ExprKind::Paren(inner) = &object.kind {
+        while let ExprKind::Paren(inner) = *self.arena.expr_kind(object) {
             object = inner;
         }
-        let ExprKind::Ident(sym) = object.kind else {
+        let ExprKind::Ident(sym) = *self.arena.expr_kind(object) else {
             return false;
         };
         let Some((scope, _)) = self.scopes.lookup(self.current_scope, sym) else {
@@ -1718,7 +1860,7 @@ impl<'a> TypeChecker<'a> {
         true
     }
 
-    pub(crate) fn check_member_access(&mut self, object: &Expr, member: Symbol, span: Span) -> Type {
+    pub(crate) fn check_member_access(&mut self, object: ExprId, member: Symbol, span: Span) -> Type {
         let obj_ty = self.check_expr(object);
 
         match &obj_ty {
@@ -1773,6 +1915,7 @@ impl<'a> TypeChecker<'a> {
                 // tensors all the same. Left untyped, `m.lora_A_... .sum()`
                 // was an expression of unknown type and `print` wrote its
                 // handle as an integer.
+                #[cfg(feature = "experimental-wrga")]
                 if crate::wrga::is_adapter_tensor_name(&self.resolve_name(member)) {
                     return Type::Tensor {
                         shape: crate::types::Shape::unknown(),
@@ -1783,7 +1926,7 @@ impl<'a> TypeChecker<'a> {
                 // Models have many dynamic attributes, be lenient
                 Type::Unknown
             }
-            Type::Tensor { .. } | Type::Param { .. } | Type::Buffer { .. } => {
+            Type::Tensor { .. } => {
                 // Tensors have built-in attributes
                 let name = self.resolve_name(member);
                 match name.as_str() {
@@ -1857,6 +2000,10 @@ impl<'a> TypeChecker<'a> {
                     },
                     "unsqueeze" => Type::Function {
                         params: vec![Type::Int],
+                        ret: Box::new(Self::view_result_type(&obj_ty)),
+                    },
+                    "squeeze" => Type::Function {
+                        params: vec![Type::Unknown],
                         ret: Box::new(Self::view_result_type(&obj_ty)),
                     },
                     "select" => Type::Function {
@@ -2022,13 +2169,13 @@ pub(crate) fn conversion_hint(a: DType, b: DType) -> String {
 /// The shape of `sum`, `mean` or `reduce_max` of a tensor of `shape`, called
 /// with `args`: `(tensor)` reduces every axis, `(tensor, dim, keepdim)` one.
 /// Unknown when it depends on a value that is not written out in the call.
-fn reduced_shape(shape: &Shape, args: &[Arg]) -> Shape {
+fn reduced_shape(arena: &AstArena, shape: &Shape, args: &[Arg]) -> Shape {
     let [_, dim, keepdim] = args else {
         return Shape::unknown();
     };
-    let axis = match &dim.value.kind {
-        ExprKind::IntLiteral(n) => usize::try_from(*n).ok(),
-        ExprKind::UnaryOp { op: UnaryOp::Neg, operand } => match operand.kind {
+    let axis = match *arena.expr_kind(dim.value) {
+        ExprKind::IntLiteral(n) => usize::try_from(n).ok(),
+        ExprKind::UnaryOp { op: UnaryOp::Neg, operand } => match *arena.expr_kind(operand) {
             // Counted from the end.
             ExprKind::IntLiteral(n) => {
                 usize::try_from(n).ok().and_then(|n| shape.rank().checked_sub(n))
@@ -2037,7 +2184,7 @@ fn reduced_shape(shape: &Shape, args: &[Arg]) -> Shape {
         },
         _ => None,
     };
-    let keep = match keepdim.value.kind {
+    let keep = match *arena.expr_kind(keepdim.value) {
         ExprKind::BoolLiteral(keep) => Some(keep),
         ExprKind::IntLiteral(n) => Some(n != 0),
         _ => None,

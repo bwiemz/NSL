@@ -11,8 +11,8 @@ from nsl.nn.losses import mse_loss
 # bias gradient IS `dout` exactly. That keeps the ONLY defect the shared-
 # intermediate drop of the WEIGHT gradient (no incidental shape mismatch).
 model Linear:
-    w: Tensor = ones([2, 1])
-    b: Tensor = zeros([4, 1])
+    param w: Tensor = ones([2, 1])
+    param b: Tensor = zeros([4, 1])
 
     fn forward(self, x: Tensor) -> Tensor:
         return (x @ self.w) + self.b

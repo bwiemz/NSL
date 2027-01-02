@@ -238,28 +238,30 @@ pub(crate) fn dispatch(args: crate::args::BuildArgs) {
                 std::process::exit(1);
             }
 
-            if cep_prune {
-                let ov = nsl_codegen::cep::CliOverrides {
-                    target: cep_target,
-                    sparsity: cep_sparsity,
-                    cep_out,
-                    cep_emit_weights,
-                    cep_emit_source,
-                };
-                crate::commands::build::emit_pass_trace();
-                std::process::exit(crate::commands::cep::run_cep_prune(&file, weights.as_deref(), &ov));
-            }
-
-            if cep_joint {
-                let ov = nsl_codegen::cep::CliOverrides {
-                    target: cep_target,
-                    sparsity: cep_sparsity,
-                    cep_out,
-                    cep_emit_weights,
-                    cep_emit_source,
-                };
-                crate::commands::build::emit_pass_trace();
-                std::process::exit(crate::commands::cep::run_cep_joint(&file, weights.as_deref(), &ov));
+            if cep_prune || cep_joint {
+                #[cfg(not(feature = "experimental-cep"))]
+                {
+                    let _ = (&cep_target, cep_sparsity, &cep_out, &cep_emit_weights, &cep_emit_source);
+                    nsl_log::nsl_log!(ERROR, "cli", "error: --cep-prune / --cep-joint require `--features experimental-cep`");
+                    std::process::exit(1);
+                }
+                #[cfg(feature = "experimental-cep")]
+                {
+                    let ov = nsl_codegen::cep::CliOverrides {
+                        target: cep_target,
+                        sparsity: cep_sparsity,
+                        cep_out,
+                        cep_emit_weights,
+                        cep_emit_source,
+                    };
+                    crate::commands::build::emit_pass_trace();
+                    let code = if cep_prune {
+                        crate::commands::cep::run_cep_prune(&file, weights.as_deref(), &ov)
+                    } else {
+                        crate::commands::cep::run_cep_joint(&file, weights.as_deref(), &ov)
+                    };
+                    std::process::exit(code);
+                }
             }
 
             if autotune_clean {
@@ -292,6 +294,7 @@ pub(crate) fn dispatch(args: crate::args::BuildArgs) {
                     }
                 },
             };
+            #[cfg(feature = "experimental-cpdt")]
             let cpdt_cluster = if cpdt_mode != nsl_codegen::cpdt::CpdtMode::Off {
                 let n = match cpdt_num_gpus {
                     Some(n) if n >= 1 => n,
@@ -304,7 +307,6 @@ pub(crate) fn dispatch(args: crate::args::BuildArgs) {
                         process::exit(2);
                     }
                 };
-                // `--cpdt-memory-budget` (GiB per GPU; default 80).
                 if !(cpdt_memory_budget.is_finite() && cpdt_memory_budget > 0.0) {
                     nsl_log::nsl_log!(ERROR, "nsl", "nsl: --cpdt-memory-budget must be > 0 GiB");
                     process::exit(2);
@@ -318,6 +320,15 @@ pub(crate) fn dispatch(args: crate::args::BuildArgs) {
                     collective_latency_us: nsl_codegen::cpdt_zero::DEFAULT_COLLECTIVE_LATENCY_US,
                 })
             } else {
+                None
+            };
+            #[cfg(not(feature = "experimental-cpdt"))]
+            let cpdt_cluster: Option<nsl_codegen::cpdt_zero::ClusterSpec> = {
+                let _ = (cpdt_num_gpus, cpdt_memory_budget, cpdt_intra_bw, cpdt_inter_bw);
+                if cpdt_mode != nsl_codegen::cpdt::CpdtMode::Off {
+                    nsl_log::nsl_log!(ERROR, "cli", "error: --cpdt requires `--features experimental-cpdt`");
+                    process::exit(2);
+                }
                 None
             };
             let cpdt_plan_out: Option<
@@ -525,7 +536,7 @@ pub(crate) fn dispatch(args: crate::args::BuildArgs) {
             // Validate WGGO mode string early so users get a clear error
             // instead of a silent no-op.
             if let Some(ref m) = wggo
-                && nsl_codegen::wggo::WggoMode::parse(m).is_none()
+                && !matches!(m.as_str(), "full" | "greedy" | "off" | "auto" | "disable" | "disabled")
             {
                 nsl_log::nsl_log!(ERROR, "cli", 
                     "error: --wggo value '{}' is not one of full|greedy|off|auto",
@@ -553,7 +564,7 @@ pub(crate) fn dispatch(args: crate::args::BuildArgs) {
             }
             // Validate CSHA mode string early.
             if let Some(ref m) = csha
-                && nsl_codegen::csha::CshaMode::parse(m).is_none()
+                && !matches!(m.as_str(), "auto" | "boundary" | "pipeline" | "block" | "off" | "disable" | "disabled")
             {
                 nsl_log::nsl_log!(ERROR, "cli", 
                     "error: --csha value '{}' is not one of auto|boundary|pipeline|block|off",
@@ -595,8 +606,7 @@ pub(crate) fn dispatch(args: crate::args::BuildArgs) {
                 crate::commands::build::run_build(&file, output, emit_obj, dump_ir, &compile_opts, wrga_report.as_deref());
             }
 
-            // CPDT: post-compile rendering. Stderr diagnostics always fire
-            // when CPDT ran; stdout plan only with --cpdt-report.
+            #[cfg(feature = "experimental-cpdt")]
             if let Some(slot) = cpdt_plan_out.as_ref()
                 && let Some(plan) = slot.lock().ok().and_then(|g| g.clone())
             {
@@ -622,4 +632,6 @@ pub(crate) fn dispatch(args: crate::args::BuildArgs) {
                     }
                 }
             }
+            #[cfg(not(feature = "experimental-cpdt"))]
+            let _ = (&cpdt_plan_out, cpdt_report, &resolved_weight_file);
 }

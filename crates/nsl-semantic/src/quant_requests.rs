@@ -27,7 +27,7 @@
 use nsl_ast::block::{QuantBlock, QuantDtype};
 use nsl_ast::decl::Decorator;
 use nsl_ast::expr::ExprKind;
-use nsl_ast::Symbol;
+use nsl_ast::{AstArena, Symbol};
 use nsl_errors::Diagnostic;
 
 /// Why `default: gptq4 | gptq8` is refused in a quant block.
@@ -83,17 +83,18 @@ pub const QUANTIZE_AWQ_REFUSAL: &str = "AWQ calibration is not implemented on `@
 /// nothing in the compiler reads the decorator, so every form is an error
 /// that says so and points at what does work.
 pub fn validate_quantize_decorator(
+    arena: &AstArena,
     deco: &Decorator,
     resolve_sym: &dyn Fn(Symbol) -> String,
     diagnostics: &mut Vec<Diagnostic>,
 ) {
     // The dtype the decorator names, if it names one as a string; bare
     // `@quantize` historically meant "awq4".
-    let named_dtype: Option<String> = deco.args.as_ref().and_then(|args| {
-        args.iter().find_map(|arg| {
+    let named_dtype: Option<String> = deco.args.and_then(|args| {
+        arena.args(args).iter().find_map(|arg| {
             let name = resolve_sym(arg.name?);
-            match (&arg.value.kind, name.as_str()) {
-                (ExprKind::StringLiteral(s), "dtype") => Some(s.clone()),
+            match (*arena.expr_kind(arg.value), name.as_str()) {
+                (ExprKind::StringLiteral(s), "dtype") => Some(arena.str(s).to_owned()),
                 _ => None,
             }
         })

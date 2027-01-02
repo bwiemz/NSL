@@ -11,9 +11,12 @@
 
 use std::collections::HashSet;
 
-use nsl_ast::expr::{Expr, ExprKind};
-use nsl_ast::pattern::Pattern;
-use nsl_ast::stmt::{Block, Stmt, StmtKind};
+use nsl_ast::arena::AstArena;
+use nsl_ast::expr::ExprKind;
+use nsl_ast::ExprId;
+use nsl_ast::PatternId;
+use nsl_ast::stmt::{Block, StmtKind};
+use nsl_ast::StmtId;
 use nsl_ast::visitor::Visitor;
 use nsl_ast::Symbol;
 
@@ -23,7 +26,7 @@ use crate::tuple_ownership::unparen;
 /// A pattern that binds names to what `source` holds.
 pub(super) struct Binder {
     names: HashSet<Symbol>,
-    source: Expr,
+    source: ExprId,
     /// Of a `for` or `while let`.
     in_loop: Option<InLoop>,
 }
@@ -38,31 +41,33 @@ struct InLoop {
 
 impl Binder {
     pub(super) fn of_loop(
-        pattern: &Pattern,
-        source: &Expr,
-        body: &Block,
-        stmt: &Stmt,
+        arena: &AstArena,
+        pattern: PatternId,
+        source: ExprId,
+        body: Block,
+        stmt: StmtId,
         walked: bool,
     ) -> Self {
         let mut names = HashSet::new();
-        pattern_names(pattern, &mut names);
+        pattern_names(arena, pattern, &mut names);
+        let span = arena.stmt_span(stmt);
         let in_loop = InLoop {
             walked,
-            stmt: (stmt.span.start.0, stmt.span.end.0),
-            body: body.clone(),
+            stmt: (span.start.0, span.end.0),
+            body,
         };
-        Binder { names, source: source.clone(), in_loop: Some(in_loop) }
+        Binder { names, source, in_loop: Some(in_loop) }
     }
 
-    pub(super) fn of_arm(pattern: &Pattern, subject: &Expr) -> Self {
+    pub(super) fn of_arm(arena: &AstArena, pattern: PatternId, subject: ExprId) -> Self {
         let mut names = HashSet::new();
-        pattern_names(pattern, &mut names);
-        Binder { names, source: subject.clone(), in_loop: None }
+        pattern_names(arena, pattern, &mut names);
+        Binder { names, source: subject, in_loop: None }
     }
 
     /// The names a `match` arm binds, and its subject.
-    pub(super) fn of_match(&self) -> Option<(&HashSet<Symbol>, &Expr)> {
-        self.in_loop.is_none().then_some((&self.names, &self.source))
+    pub(super) fn of_match(&self) -> Option<(&HashSet<Symbol>, ExprId)> {
+        self.in_loop.is_none().then_some((&self.names, self.source))
     }
 }
 
@@ -73,7 +78,7 @@ fn holds(span: (u32, u32), at: u32) -> bool {
     span.0 <= at && at < span.1
 }
 
-impl Facts {
+impl Facts<'_> {
     /// Whether a loop other than the statement `stmt` itself holds both it and
     /// `at`, so that the two can follow each other either way round.
     fn loop_around(&self, stmt: (u32, u32), at: u32) -> bool {
@@ -114,50 +119,51 @@ impl Facts {
     }
 
     /// The expressions whose values the elements of `value` are.
-    fn elements<'e>(&'e self, value: &'e Expr, seen: &mut HashSet<Symbol>, out: &mut Vec<&'e Expr>) {
-        match &value.kind {
+    fn elements(&self, value: ExprId, seen: &mut HashSet<Symbol>, out: &mut Vec<ExprId>) {
+        let arena = self.arena;
+        match *arena.expr_kind(value) {
             ExprKind::Paren(inner) => self.elements(inner, seen, out),
             ExprKind::ListLiteral(items) => {
-                for item in items {
+                for &item in arena.exprs(items) {
                     out.push(item);
                     self.elements(item, seen, out);
                 }
             }
             ExprKind::DictLiteral(pairs) => {
-                for (_, item) in pairs {
+                for &(_, item) in arena.pair_exprs(pairs) {
                     out.push(item);
                     self.elements(item, seen, out);
                 }
             }
             // A tuple has references of its own; a list inside it does not.
             ExprKind::TupleLiteral(items) => {
-                for item in items {
+                for &item in arena.exprs(items) {
                     self.elements(item, seen, out);
                 }
             }
             ExprKind::ListComp { element, generators } => {
                 out.push(element);
                 self.elements(element, seen, out);
-                for generator in generators {
-                    self.elements(&generator.iterable, seen, out);
+                for generator in arena.comp_gens(generators) {
+                    self.elements(generator.iterable, seen, out);
                 }
             }
-            ExprKind::Ident(name) if seen.insert(*name) => {
-                for bound in self.bound.get(name).into_iter().flatten() {
+            ExprKind::Ident(name) if seen.insert(name) => {
+                for &bound in self.bound.get(&name).into_iter().flatten() {
                     self.elements(bound, seen, out);
                 }
-                for binder in self.binders.iter().filter(|b| b.names.contains(name)) {
-                    self.elements(&binder.source, seen, out);
+                for binder in self.binders.iter().filter(|b| b.names.contains(&name)) {
+                    self.elements(binder.source, seen, out);
                 }
             }
             // `zip`, `enumerate` or a function may hand on what it is given.
             ExprKind::Call { callee, args } => {
-                if let ExprKind::MemberAccess { object, .. } = &callee.kind {
+                if let ExprKind::MemberAccess { object, .. } = *arena.expr_kind(callee) {
                     self.elements(object, seen, out);
                 }
-                for arg in args {
-                    out.push(&arg.value);
-                    self.elements(&arg.value, seen, out);
+                for arg in arena.args(args) {
+                    out.push(arg.value);
+                    self.elements(arg.value, seen, out);
                 }
             }
             ExprKind::Pipe { left, right } => {
@@ -174,8 +180,10 @@ impl Facts {
                 self.elements(then_expr, seen, out);
                 self.elements(else_expr, seen, out);
             }
-            ExprKind::BlockExpr(block) => {
-                if let Some(Stmt { kind: StmtKind::Expr(last), .. }) = block.stmts.last() {
+            ExprKind::BlockExpr(ref block) => {
+                if let Some(&last_stmt) = arena.stmts(block.stmts).last()
+                    && let StmtKind::Expr(last) = *arena.stmt_kind(last_stmt)
+                {
                     self.elements(last, seen, out);
                 }
             }
@@ -185,14 +193,15 @@ impl Facts {
 
     /// The names whose tensor `element` may be: what it names, and what those
     /// were bound to without a reference of their own.
-    fn lenders(&self, element: &Expr) -> HashSet<Symbol> {
+    fn lenders(&self, element: ExprId) -> HashSet<Symbol> {
+        let arena = self.arena;
         let mut names = NameSet(HashSet::new());
-        names.visit_expr(element);
+        names.visit_expr(arena, element);
         let mut pending: Vec<Symbol> = names.0.iter().copied().collect();
         while let Some(name) = pending.pop() {
-            let aliased = self.bound.get(&name).into_iter().flatten().filter(|value| {
+            let aliased = self.bound.get(&name).into_iter().flatten().copied().filter(|&value| {
                 matches!(
-                    value.kind,
+                    arena.expr_kind(value),
                     ExprKind::Ident(_)
                         | ExprKind::Paren(_)
                         | ExprKind::Subscript { .. }
@@ -200,9 +209,9 @@ impl Facts {
                 )
             });
             let matched = self.binders.iter().filter(|binder| binder.names.contains(&name));
-            for source in aliased.chain(matched.map(|binder| &binder.source)) {
+            for source in aliased.chain(matched.map(|binder| binder.source)) {
                 let mut inner = NameSet(HashSet::new());
-                inner.visit_expr(source);
+                inner.visit_expr(arena, source);
                 pending.extend(inner.0.into_iter().filter(|&name| names.0.insert(name)));
             }
         }
@@ -215,10 +224,11 @@ impl StoredRefs {
     /// borrow them beyond the loop.
     pub(super) fn lend_to_loops(
         &mut self,
-        facts: &Facts,
+        facts: &Facts<'_>,
         resolve: &dyn Fn(Symbol) -> String,
         types: &Types<'_>,
     ) {
+        let arena = facts.arena;
         let loops: Vec<(&Binder, &InLoop)> = facts
             .binders
             .iter()
@@ -227,19 +237,20 @@ impl StoredRefs {
             .collect();
         let rows: Vec<RowLoop> = loops
             .iter()
-            .filter(|(binder, _)| !(types.lends_elements)(&binder.source))
+            .filter(|(binder, _)| !(types.lends_elements)(arena, binder.source))
             .map(|(binder, in_loop)| (binder.names.clone(), in_loop.stmt))
             .collect();
         let is_local = |name| facts.is_local(name);
         for (binder, in_loop) in loops {
-            if !(types.lends_elements)(&binder.source) {
+            if !(types.lends_elements)(arena, binder.source) {
                 continue;
             }
             let mut elements = Vec::new();
-            facts.elements(&binder.source, &mut HashSet::new(), &mut elements);
-            elements.retain(|element| {
+            facts.elements(binder.source, &mut HashSet::new(), &mut elements);
+            elements.retain(|&element| {
+                let u = unparen(arena, element);
                 let replaced_field = matches!(
-                    unparen(element).kind,
+                    *arena.expr_kind(u),
                     ExprKind::MemberAccess { member, .. }
                         if self.reassigned_fields.contains(&resolve(member))
                 );
@@ -253,10 +264,11 @@ impl StoredRefs {
             let escapes = !elements.is_empty()
                 && binder.names.iter().any(|&name| {
                     facts.read_after(name, in_loop.stmt)
-                        || (types.keeps)(&is_local, name, &in_loop.body)
+                        || (types.keeps)(arena, &is_local, name, &in_loop.body)
                 });
             if escapes {
-                self.lent_to_loops.extend(elements.iter().map(|element| element.id));
+                self.lent_to_loops
+                    .extend(elements.into_iter().map(|element| arena.expr_id(element)));
             }
         }
     }

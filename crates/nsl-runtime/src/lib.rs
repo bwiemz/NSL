@@ -62,6 +62,7 @@
     clippy::needless_range_loop
 )]
 
+pub mod context;
 pub mod health;
 pub mod profiler;
 pub mod print;
@@ -127,6 +128,7 @@ pub use fused_linear_ce::{
 
 // CPKD fused KL-CE FFIs exposed for the GPU numerical validation test
 // (`nsl-codegen/tests/cpkd_fused_kl_ce_numerical.rs`).
+#[cfg(feature = "experimental-cpkd")]
 #[doc(hidden)]
 pub use fused_kl_ce::{nsl_fused_kl_ce_backward, nsl_fused_kl_ce_forward};
 
@@ -229,27 +231,32 @@ pub mod weight_stream;
 /// residency tables (`weight_stream` / `zero` / `sr_bf16`) at run time.
 pub mod param_plan;
 
-// M18b: Interop modules (feature-gated)
-#[cfg(feature = "interop")]
+// M18b: SafeTensors is always-on; Hub/ONNX/Trace are feature-gated.
 pub mod safetensors_io;
-#[cfg(feature = "interop")]
+#[cfg(feature = "interop-hub")]
 pub mod huggingface;
-#[cfg(feature = "interop")]
+#[cfg(feature = "interop-hub")]
 pub mod weight_map;
-#[cfg(feature = "interop")]
+#[cfg(feature = "interop-onnx")]
 pub mod trace;
 pub mod train_params;
-#[cfg(feature = "interop")]
+#[cfg(feature = "interop-onnx")]
 pub mod onnx;
-#[cfg(feature = "interop")]
+#[cfg(feature = "interop-onnx")]
 pub mod onnx_proto;
 #[cfg(feature = "onnx-rt-op")]
 pub mod onnx_rt_op;
 
-// Stubs for interop FFI symbols when feature is disabled.
-// The codegen always declares these as external imports, so the linker
-// needs them even if the program never calls interop functions.
-#[cfg(not(feature = "interop"))]
+// Cold stubs for optional FFI symbols whose Cargo features are disabled.
+#[cfg(not(all(
+    feature = "interop-hub",
+    feature = "interop-onnx",
+    feature = "experimental-wrga",
+    feature = "experimental-cfie",
+    feature = "experimental-csha",
+    feature = "experimental-cpdt",
+    feature = "experimental-cpkd",
+)))]
 pub(crate) mod interop_stubs;
 
 pub mod sampling;
@@ -261,6 +268,7 @@ mod row_loader;
 pub mod format_value;
 pub mod weight_provider;
 pub mod weights_file;
+#[cfg(feature = "experimental-cfie")]
 pub mod paged_kv;
 pub mod profiling;
 pub mod kernel_profiler;
@@ -270,16 +278,24 @@ pub mod sdpa_gqa;
 pub(crate) mod attention_tc;
 #[cfg(feature = "cuda")]
 pub(crate) mod attn_layout;
+#[cfg(feature = "experimental-csha")]
 pub mod pca_tier_b_runtime;
 pub mod pca_rope_runtime;
+#[cfg(feature = "experimental-cfie")]
 pub mod serving;
+#[cfg(feature = "experimental-cpdt")]
 pub mod tensor_parallel;
+#[cfg(feature = "experimental-cpdt")]
 pub mod moe;
+#[cfg(feature = "experimental-cfie")]
 pub mod speculative;
 pub mod slab;
+#[cfg(feature = "experimental-cfie")]
 pub mod disaggregated;
 pub mod grad_context;
+#[cfg(feature = "experimental-cpdt")]
 pub mod pipeline;
+#[cfg(feature = "experimental-cpdt")]
 pub mod zero;
 pub mod tensor_trace;
 pub mod deterministic_ops;
@@ -287,16 +303,20 @@ pub mod matmul_config;
 pub mod env_record;
 pub mod exec_fingerprint;
 pub mod train_config_record;
+#[cfg(feature = "experimental-cfie")]
 pub mod cfie;
+#[cfg(feature = "experimental-cpdt")]
 pub mod cpdt;
 
 // WRGA B.3 Task 4: fused LoRA/IA³ adapter FFIs
+#[cfg(feature = "experimental-wrga")]
 pub mod fused_adapter;
 
 // G3: Fused linear + cross-entropy kernel (separator-skip v1)
 pub mod fused_linear_ce;
 
 // CPKD: fused KL-CE distillation loss (teacher+student LM heads + KL + CE in one kernel)
+#[cfg(feature = "experimental-cpkd")]
 pub mod fused_kl_ce;
 
 // M62: Legacy Interop — DLPack bridge + C API

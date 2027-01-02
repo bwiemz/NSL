@@ -19,10 +19,10 @@
 from nsl.nn.losses import cross_entropy
 
 model Probe:
-    embed: Tensor = randn([64, 16]) * 0.1
-    wq: Tensor = randn([16, 16]) * 0.2
-    wk: Tensor = randn([16, 16]) * 0.2
-    wv: Tensor = randn([16, 16]) * 0.2
+    param embed: Tensor = randn([64, 16]) * 0.1
+    param wq: Tensor = randn([16, 16]) * 0.2
+    param wk: Tensor = randn([16, 16]) * 0.2
+    param wv: Tensor = randn([16, 16]) * 0.2
 
     fn forward_train(self, input_ids: Tensor) -> Tensor:
         let ids_shape = input_ids.shape

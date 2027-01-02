@@ -35,7 +35,7 @@
 
 use nsl_ast::block::TrainSection;
 use nsl_ast::expr::ExprKind;
-use nsl_ast::{Span, Symbol};
+use nsl_ast::{AstArena, ExprId, Span, Symbol, TrainSectionSlice};
 use nsl_errors::Diagnostic;
 
 use crate::train_config::{fold_int_literal, fold_numeric_literal, TrainConfigPurpose};
@@ -354,10 +354,10 @@ pub struct ResolvedOptimConfig {
 }
 
 /// True numeric-literal fold plus a bool fold for `nesterov`.
-fn fold_bool_literal(kind: &ExprKind) -> Option<bool> {
-    match kind {
-        ExprKind::BoolLiteral(b) => Some(*b),
-        ExprKind::Paren(inner) => fold_bool_literal(&inner.kind),
+fn fold_bool_literal(arena: &AstArena, expr: ExprId) -> Option<bool> {
+    match *arena.expr_kind(expr) {
+        ExprKind::BoolLiteral(b) => Some(b),
+        ExprKind::Paren(inner) => fold_bool_literal(arena, inner),
         _ => None,
     }
 }
@@ -368,7 +368,21 @@ fn fold_bool_literal(kind: &ExprKind) -> Option<bool> {
 /// every problem. Takes the section list rather than a `TrainBlock` so
 /// `check_distill_block` can call it on `DistillBlock.sections` directly.
 pub fn resolve_optim_config(
-    sections: &[TrainSection],
+    arena: &AstArena,
+    sections: TrainSectionSlice,
+    block_span: Span,
+    resolve_sym: &dyn Fn(Symbol) -> String,
+    purpose: TrainConfigPurpose,
+) -> Result<ResolvedOptimConfig, Vec<Diagnostic>> {
+    resolve_optim_config_with_header(arena, None, sections, block_span, resolve_sym, purpose)
+}
+
+/// [`resolve_optim_config`], additionally accepting an `optimizer:` expression
+/// passed directly in the `train(...)` header.
+pub fn resolve_optim_config_with_header(
+    arena: &AstArena,
+    header_optimizer: Option<ExprId>,
+    sections: TrainSectionSlice,
     block_span: Span,
     resolve_sym: &dyn Fn(Symbol) -> String,
     purpose: TrainConfigPurpose,
@@ -377,13 +391,17 @@ pub fn resolve_optim_config(
 
     let mut optimizer: Option<ResolvedOptimizer> = None;
     let mut optimizer_seen = false;
-    let mut scheduler_expr: Option<&nsl_ast::expr::Expr> = None;
+    if let Some(expr) = header_optimizer {
+        optimizer_seen = true;
+        optimizer = resolve_optimizer_expr(arena, expr, resolve_sym, &mut diags);
+    }
+    let mut scheduler_expr: Option<ExprId> = None;
     let mut scheduler_seen = false;
     let mut seen_callbacks: std::collections::HashSet<String> =
         std::collections::HashSet::new();
 
-    for section in sections {
-        match section {
+    for section in arena.train_sections(sections) {
+        match *section {
             TrainSection::Optimizer(expr) => {
                 if optimizer_seen {
                     // Pre-contract, the three parses disagreed here: the
@@ -391,18 +409,18 @@ pub fn resolve_optim_config(
                     // training report took the FIRST.
                     diags.push(
                         Diagnostic::error("duplicate optimizer: section")
-                            .with_label(expr.span, "already specified above"),
+                            .with_label(arena.expr_span(expr), "already specified above"),
                     );
                     continue;
                 }
                 optimizer_seen = true;
-                optimizer = resolve_optimizer_expr(expr, resolve_sym, &mut diags);
+                optimizer = resolve_optimizer_expr(arena, expr, resolve_sym, &mut diags);
             }
             TrainSection::Scheduler(expr) => {
                 if scheduler_seen {
                     diags.push(
                         Diagnostic::error("duplicate scheduler: section")
-                            .with_label(expr.span, "already specified above"),
+                            .with_label(arena.expr_span(expr), "already specified above"),
                     );
                     continue;
                 }
@@ -410,7 +428,7 @@ pub fn resolve_optim_config(
                 scheduler_expr = Some(expr);
             }
             TrainSection::Callbacks(cbs) => {
-                for cb in cbs {
+                for cb in arena.callbacks(cbs) {
                     let name = resolve_sym(cb.name);
                     if !CALLBACK_NAMES.contains(&name.as_str()) {
                         // Previously collected and silently never emitted —
@@ -438,7 +456,7 @@ pub fn resolve_optim_config(
                     // silent zero fallback for anything unrecognized —
                     // `on_step(step, lss)` logged a constant 0 forever.
                     let accepted = callback_param_names(&name);
-                    for param in &cb.params {
+                    for param in arena.params(cb.params) {
                         let pname = resolve_sym(param.name);
                         if !accepted.contains(&pname.as_str()) {
                             let joined = accepted.join(", ");
@@ -478,7 +496,7 @@ pub fn resolve_optim_config(
         // Without an optimizer a diagnostic is already pending, so the
         // fallback only keeps one_cycle from reporting a second one.
         let base_lr = optimizer.as_ref().map(|o| o.lr).unwrap_or(1e-3);
-        resolve_scheduler_expr(expr, base_lr, resolve_sym, &mut diags)
+        resolve_scheduler_expr(arena, expr, base_lr, resolve_sym, &mut diags)
     });
 
     if diags.is_empty() {
@@ -530,11 +548,12 @@ impl NumRule {
 }
 
 fn resolve_optimizer_expr(
-    expr: &nsl_ast::expr::Expr,
+    arena: &AstArena,
+    expr: ExprId,
     resolve_sym: &dyn Fn(Symbol) -> String,
     diags: &mut Vec<Diagnostic>,
 ) -> Option<ResolvedOptimizer> {
-    let ExprKind::Call { callee, args } = &expr.kind else {
+    let ExprKind::Call { callee, args } = *arena.expr_kind(expr) else {
         // Previously a bare `optimizer: AdamW` passed `nsl check` and then
         // refused at build with the misleading "requires an optimizer
         // section" (the name never parsed, so the section looked absent).
@@ -542,26 +561,26 @@ fn resolve_optimizer_expr(
             Diagnostic::error(
                 "optimizer must be a constructor call, e.g. AdamW(lr=0.001)",
             )
-            .with_label(expr.span, OPTIMIZER_NAMES_LABEL),
+            .with_label(arena.expr_span(expr), OPTIMIZER_NAMES_LABEL),
         );
         return None;
     };
-    let ExprKind::Ident(name_sym) = &callee.kind else {
+    let ExprKind::Ident(name_sym) = *arena.expr_kind(callee) else {
         diags.push(
             Diagnostic::error(
                 "optimizer must be a constructor call, e.g. AdamW(lr=0.001)",
             )
-            .with_label(callee.span, OPTIMIZER_NAMES_LABEL),
+            .with_label(arena.expr_span(callee), OPTIMIZER_NAMES_LABEL),
         );
         return None;
     };
-    let raw_name = resolve_sym(*name_sym);
+    let raw_name = resolve_sym(name_sym);
     let Some(kind) = OptimizerKind::parse(&raw_name) else {
         // Previously refused only at codegen step-fn mangling; `nsl check`
         // was green.
         diags.push(
             Diagnostic::error(format!("unknown optimizer '{raw_name}'"))
-                .with_label(callee.span, OPTIMIZER_NAMES_LABEL),
+                .with_label(arena.expr_span(callee), OPTIMIZER_NAMES_LABEL),
         );
         return None;
     };
@@ -597,7 +616,7 @@ fn resolve_optimizer_expr(
 
     let mut seen: std::collections::HashSet<String> = std::collections::HashSet::new();
 
-    for arg in args {
+    for arg in arena.args(args) {
         let Some(kw_sym) = arg.name else {
             // Previously skipped before any name matched: `SGD(0.01)`
             // compiled and trained at the default lr.
@@ -607,7 +626,12 @@ fn resolve_optimizer_expr(
             );
             continue;
         };
-        let key = resolve_sym(kw_sym);
+        let raw_key = resolve_sym(kw_sym);
+        let key = if raw_key == "wd" {
+            "weight_decay".to_string()
+        } else {
+            raw_key
+        };
 
         if !seen.insert(key.clone()) {
             // Previously last-wins (each recognized arm reassigned its
@@ -652,7 +676,7 @@ fn resolve_optimizer_expr(
         // / adamw_lr have bespoke shapes below. A rule-failing value leaves
         // `target` at its default and pushes a diagnostic.
         let numeric = |target: &mut f64, rule: NumRule, diags: &mut Vec<Diagnostic>| {
-            match fold_numeric_literal(&arg.value.kind) {
+            match fold_numeric_literal(arena, arg.value) {
                 Some(v) if rule.admits(v) => *target = v,
                 Some(v) => diags.push(
                     Diagnostic::error(format!(
@@ -700,7 +724,7 @@ fn resolve_optimizer_expr(
                 // back to `lr` would train the embedding/head at Muon's
                 // ~2e-2 — the exact divergence class the knob exists to
                 // prevent.
-                match fold_numeric_literal(&arg.value.kind) {
+                match fold_numeric_literal(arena, arg.value) {
                     Some(v) if v > 0.0 && v.is_finite() => adamw_lr = Some(v),
                     Some(v) => diags.push(
                         Diagnostic::error(format!("adamw_lr must be positive (got {v})"))
@@ -712,7 +736,7 @@ fn resolve_optimizer_expr(
                     ),
                 }
             }
-            "nesterov" => match fold_bool_literal(&arg.value.kind) {
+            "nesterov" => match fold_bool_literal(arena, arg.value) {
                 Some(b) => nesterov = b,
                 None => diags.push(
                     Diagnostic::error("optimizer 'nesterov' must be a bool literal")
@@ -726,7 +750,7 @@ fn resolve_optimizer_expr(
                 // the stdlib `while i < ns_steps` loop and a non-positive
                 // value would skip orthogonalization entirely (plain
                 // momentum-SGD masquerading as Muon).
-                match fold_int_literal(&arg.value.kind) {
+                match fold_int_literal(arena, arg.value) {
                     Some(n) if n >= 1 => ns_steps = n as f64,
                     Some(n) => diags.push(
                         Diagnostic::error(format!(
@@ -736,7 +760,7 @@ fn resolve_optimizer_expr(
                         ))
                         .with_label(arg.span, "expected an integer literal >= 1"),
                     ),
-                    None => match fold_numeric_literal(&arg.value.kind) {
+                    None => match fold_numeric_literal(arena, arg.value) {
                         Some(f) => diags.push(
                             Diagnostic::error(format!(
                                 "ns_steps must be a positive integer (got float {f}); \
@@ -754,15 +778,18 @@ fn resolve_optimizer_expr(
                     },
                 }
             }
-            "first_moment_dtype" => match &arg.value.kind {
-                ExprKind::StringLiteral(v) if v == "f32" => first_moment_dtype = MomentDtype::F32,
-                ExprKind::StringLiteral(v) if v == "bf16" => first_moment_dtype = MomentDtype::Bf16,
-                ExprKind::StringLiteral(v) => diags.push(
-                    Diagnostic::error(format!(
-                        "first_moment_dtype must be \"f32\" or \"bf16\" (got {v:?})"
-                    ))
-                    .with_label(arg.span, "expected \"f32\" or \"bf16\""),
-                ),
+            "first_moment_dtype" => match *arena.expr_kind(arg.value) {
+                ExprKind::StringLiteral(v) if arena.str(v) == "f32" => first_moment_dtype = MomentDtype::F32,
+                ExprKind::StringLiteral(v) if arena.str(v) == "bf16" => first_moment_dtype = MomentDtype::Bf16,
+                ExprKind::StringLiteral(v) => {
+                    let s = arena.str(v);
+                    diags.push(
+                        Diagnostic::error(format!(
+                            "first_moment_dtype must be \"f32\" or \"bf16\" (got {s:?})"
+                        ))
+                        .with_label(arg.span, "expected \"f32\" or \"bf16\""),
+                    );
+                }
                 _ => diags.push(
                     Diagnostic::error("first_moment_dtype must be a string literal")
                         .with_label(arg.span, "expected \"f32\" or \"bf16\""),
@@ -775,7 +802,7 @@ fn resolve_optimizer_expr(
                 // "exclusion configured" while decaying every norm in the
                 // model. (Message text is pinned by
                 // weight_decay_groups_gate.)
-                let ExprKind::ListLiteral(items) = &arg.value.kind else {
+                let ExprKind::ListLiteral(items) = *arena.expr_kind(arg.value) else {
                     diags.push(
                         Diagnostic::error(
                             "no_decay must be a list of role-name strings, \
@@ -786,18 +813,19 @@ fn resolve_optimizer_expr(
                     );
                     continue;
                 };
-                for item in items {
-                    let ExprKind::StringLiteral(s) = &item.kind else {
+                for &item in arena.exprs(items) {
+                    let ExprKind::StringLiteral(sid) = *arena.expr_kind(item) else {
                         diags.push(
                             Diagnostic::error(
                                 "no_decay entries must be string literals \
                                  naming a parameter role",
                             )
-                            .with_label(item.span, "expected a string literal role name"),
+                            .with_label(arena.expr_span(item), "expected a string literal role name"),
                         );
                         continue;
                     };
-                    if !VALID_ROLES.contains(&s.as_str()) {
+                    let s = arena.str(sid);
+                    if !VALID_ROLES.contains(&s) {
                         diags.push(
                             Diagnostic::error(format!(
                                 "no_decay: unknown parameter role {s:?}. \
@@ -806,14 +834,14 @@ fn resolve_optimizer_expr(
                                  biases); \"embedding\"/\"head\" come from \
                                  @param_role or embedding_lookup usage"
                             ))
-                            .with_label(item.span, "unknown parameter role"),
+                            .with_label(arena.expr_span(item), "unknown parameter role"),
                         );
                         continue;
                     }
                     if s == "vector" {
                         no_decay_exempt_non_rank2 = true;
                     } else if !no_decay_static_roles.iter().any(|r| r == s) {
-                        no_decay_static_roles.push(s.clone());
+                        no_decay_static_roles.push(s.to_owned());
                     }
                 }
                 // Every param's role is exactly one of embedding/head/
@@ -853,7 +881,7 @@ fn resolve_optimizer_expr(
                  the AdamW arm's rate is applied as the fixed ratio \
                  adamw_lr/lr of the scheduled lr"
             ))
-            .with_label(expr.span, "set lr > 0 or drop adamw_lr"),
+            .with_label(arena.expr_span(expr), "set lr > 0 or drop adamw_lr"),
         );
     }
 
@@ -920,12 +948,14 @@ fn scheduler_kwarg_spec(canonical: &str) -> &'static [(&'static str, f64, NumRul
 }
 
 fn resolve_scheduler_expr(
-    expr: &nsl_ast::expr::Expr,
+    arena: &AstArena,
+    expr: ExprId,
     base_lr: f64,
     resolve_sym: &dyn Fn(Symbol) -> String,
     diags: &mut Vec<Diagnostic>,
 ) -> Option<ResolvedScheduler> {
-    let ExprKind::Call { callee, args } = &expr.kind else {
+    let expr_span = arena.expr_span(expr);
+    let ExprKind::Call { callee, args } = *arena.expr_kind(expr) else {
         // A bare `scheduler: warmup_cosine` previously left the whole
         // section inert (name never parsed, lowering gate saw it empty).
         diags.push(
@@ -933,28 +963,28 @@ fn resolve_scheduler_expr(
                 "scheduler must be a constructor call, e.g. \
                  warmup_cosine(warmup_steps=100, total_steps=1000)",
             )
-            .with_label(expr.span, SCHEDULER_NAMES_LABEL),
+            .with_label(expr_span, SCHEDULER_NAMES_LABEL),
         );
         return None;
     };
-    let ExprKind::Ident(name_sym) = &callee.kind else {
+    let ExprKind::Ident(name_sym) = *arena.expr_kind(callee) else {
         diags.push(
             Diagnostic::error(
                 "scheduler must be a constructor call, e.g. \
                  warmup_cosine(warmup_steps=100, total_steps=1000)",
             )
-            .with_label(callee.span, SCHEDULER_NAMES_LABEL),
+            .with_label(arena.expr_span(callee), SCHEDULER_NAMES_LABEL),
         );
         return None;
     };
-    let raw_name = resolve_sym(*name_sym);
+    let raw_name = resolve_sym(name_sym);
     let Some(canonical) = canonical_scheduler_name(&raw_name) else {
         // Previously fell through the lowering's name map to
         // `_ => base_lr_val, // fallback: no change` — the program
         // compiled and silently trained at constant lr.
         diags.push(
             Diagnostic::error(format!("unknown scheduler '{raw_name}'"))
-                .with_label(callee.span, SCHEDULER_NAMES_LABEL),
+                .with_label(arena.expr_span(callee), SCHEDULER_NAMES_LABEL),
         );
         return None;
     };
@@ -985,7 +1015,7 @@ fn resolve_scheduler_expr(
     let mut seen: std::collections::HashSet<String> = std::collections::HashSet::new();
     let mut max_lr_written = false;
 
-    for arg in args {
+    for arg in arena.args(args) {
         let Some(kw_sym) = arg.name else {
             diags.push(
                 Diagnostic::error("scheduler takes named arguments only")
@@ -993,7 +1023,12 @@ fn resolve_scheduler_expr(
             );
             continue;
         };
-        let key = resolve_sym(kw_sym);
+        let raw_key = resolve_sym(kw_sym);
+        let key = if raw_key == "wd" {
+            "weight_decay".to_string()
+        } else {
+            raw_key
+        };
 
         if !seen.insert(key.clone()) {
             // Previously FIRST-wins (args were appended to a Vec and read
@@ -1019,7 +1054,7 @@ fn resolve_scheduler_expr(
             continue;
         };
 
-        match fold_numeric_literal(&arg.value.kind) {
+        match fold_numeric_literal(arena, arg.value) {
             Some(v) if rule.admits(v) => {
                 if let Some(slot) = values.iter_mut().find(|(k, _)| *k == key.as_str()) {
                     slot.1 = v;
@@ -1055,7 +1090,7 @@ fn resolve_scheduler_expr(
                     "one_cycle max_lr defaults to 10x the optimizer lr, which \
                      here is {max_lr} — write max_lr= explicitly"
                 ))
-                .with_label(expr.span, "expected a positive finite max_lr"),
+                .with_label(expr_span, "expected a positive finite max_lr"),
             );
             return None;
         }
@@ -1080,7 +1115,7 @@ fn resolve_scheduler_expr(
                      (got {warmup_steps} + {decay_steps} > {total_steps})"
                 ))
                 .with_label(
-                    expr.span,
+                    expr_span,
                     "reduce warmup_steps or decay_steps, or increase total_steps",
                 ),
             );
@@ -1145,20 +1180,27 @@ mod tests {
                 kind.as_str()
             );
             for key in kind.accepted_kwargs() {
+                let mut arena = AstArena::new();
                 let mut interner = nsl_lexer::Interner::new();
                 let value = match *key {
-                    "nesterov" => mk_expr(ExprKind::BoolLiteral(true)),
-                    "ns_steps" => mk_expr(ExprKind::IntLiteral(5)),
-                    "no_decay" => mk_expr(ExprKind::ListLiteral(vec![mk_expr(
-                        ExprKind::StringLiteral("embedding".to_string()),
-                    )])),
-                    "beta1" | "beta2" => mk_expr(ExprKind::FloatLiteral(0.9)),
-                    "first_moment_dtype" => mk_expr(ExprKind::StringLiteral("bf16".to_string())),
-                    _ => mk_expr(ExprKind::FloatLiteral(0.001)),
+                    "nesterov" => mk_expr(&mut arena, ExprKind::BoolLiteral(true)),
+                    "ns_steps" => mk_expr(&mut arena, ExprKind::IntLiteral(5)),
+                    "no_decay" => {
+                        let sid = arena.intern_str("embedding");
+                        let s = mk_expr(&mut arena, ExprKind::StringLiteral(sid));
+                        let list = arena.alloc_exprs([s]);
+                        mk_expr(&mut arena, ExprKind::ListLiteral(list))
+                    }
+                    "beta1" | "beta2" => mk_expr(&mut arena, ExprKind::FloatLiteral(0.9)),
+                    "first_moment_dtype" => {
+                        let sid = arena.intern_str("bf16");
+                        mk_expr(&mut arena, ExprKind::StringLiteral(sid))
+                    }
+                    _ => mk_expr(&mut arena, ExprKind::FloatLiteral(0.001)),
                 };
                 let kwarg = mk_kwarg(&mut interner, key, value);
-                let call = mk_call(&mut interner, kind.display(), vec![kwarg]);
-                let result = resolve(&interner, &[TrainSection::Optimizer(call)]);
+                let call = mk_call(&mut arena, &mut interner, kind.display(), vec![kwarg]);
+                let result = resolve(&mut arena, &interner, vec![TrainSection::Optimizer(call)]);
                 assert!(
                     result.is_ok(),
                     "{}({key}=<valid>) must resolve cleanly, got {:?}",
@@ -1177,23 +1219,37 @@ mod tests {
     /// can read and write a bf16 first moment.
     #[test]
     fn first_moment_dtype_is_resolved_and_refused_where_unsupported() {
-        let resolve_one = |opt: &str, value: Option<ExprKind>| {
+        #[derive(Clone)]
+        enum DtVal {
+            Str(&'static str),
+            Float(f64),
+        }
+        let resolve_one = |opt: &str, value: Option<DtVal>| {
+            let mut arena = AstArena::new();
             let mut interner = nsl_lexer::Interner::new();
-            let mut kwargs = vec![mk_kwarg(&mut interner, "lr", mk_expr(ExprKind::FloatLiteral(0.001)))];
+            let v_lr = mk_expr(&mut arena, ExprKind::FloatLiteral(0.001));
+            let mut kwargs = vec![mk_kwarg(&mut interner, "lr", v_lr)];
             if let Some(v) = value {
-                kwargs.push(mk_kwarg(&mut interner, "first_moment_dtype", mk_expr(v)));
+                let expr = match v {
+                    DtVal::Str(s) => {
+                        let sid = arena.intern_str(s);
+                        mk_expr(&mut arena, ExprKind::StringLiteral(sid))
+                    }
+                    DtVal::Float(f) => mk_expr(&mut arena, ExprKind::FloatLiteral(f)),
+                };
+                kwargs.push(mk_kwarg(&mut interner, "first_moment_dtype", expr));
             }
-            let call = mk_call(&mut interner, opt, kwargs);
-            resolve(&interner, &[TrainSection::Optimizer(call)])
+            let call = mk_call(&mut arena, &mut interner, opt, kwargs);
+            resolve(&mut arena, &interner, vec![TrainSection::Optimizer(call)])
         };
-        let s = |v: &str| Some(ExprKind::StringLiteral(v.to_string()));
+        let s = |v: &'static str| Some(DtVal::Str(v));
         for opt in ["AdamW", "Adam"] {
             let dt = |v| resolve_one(opt, v).expect("resolves").optimizer.first_moment_dtype;
             assert_eq!(dt(None), MomentDtype::F32, "{opt}: the default is f32");
             assert_eq!(dt(s("f32")), MomentDtype::F32);
             assert_eq!(dt(s("bf16")), MomentDtype::Bf16);
-            for bad in [s("f16"), s("BF16"), Some(ExprKind::FloatLiteral(16.0))] {
-                assert!(resolve_one(opt, bad.clone()).is_err(), "{opt}: {bad:?} was accepted");
+            for bad in [s("f16"), s("BF16"), Some(DtVal::Float(16.0))] {
+                assert!(resolve_one(opt, bad).is_err(), "{opt}: bad dtype was accepted");
             }
         }
         for opt in ["SGD", "Lion", "Muon", "SOAP"] {
@@ -1283,26 +1339,20 @@ mod tests {
 
     // ── Value-level behavior (AST fixtures built directly) ──────────────
 
-    use nsl_ast::expr::{Arg, Expr};
-    use nsl_ast::NodeId;
+    use nsl_ast::expr::Arg;
 
-    fn mk_expr(kind: ExprKind) -> Expr {
-        Expr {
-            kind,
-            span: Span::dummy(),
-            id: NodeId::next(),
-        }
+    fn mk_expr(arena: &mut AstArena, kind: ExprKind) -> ExprId {
+        arena.alloc_expr(kind, Span::dummy())
     }
 
-    fn mk_call(interner: &mut nsl_lexer::Interner, name: &str, args: Vec<Arg>) -> Expr {
+    fn mk_call(arena: &mut AstArena, interner: &mut nsl_lexer::Interner, name: &str, args: Vec<Arg>) -> ExprId {
         let sym = Symbol(interner.get_or_intern(name));
-        mk_expr(ExprKind::Call {
-            callee: Box::new(mk_expr(ExprKind::Ident(sym))),
-            args,
-        })
+        let callee = mk_expr(arena, ExprKind::Ident(sym));
+        let args = arena.alloc_args(args);
+        mk_expr(arena, ExprKind::Call { callee, args })
     }
 
-    fn mk_kwarg(interner: &mut nsl_lexer::Interner, name: &str, value: Expr) -> Arg {
+    fn mk_kwarg(interner: &mut nsl_lexer::Interner, name: &str, value: ExprId) -> Arg {
         Arg {
             name: Some(Symbol(interner.get_or_intern(name))),
             value,
@@ -1311,11 +1361,14 @@ mod tests {
     }
 
     fn resolve(
+        arena: &mut AstArena,
         interner: &nsl_lexer::Interner,
-        sections: &[TrainSection],
+        sections: Vec<TrainSection>,
     ) -> Result<ResolvedOptimConfig, Vec<Diagnostic>> {
+        let slice = arena.alloc_train_sections(sections);
         resolve_optim_config(
-            sections,
+            arena,
+            slice,
             Span::dummy(),
             &|sym| interner.resolve(sym.0).unwrap_or("<unknown>").to_string(),
             TrainConfigPurpose::UserTrainBlock,
@@ -1329,22 +1382,25 @@ mod tests {
     /// AdamW keeps both and a plain Adam still resolves with decay 0.
     #[test]
     fn adam_refuses_weight_decay_and_no_decay_and_points_to_adamw() {
-        let wd = || mk_expr(ExprKind::FloatLiteral(0.01));
-        let zero = || mk_expr(ExprKind::FloatLiteral(0.0));
-        let roles = || {
-            mk_expr(ExprKind::ListLiteral(vec![mk_expr(ExprKind::StringLiteral(
-                "embedding".to_string(),
-            ))]))
+        let make_wd = |a: &mut AstArena| mk_expr(a, ExprKind::FloatLiteral(0.01));
+        let make_zero = |a: &mut AstArena| mk_expr(a, ExprKind::FloatLiteral(0.0));
+        let make_roles = |a: &mut AstArena| {
+            let sid = a.intern_str("embedding");
+            let s = mk_expr(a, ExprKind::StringLiteral(sid));
+            let list = a.alloc_exprs([s]);
+            mk_expr(a, ExprKind::ListLiteral(list))
         };
-        for (key, value) in [
-            ("weight_decay", wd()),
-            ("weight_decay", zero()),
-            ("no_decay", roles()),
+        for (key, mk_val) in [
+            ("weight_decay", &make_wd as &dyn Fn(&mut AstArena) -> ExprId),
+            ("weight_decay", &make_zero),
+            ("no_decay", &make_roles),
         ] {
+            let mut arena = AstArena::new();
             let mut interner = nsl_lexer::Interner::new();
-            let kwarg = mk_kwarg(&mut interner, key, value);
-            let call = mk_call(&mut interner, "Adam", vec![kwarg]);
-            let diags = resolve(&interner, &[TrainSection::Optimizer(call)])
+            let val = mk_val(&mut arena);
+            let kwarg = mk_kwarg(&mut interner, key, val);
+            let call = mk_call(&mut arena, &mut interner, "Adam", vec![kwarg]);
+            let diags = resolve(&mut arena, &interner, vec![TrainSection::Optimizer(call)])
                 .expect_err("Adam must refuse the decay knobs");
             assert_eq!(diags.len(), 1, "{diags:?}");
             assert_eq!(diags[0].message, format!("Adam does not accept '{key}'"));
@@ -1353,20 +1409,25 @@ mod tests {
         }
 
         // The same knobs stay valid on AdamW.
+        let mut arena = AstArena::new();
         let mut interner = nsl_lexer::Interner::new();
+        let v_wd = make_wd(&mut arena);
+        let v_roles = make_roles(&mut arena);
         let args = vec![
-            mk_kwarg(&mut interner, "weight_decay", wd()),
-            mk_kwarg(&mut interner, "no_decay", roles()),
+            mk_kwarg(&mut interner, "weight_decay", v_wd),
+            mk_kwarg(&mut interner, "no_decay", v_roles),
         ];
-        let call = mk_call(&mut interner, "AdamW", args);
-        let cfg = resolve(&interner, &[TrainSection::Optimizer(call)]).expect("AdamW keeps decay");
+        let call = mk_call(&mut arena, &mut interner, "AdamW", args);
+        let cfg = resolve(&mut arena, &interner, vec![TrainSection::Optimizer(call)]).expect("AdamW keeps decay");
         assert!((cfg.optimizer.weight_decay - 0.01).abs() < 1e-12);
 
         // Plain Adam resolves, with no decay reaching either lowering path.
+        let mut arena = AstArena::new();
         let mut interner = nsl_lexer::Interner::new();
-        let lr = mk_kwarg(&mut interner, "lr", mk_expr(ExprKind::FloatLiteral(0.001)));
-        let call = mk_call(&mut interner, "Adam", vec![lr]);
-        let cfg = resolve(&interner, &[TrainSection::Optimizer(call)]).expect("plain Adam");
+        let v_lr = mk_expr(&mut arena, ExprKind::FloatLiteral(0.001));
+        let lr = mk_kwarg(&mut interner, "lr", v_lr);
+        let call = mk_call(&mut arena, &mut interner, "Adam", vec![lr]);
+        let cfg = resolve(&mut arena, &interner, vec![TrainSection::Optimizer(call)]).expect("plain Adam");
         assert_eq!(cfg.optimizer.kind, OptimizerKind::Adam);
         assert_eq!(cfg.optimizer.weight_decay, 0.0);
     }
@@ -1376,18 +1437,21 @@ mod tests {
     /// some.
     #[test]
     fn bare_muon_gets_spec_defaults() {
+        let mut arena = AstArena::new();
         let mut interner = nsl_lexer::Interner::new();
-        let call = mk_call(&mut interner, "Muon", vec![]);
-        let cfg = resolve(&interner, &[TrainSection::Optimizer(call)]).expect("valid");
+        let call = mk_call(&mut arena, &mut interner, "Muon", vec![]);
+        let cfg = resolve(&mut arena, &interner, vec![TrainSection::Optimizer(call)]).expect("valid");
         assert_eq!(cfg.optimizer.kind, OptimizerKind::Muon);
         assert!((cfg.optimizer.lr - 0.02).abs() < 1e-12, "lr = {}", cfg.optimizer.lr);
         assert!((cfg.optimizer.momentum - 0.95).abs() < 1e-12);
         assert!(cfg.optimizer.nesterov);
         // A written knob is kept.
+        let mut arena = AstArena::new();
         let mut interner = nsl_lexer::Interner::new();
-        let lr = mk_kwarg(&mut interner, "lr", mk_expr(ExprKind::FloatLiteral(0.005)));
-        let call = mk_call(&mut interner, "Muon", vec![lr]);
-        let cfg = resolve(&interner, &[TrainSection::Optimizer(call)]).expect("valid");
+        let v_lr = mk_expr(&mut arena, ExprKind::FloatLiteral(0.005));
+        let lr = mk_kwarg(&mut interner, "lr", v_lr);
+        let call = mk_call(&mut arena, &mut interner, "Muon", vec![lr]);
+        let cfg = resolve(&mut arena, &interner, vec![TrainSection::Optimizer(call)]).expect("valid");
         assert!((cfg.optimizer.lr - 0.005).abs() < 1e-12);
         assert!((cfg.optimizer.momentum - 0.95).abs() < 1e-12, "unset knob keeps its default");
     }
@@ -1399,19 +1463,21 @@ mod tests {
     /// diagnostic is pushed) so the value is observable.
     #[test]
     fn an_invalid_value_leaves_the_default() {
+        let mut arena = AstArena::new();
         let mut interner = nsl_lexer::Interner::new();
-        let momentum = mk_kwarg(
-            &mut interner,
-            "momentum",
-            mk_expr(ExprKind::UnaryOp {
+        let one = mk_expr(&mut arena, ExprKind::FloatLiteral(1.0));
+        let neg_one = mk_expr(
+            &mut arena,
+            ExprKind::UnaryOp {
                 op: nsl_ast::operator::UnaryOp::Neg,
-                operand: Box::new(mk_expr(ExprKind::FloatLiteral(1.0))),
-            }),
+                operand: one,
+            },
         );
-        let call = mk_call(&mut interner, "Muon", vec![momentum]);
+        let momentum = mk_kwarg(&mut interner, "momentum", neg_one);
+        let call = mk_call(&mut arena, &mut interner, "Muon", vec![momentum]);
         let mut diags = Vec::new();
         let resolve_sym = |sym: Symbol| interner.resolve(sym.0).unwrap_or("<unknown>").to_string();
-        let resolved = resolve_optimizer_expr(&call, &resolve_sym, &mut diags)
+        let resolved = resolve_optimizer_expr(&arena, call, &resolve_sym, &mut diags)
             .expect("resolve_optimizer_expr always returns Some past the name-parse stage");
         assert!(
             !diags.is_empty(),
@@ -1436,9 +1502,10 @@ mod tests {
             ("SOAP",  1e-3, 0.0,  false, 0.95, 0.95,  1e-8, 0.0),
         ];
         for (name, lr, momentum, nesterov, beta1, beta2, eps, weight_decay) in table {
+            let mut arena = AstArena::new();
             let mut interner = nsl_lexer::Interner::new();
-            let call = mk_call(&mut interner, name, vec![]);
-            let o = resolve(&interner, &[TrainSection::Optimizer(call)])
+            let call = mk_call(&mut arena, &mut interner, name, vec![]);
+            let o = resolve(&mut arena, &interner, vec![TrainSection::Optimizer(call)])
                 .expect("a bare constructor is valid")
                 .optimizer;
             assert_eq!(
@@ -1468,10 +1535,12 @@ mod tests {
             ("SOAP", "beta2", 0.999),
             ("Muon", "momentum", 0.0),
         ] {
+            let mut arena = AstArena::new();
             let mut interner = nsl_lexer::Interner::new();
-            let kwarg = mk_kwarg(&mut interner, key, mk_expr(ExprKind::FloatLiteral(value)));
-            let call = mk_call(&mut interner, name, vec![kwarg]);
-            let o = resolve(&interner, &[TrainSection::Optimizer(call)])
+            let val = mk_expr(&mut arena, ExprKind::FloatLiteral(value));
+            let kwarg = mk_kwarg(&mut interner, key, val);
+            let call = mk_call(&mut arena, &mut interner, name, vec![kwarg]);
+            let o = resolve(&mut arena, &interner, vec![TrainSection::Optimizer(call)])
                 .expect("valid")
                 .optimizer;
             let got = match key {
@@ -1491,21 +1560,26 @@ mod tests {
     /// default lr=0.02.
     #[test]
     fn muon_adamw_lr_requires_positive_lr() {
+        let mut arena = AstArena::new();
         let mut interner = nsl_lexer::Interner::new();
-        let lr = mk_kwarg(&mut interner, "lr", mk_expr(ExprKind::FloatLiteral(0.0)));
-        let awl = mk_kwarg(&mut interner, "adamw_lr", mk_expr(ExprKind::FloatLiteral(0.001)));
-        let call = mk_call(&mut interner, "Muon", vec![lr, awl]);
-        let errs = resolve(&interner, &[TrainSection::Optimizer(call)]).unwrap_err();
+        let v_lr = mk_expr(&mut arena, ExprKind::FloatLiteral(0.0));
+        let v_awl = mk_expr(&mut arena, ExprKind::FloatLiteral(0.001));
+        let lr = mk_kwarg(&mut interner, "lr", v_lr);
+        let awl = mk_kwarg(&mut interner, "adamw_lr", v_awl);
+        let call = mk_call(&mut arena, &mut interner, "Muon", vec![lr, awl]);
+        let errs = resolve(&mut arena, &interner, vec![TrainSection::Optimizer(call)]).unwrap_err();
         assert!(
             errs.iter().any(|d| d.message.contains("Muon adamw_lr requires a positive lr")),
             "got {:?}",
             errs.iter().map(|d| &d.message).collect::<Vec<_>>()
         );
 
+        let mut arena = AstArena::new();
         let mut interner = nsl_lexer::Interner::new();
-        let awl = mk_kwarg(&mut interner, "adamw_lr", mk_expr(ExprKind::FloatLiteral(0.001)));
-        let call = mk_call(&mut interner, "Muon", vec![awl]);
-        let cfg = resolve(&interner, &[TrainSection::Optimizer(call)])
+        let v_awl = mk_expr(&mut arena, ExprKind::FloatLiteral(0.001));
+        let awl = mk_kwarg(&mut interner, "adamw_lr", v_awl);
+        let call = mk_call(&mut arena, &mut interner, "Muon", vec![awl]);
+        let cfg = resolve(&mut arena, &interner, vec![TrainSection::Optimizer(call)])
             .expect("adamw_lr with omitted lr is legal (lr defaults to 0.02)");
         assert_eq!(cfg.optimizer.adamw_lr, Some(0.001));
     }
@@ -1514,10 +1588,12 @@ mod tests {
     /// weights with a zero lr on purpose.
     #[test]
     fn zero_lr_is_legal() {
+        let mut arena = AstArena::new();
         let mut interner = nsl_lexer::Interner::new();
-        let lr = mk_kwarg(&mut interner, "lr", mk_expr(ExprKind::FloatLiteral(0.0)));
-        let call = mk_call(&mut interner, "SGD", vec![lr]);
-        let cfg = resolve(&interner, &[TrainSection::Optimizer(call)]).expect("valid");
+        let v_lr = mk_expr(&mut arena, ExprKind::FloatLiteral(0.0));
+        let lr = mk_kwarg(&mut interner, "lr", v_lr);
+        let call = mk_call(&mut arena, &mut interner, "SGD", vec![lr]);
+        let cfg = resolve(&mut arena, &interner, vec![TrainSection::Optimizer(call)]).expect("valid");
         assert_eq!(cfg.optimizer.lr, 0.0);
     }
 
@@ -1526,13 +1602,16 @@ mod tests {
     /// from the optimizer lr.
     #[test]
     fn scheduler_defaults_match_the_pre_contract_lowering() {
+        let mut arena = AstArena::new();
         let mut interner = nsl_lexer::Interner::new();
-        let lr = mk_kwarg(&mut interner, "lr", mk_expr(ExprKind::FloatLiteral(0.002)));
-        let opt = mk_call(&mut interner, "AdamW", vec![lr]);
-        let sched = mk_call(&mut interner, "warmup_cosine", vec![]);
+        let v_lr = mk_expr(&mut arena, ExprKind::FloatLiteral(0.002));
+        let lr = mk_kwarg(&mut interner, "lr", v_lr);
+        let opt = mk_call(&mut arena, &mut interner, "AdamW", vec![lr]);
+        let sched = mk_call(&mut arena, &mut interner, "warmup_cosine", vec![]);
         let cfg = resolve(
+            &mut arena,
             &interner,
-            &[TrainSection::Optimizer(opt), TrainSection::Scheduler(sched)],
+            vec![TrainSection::Optimizer(opt), TrainSection::Scheduler(sched)],
         )
         .expect("valid");
         assert_eq!(
@@ -1544,13 +1623,16 @@ mod tests {
             })
         );
 
+        let mut arena = AstArena::new();
         let mut interner = nsl_lexer::Interner::new();
-        let lr = mk_kwarg(&mut interner, "lr", mk_expr(ExprKind::FloatLiteral(0.002)));
-        let opt = mk_call(&mut interner, "AdamW", vec![lr]);
-        let sched = mk_call(&mut interner, "one_cycle", vec![]);
+        let v_lr = mk_expr(&mut arena, ExprKind::FloatLiteral(0.002));
+        let lr = mk_kwarg(&mut interner, "lr", v_lr);
+        let opt = mk_call(&mut arena, &mut interner, "AdamW", vec![lr]);
+        let sched = mk_call(&mut arena, &mut interner, "one_cycle", vec![]);
         let cfg = resolve(
+            &mut arena,
             &interner,
-            &[TrainSection::Optimizer(opt), TrainSection::Scheduler(sched)],
+            vec![TrainSection::Optimizer(opt), TrainSection::Scheduler(sched)],
         )
         .expect("valid");
         let Some(ResolvedScheduler::OneCycle { max_lr, total_steps, pct_start }) = cfg.scheduler
@@ -1563,12 +1645,14 @@ mod tests {
 
         // ... including when that lr is the optimizer's default.
         for (name, expected) in [("AdamW", 1e-2), ("Lion", 1e-3), ("SGD", 0.1)] {
+            let mut arena = AstArena::new();
             let mut interner = nsl_lexer::Interner::new();
-            let opt = mk_call(&mut interner, name, vec![]);
-            let sched = mk_call(&mut interner, "one_cycle", vec![]);
+            let opt = mk_call(&mut arena, &mut interner, name, vec![]);
+            let sched = mk_call(&mut arena, &mut interner, "one_cycle", vec![]);
             let cfg = resolve(
+                &mut arena,
                 &interner,
-                &[TrainSection::Optimizer(opt), TrainSection::Scheduler(sched)],
+                vec![TrainSection::Optimizer(opt), TrainSection::Scheduler(sched)],
             )
             .expect("valid");
             let Some(ResolvedScheduler::OneCycle { max_lr, .. }) = cfg.scheduler else {
@@ -1583,13 +1667,16 @@ mod tests {
     /// all-zero LR curve.
     #[test]
     fn one_cycle_with_zero_lr_refuses_the_derived_default() {
+        let mut arena = AstArena::new();
         let mut interner = nsl_lexer::Interner::new();
-        let lr = mk_kwarg(&mut interner, "lr", mk_expr(ExprKind::FloatLiteral(0.0)));
-        let opt = mk_call(&mut interner, "AdamW", vec![lr]);
-        let sched = mk_call(&mut interner, "one_cycle", vec![]);
+        let v_lr = mk_expr(&mut arena, ExprKind::FloatLiteral(0.0));
+        let lr = mk_kwarg(&mut interner, "lr", v_lr);
+        let opt = mk_call(&mut arena, &mut interner, "AdamW", vec![lr]);
+        let sched = mk_call(&mut arena, &mut interner, "one_cycle", vec![]);
         let errs = resolve(
+            &mut arena,
             &interner,
-            &[TrainSection::Optimizer(opt), TrainSection::Scheduler(sched)],
+            vec![TrainSection::Optimizer(opt), TrainSection::Scheduler(sched)],
         )
         .unwrap_err();
         assert!(
@@ -1603,17 +1690,22 @@ mod tests {
     /// every committed scheduler call passes int steps.
     #[test]
     fn int_literals_coerce_for_numeric_kwargs() {
+        let mut arena = AstArena::new();
         let mut interner = nsl_lexer::Interner::new();
-        let lr = mk_kwarg(&mut interner, "lr", mk_expr(ExprKind::FloatLiteral(0.001)));
-        let opt = mk_call(&mut interner, "AdamW", vec![lr]);
-        let ws = mk_kwarg(&mut interner, "warmup_steps", mk_expr(ExprKind::IntLiteral(20)));
-        let ts = mk_kwarg(&mut interner, "total_steps", mk_expr(ExprKind::IntLiteral(12)));
-        let sched = mk_call(&mut interner, "warmup_cosine", vec![ws, ts]);
+        let v_lr = mk_expr(&mut arena, ExprKind::FloatLiteral(0.001));
+        let lr = mk_kwarg(&mut interner, "lr", v_lr);
+        let opt = mk_call(&mut arena, &mut interner, "AdamW", vec![lr]);
+        let v_ws = mk_expr(&mut arena, ExprKind::IntLiteral(20));
+        let v_ts = mk_expr(&mut arena, ExprKind::IntLiteral(12));
+        let ws = mk_kwarg(&mut interner, "warmup_steps", v_ws);
+        let ts = mk_kwarg(&mut interner, "total_steps", v_ts);
+        let sched = mk_call(&mut arena, &mut interner, "warmup_cosine", vec![ws, ts]);
         // warmup_steps > total_steps is deliberately legal (the coder-rl
         // 12-step repro fixtures train entirely inside the warmup ramp).
         let cfg = resolve(
+            &mut arena,
             &interner,
-            &[TrainSection::Optimizer(opt), TrainSection::Scheduler(sched)],
+            vec![TrainSection::Optimizer(opt), TrainSection::Scheduler(sched)],
         )
         .expect("int kwargs must coerce");
         assert_eq!(
@@ -1632,10 +1724,12 @@ mod tests {
     /// and trained with momentum 0.0. It now resolves to 1.0.
     #[test]
     fn optimizer_int_literals_coerce_instead_of_silently_dropping() {
+        let mut arena = AstArena::new();
         let mut interner = nsl_lexer::Interner::new();
-        let m = mk_kwarg(&mut interner, "momentum", mk_expr(ExprKind::IntLiteral(1)));
-        let call = mk_call(&mut interner, "SGD", vec![m]);
-        let cfg = resolve(&interner, &[TrainSection::Optimizer(call)])
+        let v_m = mk_expr(&mut arena, ExprKind::IntLiteral(1));
+        let m = mk_kwarg(&mut interner, "momentum", v_m);
+        let call = mk_call(&mut arena, &mut interner, "SGD", vec![m]);
+        let cfg = resolve(&mut arena, &interner, vec![TrainSection::Optimizer(call)])
             .expect("int momentum must coerce");
         assert!(
             (cfg.optimizer.momentum - 1.0).abs() < 1e-12,
@@ -1648,14 +1742,12 @@ mod tests {
     /// finiteness rules, not stored.
     #[test]
     fn infinite_values_are_refused() {
+        let mut arena = AstArena::new();
         let mut interner = nsl_lexer::Interner::new();
-        let lr = mk_kwarg(
-            &mut interner,
-            "lr",
-            mk_expr(ExprKind::FloatLiteral(f64::INFINITY)),
-        );
-        let call = mk_call(&mut interner, "AdamW", vec![lr]);
-        let errs = resolve(&interner, &[TrainSection::Optimizer(call)]).unwrap_err();
+        let v_lr = mk_expr(&mut arena, ExprKind::FloatLiteral(f64::INFINITY));
+        let lr = mk_kwarg(&mut interner, "lr", v_lr);
+        let call = mk_call(&mut arena, &mut interner, "AdamW", vec![lr]);
+        let errs = resolve(&mut arena, &interner, vec![TrainSection::Optimizer(call)]).unwrap_err();
         assert!(
             errs.iter().any(|d| d.message.contains("optimizer 'lr' must be")),
             "got {:?}",
@@ -1665,13 +1757,16 @@ mod tests {
 
     #[test]
     fn warmup_stable_decay_resolves_defaults_and_explicit_kwargs() {
+        let mut arena = AstArena::new();
         let mut interner = nsl_lexer::Interner::new();
-        let lr = mk_kwarg(&mut interner, "lr", mk_expr(ExprKind::FloatLiteral(3e-4)));
-        let opt = mk_call(&mut interner, "AdamW", vec![lr]);
-        let sched = mk_call(&mut interner, "warmup_stable_decay", vec![]);
+        let v_lr = mk_expr(&mut arena, ExprKind::FloatLiteral(3e-4));
+        let lr = mk_kwarg(&mut interner, "lr", v_lr);
+        let opt = mk_call(&mut arena, &mut interner, "AdamW", vec![lr]);
+        let sched = mk_call(&mut arena, &mut interner, "warmup_stable_decay", vec![]);
         let cfg = resolve(
+            &mut arena,
             &interner,
-            &[TrainSection::Optimizer(opt), TrainSection::Scheduler(sched)],
+            vec![TrainSection::Optimizer(opt), TrainSection::Scheduler(sched)],
         )
         .expect("defaults must resolve");
         assert_eq!(
@@ -1684,16 +1779,24 @@ mod tests {
             })
         );
 
-        let lr2 = mk_kwarg(&mut interner, "lr", mk_expr(ExprKind::FloatLiteral(3e-4)));
-        let opt2 = mk_call(&mut interner, "AdamW", vec![lr2]);
-        let ws = mk_kwarg(&mut interner, "warmup_steps", mk_expr(ExprKind::IntLiteral(50)));
-        let ts = mk_kwarg(&mut interner, "total_steps", mk_expr(ExprKind::IntLiteral(500)));
-        let ds = mk_kwarg(&mut interner, "decay_steps", mk_expr(ExprKind::IntLiteral(100)));
-        let ml = mk_kwarg(&mut interner, "min_lr", mk_expr(ExprKind::FloatLiteral(0.0)));
-        let sched2 = mk_call(&mut interner, "WarmupStableDecay", vec![ws, ts, ds, ml]);
+        let mut arena = AstArena::new();
+        let mut interner = nsl_lexer::Interner::new();
+        let v_lr2 = mk_expr(&mut arena, ExprKind::FloatLiteral(3e-4));
+        let lr2 = mk_kwarg(&mut interner, "lr", v_lr2);
+        let opt2 = mk_call(&mut arena, &mut interner, "AdamW", vec![lr2]);
+        let v_ws = mk_expr(&mut arena, ExprKind::IntLiteral(50));
+        let v_ts = mk_expr(&mut arena, ExprKind::IntLiteral(500));
+        let v_ds = mk_expr(&mut arena, ExprKind::IntLiteral(100));
+        let v_ml = mk_expr(&mut arena, ExprKind::FloatLiteral(0.0));
+        let ws = mk_kwarg(&mut interner, "warmup_steps", v_ws);
+        let ts = mk_kwarg(&mut interner, "total_steps", v_ts);
+        let ds = mk_kwarg(&mut interner, "decay_steps", v_ds);
+        let ml = mk_kwarg(&mut interner, "min_lr", v_ml);
+        let sched2 = mk_call(&mut arena, &mut interner, "WarmupStableDecay", vec![ws, ts, ds, ml]);
         let cfg2 = resolve(
+            &mut arena,
             &interner,
-            &[TrainSection::Optimizer(opt2), TrainSection::Scheduler(sched2)],
+            vec![TrainSection::Optimizer(opt2), TrainSection::Scheduler(sched2)],
         )
         .expect("explicit WSD kwargs must resolve");
         assert_eq!(
@@ -1709,16 +1812,22 @@ mod tests {
 
     #[test]
     fn warmup_stable_decay_refuses_warmup_plus_decay_exceeding_total() {
+        let mut arena = AstArena::new();
         let mut interner = nsl_lexer::Interner::new();
-        let lr = mk_kwarg(&mut interner, "lr", mk_expr(ExprKind::FloatLiteral(3e-4)));
-        let opt = mk_call(&mut interner, "AdamW", vec![lr]);
-        let ws = mk_kwarg(&mut interner, "warmup_steps", mk_expr(ExprKind::IntLiteral(300)));
-        let ts = mk_kwarg(&mut interner, "total_steps", mk_expr(ExprKind::IntLiteral(500)));
-        let ds = mk_kwarg(&mut interner, "decay_steps", mk_expr(ExprKind::IntLiteral(250)));
-        let sched = mk_call(&mut interner, "warmup_stable_decay", vec![ws, ts, ds]);
+        let v_lr = mk_expr(&mut arena, ExprKind::FloatLiteral(3e-4));
+        let lr = mk_kwarg(&mut interner, "lr", v_lr);
+        let opt = mk_call(&mut arena, &mut interner, "AdamW", vec![lr]);
+        let v_ws = mk_expr(&mut arena, ExprKind::IntLiteral(300));
+        let v_ts = mk_expr(&mut arena, ExprKind::IntLiteral(500));
+        let v_ds = mk_expr(&mut arena, ExprKind::IntLiteral(250));
+        let ws = mk_kwarg(&mut interner, "warmup_steps", v_ws);
+        let ts = mk_kwarg(&mut interner, "total_steps", v_ts);
+        let ds = mk_kwarg(&mut interner, "decay_steps", v_ds);
+        let sched = mk_call(&mut arena, &mut interner, "warmup_stable_decay", vec![ws, ts, ds]);
         let errs = resolve(
+            &mut arena,
             &interner,
-            &[TrainSection::Optimizer(opt), TrainSection::Scheduler(sched)],
+            vec![TrainSection::Optimizer(opt), TrainSection::Scheduler(sched)],
         )
         .unwrap_err();
         assert!(

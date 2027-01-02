@@ -29,10 +29,10 @@
 
 use nsl_ast::block::TrainBlock;
 use nsl_ast::expr::ExprKind;
-use nsl_ast::Symbol;
+use nsl_ast::{AstArena, ExprId, Symbol};
 use nsl_errors::Diagnostic;
 
-const EXPECTED_KEYS_LABEL: &str = "expected model=, epochs=, grad_accumulation=, \
+const EXPECTED_KEYS_LABEL: &str = "expected model=, optimizer=, epochs=, grad_accumulation=, \
      grad_clip=, checkpoint_save=, checkpoint_every=, checkpoint_load=, schedule_unit=, \
      precision=, param_dtype=, or gemm_dtype=";
 
@@ -210,6 +210,8 @@ pub struct ResolvedTrainConfig {
     pub schedule_unit: Option<ScheduleUnit>,
     /// `Some` when `precision=` was written; `None` is f32 storage.
     pub precision: Option<Precision>,
+    /// `Some` when `optimizer=` was passed in the `train(...)` header.
+    pub optimizer: Option<ExprId>,
     /// `Some` when `param_dtype=` was written; `None` is f32 parameters.
     pub param_dtype: Option<ParamDtype>,
     /// `Some` when `gemm_dtype=` was written; `None` is bf16 operands under
@@ -233,15 +235,15 @@ pub enum TrainConfigPurpose {
 /// literal" reads as nonsense. (Parenthesized literals were refused by the
 /// old codegen match too; transparency here is an improvement, not a
 /// compatibility need.)
-pub(crate) fn fold_int_literal(kind: &ExprKind) -> Option<i64> {
-    match kind {
-        ExprKind::IntLiteral(n) => Some(*n),
-        ExprKind::Paren(inner) => fold_int_literal(&inner.kind),
+pub(crate) fn fold_int_literal(arena: &AstArena, expr: ExprId) -> Option<i64> {
+    match *arena.expr_kind(expr) {
+        ExprKind::IntLiteral(n) => Some(n),
+        ExprKind::Paren(inner) => fold_int_literal(arena, inner),
         ExprKind::UnaryOp {
             op: nsl_ast::operator::UnaryOp::Neg,
             operand,
-        } => match &operand.kind {
-            ExprKind::IntLiteral(n) => Some(-*n),
+        } => match *arena.expr_kind(operand) {
+            ExprKind::IntLiteral(n) => Some(-n),
             _ => None,
         },
         _ => None,
@@ -249,17 +251,17 @@ pub(crate) fn fold_int_literal(kind: &ExprKind) -> Option<i64> {
 }
 
 /// Same folding for a numeric (float-or-int) literal.
-pub(crate) fn fold_numeric_literal(kind: &ExprKind) -> Option<f64> {
-    match kind {
-        ExprKind::FloatLiteral(f) => Some(*f),
-        ExprKind::IntLiteral(n) => Some(*n as f64),
-        ExprKind::Paren(inner) => fold_numeric_literal(&inner.kind),
+pub(crate) fn fold_numeric_literal(arena: &AstArena, expr: ExprId) -> Option<f64> {
+    match *arena.expr_kind(expr) {
+        ExprKind::FloatLiteral(f) => Some(f),
+        ExprKind::IntLiteral(n) => Some(n as f64),
+        ExprKind::Paren(inner) => fold_numeric_literal(arena, inner),
         ExprKind::UnaryOp {
             op: nsl_ast::operator::UnaryOp::Neg,
             operand,
-        } => match &operand.kind {
-            ExprKind::FloatLiteral(f) => Some(-*f),
-            ExprKind::IntLiteral(n) => Some(-(*n as f64)),
+        } => match *arena.expr_kind(operand) {
+            ExprKind::FloatLiteral(f) => Some(-f),
+            ExprKind::IntLiteral(n) => Some(-(n as f64)),
             _ => None,
         },
         _ => None,
@@ -270,6 +272,7 @@ pub(crate) fn fold_numeric_literal(kind: &ExprKind) -> Option<f64> {
 /// and produce the typed config. All violations are collected (not
 /// first-error-wins) so one `nsl check` shows every problem in the header.
 pub fn resolve_train_config(
+    arena: &AstArena,
     train: &TrainBlock,
     resolve_sym: &dyn Fn(Symbol) -> String,
     purpose: TrainConfigPurpose,
@@ -286,6 +289,7 @@ pub fn resolve_train_config(
     let mut checkpoint_load: Option<String> = None;
     let mut schedule_unit: Option<ScheduleUnit> = None;
     let mut precision: Option<Precision> = None;
+    let mut optimizer: Option<ExprId> = None;
     let mut param_dtype: Option<ParamDtype> = None;
     let mut gemm_dtype: Option<GemmDtype> = None;
 
@@ -295,7 +299,7 @@ pub fn resolve_train_config(
     let mut save_span = None;
     let mut every_span = None;
 
-    for arg in &train.config {
+    for arg in arena.args(train.config) {
         let Some(name_sym) = arg.name else {
             // The old parsers guarded `if let Some(name) = arg.name` and
             // silently skipped positional args — `train(m, 5):` compiled
@@ -319,14 +323,14 @@ pub fn resolve_train_config(
         }
 
         match name.as_str() {
-            "model" => match &arg.value.kind {
-                ExprKind::Ident(sym) => model = Some(*sym),
+            "model" => match *arena.expr_kind(arg.value) {
+                ExprKind::Ident(sym) => model = Some(sym),
                 _ => diags.push(
                     Diagnostic::error("train 'model' arg must be an identifier")
                         .with_label(arg.span, "expected a model variable, e.g. model=m"),
                 ),
             },
-            "epochs" => match fold_int_literal(&arg.value.kind) {
+            "epochs" => match fold_int_literal(arena, arg.value) {
                 Some(n) if n >= 1 => epochs = n,
                 Some(n) => diags.push(
                     Diagnostic::error(format!(
@@ -342,7 +346,7 @@ pub fn resolve_train_config(
             },
             "grad_accumulation" => {
                 grad_accumulation_explicit = true;
-                match fold_int_literal(&arg.value.kind) {
+                match fold_int_literal(arena, arg.value) {
                     Some(n) if n >= 1 => grad_accumulation = n,
                     _ => diags.push(
                         // The old behavior silently clamped non-literals to 1
@@ -358,7 +362,7 @@ pub fn resolve_train_config(
                 }
             }
             "grad_clip" => {
-                let lit = fold_numeric_literal(&arg.value.kind);
+                let lit = fold_numeric_literal(arena, arg.value);
                 match lit {
                     // Finite and strictly below the f64::MAX sentinel codegen
                     // uses for "no clipping" — an inf/MAX threshold would be
@@ -387,9 +391,9 @@ pub fn resolve_train_config(
                     ),
                 }
             }
-            "checkpoint_save" => match &arg.value.kind {
-                ExprKind::StringLiteral(s) if !s.is_empty() => {
-                    checkpoint_save = Some(s.clone());
+            "checkpoint_save" => match *arena.expr_kind(arg.value) {
+                ExprKind::StringLiteral(s) if !arena.str(s).is_empty() => {
+                    checkpoint_save = Some(arena.str(s).to_owned());
                     save_span = Some(arg.span);
                 }
                 _ => diags.push(
@@ -400,7 +404,7 @@ pub fn resolve_train_config(
                     .with_label(arg.span, "expected a string literal path"),
                 ),
             },
-            "checkpoint_every" => match fold_int_literal(&arg.value.kind) {
+            "checkpoint_every" => match fold_int_literal(arena, arg.value) {
                 Some(n) if n >= 1 => {
                     checkpoint_every = n;
                     every_span = Some(arg.span);
@@ -413,9 +417,9 @@ pub fn resolve_train_config(
                     .with_label(arg.span, "expected an integer literal >= 1"),
                 ),
             },
-            "checkpoint_load" => match &arg.value.kind {
-                ExprKind::StringLiteral(s) if !s.is_empty() => {
-                    checkpoint_load = Some(s.clone());
+            "checkpoint_load" => match *arena.expr_kind(arg.value) {
+                ExprKind::StringLiteral(s) if !arena.str(s).is_empty() => {
+                    checkpoint_load = Some(arena.str(s).to_owned());
                 }
                 _ => diags.push(
                     Diagnostic::error(
@@ -425,11 +429,11 @@ pub fn resolve_train_config(
                     .with_label(arg.span, "expected a string literal path"),
                 ),
             },
-            "schedule_unit" => match &arg.value.kind {
-                ExprKind::StringLiteral(s) if s == "micro_batch" => {
+            "schedule_unit" => match *arena.expr_kind(arg.value) {
+                ExprKind::StringLiteral(s) if arena.str(s) == "micro_batch" => {
                     schedule_unit = Some(ScheduleUnit::MicroBatch);
                 }
-                ExprKind::StringLiteral(s) if s == "optimizer_step" => {
+                ExprKind::StringLiteral(s) if arena.str(s) == "optimizer_step" => {
                     schedule_unit = Some(ScheduleUnit::OptimizerStep);
                 }
                 _ => diags.push(
@@ -441,23 +445,28 @@ pub fn resolve_train_config(
                     .with_label(arg.span, "expected \"micro_batch\" or \"optimizer_step\""),
                 ),
             },
-            "precision" => match &arg.value.kind {
-                ExprKind::StringLiteral(s) if s == "f32" => precision = Some(Precision::F32),
-                ExprKind::StringLiteral(s) if s == "bf16" => precision = Some(Precision::Bf16),
+            "precision" => match *arena.expr_kind(arg.value) {
+                ExprKind::StringLiteral(s) if arena.str(s) == "f32" => precision = Some(Precision::F32),
+                ExprKind::StringLiteral(s) if arena.str(s) == "bf16" => precision = Some(Precision::Bf16),
+                ExprKind::Ident(sym) if resolve_sym(sym) == "f32" => precision = Some(Precision::F32),
+                ExprKind::Ident(sym) if resolve_sym(sym) == "bf16" => precision = Some(Precision::Bf16),
                 _ => diags.push(
                     Diagnostic::error(
-                        "train 'precision' must be \"f32\" or \"bf16\" (a string literal): how \
+                        "train 'precision' must be `f32` or `bf16` (or \"f32\" / \"bf16\"): how \
                          the train step stores its activations",
                     )
-                    .with_label(arg.span, "expected \"f32\" or \"bf16\""),
+                    .with_label(arg.span, "expected `f32` or `bf16`"),
                 ),
             },
-            "param_dtype" => match &arg.value.kind {
-                ExprKind::StringLiteral(s) if s == "f32" => param_dtype = Some(ParamDtype::F32),
-                ExprKind::StringLiteral(s) if s == "bf16-split" => param_dtype = Some(ParamDtype::Bf16Split),
-                ExprKind::StringLiteral(s) if s == "bf16-sr" => param_dtype = Some(ParamDtype::Bf16Sr),
-                ExprKind::StringLiteral(s) if s == "bf16-master" => param_dtype = Some(ParamDtype::Bf16Master),
-                ExprKind::StringLiteral(s) if s == "bf16-master-tz" => param_dtype = Some(ParamDtype::Bf16MasterTz),
+            "optimizer" => {
+                optimizer = Some(arg.value);
+            }
+            "param_dtype" => match *arena.expr_kind(arg.value) {
+                ExprKind::StringLiteral(s) if arena.str(s) == "f32" => param_dtype = Some(ParamDtype::F32),
+                ExprKind::StringLiteral(s) if arena.str(s) == "bf16-split" => param_dtype = Some(ParamDtype::Bf16Split),
+                ExprKind::StringLiteral(s) if arena.str(s) == "bf16-sr" => param_dtype = Some(ParamDtype::Bf16Sr),
+                ExprKind::StringLiteral(s) if arena.str(s) == "bf16-master" => param_dtype = Some(ParamDtype::Bf16Master),
+                ExprKind::StringLiteral(s) if arena.str(s) == "bf16-master-tz" => param_dtype = Some(ParamDtype::Bf16MasterTz),
                 _ => diags.push(
                     Diagnostic::error(
                         "train 'param_dtype' must be \"f32\", \"bf16-split\", or \"bf16-sr\" (a string literal): how the \
@@ -466,11 +475,11 @@ pub fn resolve_train_config(
                     .with_label(arg.span, "expected \"f32\", \"bf16-split\", or \"bf16-sr\""),
                 ),
             },
-            "gemm_dtype" => match &arg.value.kind {
-                ExprKind::StringLiteral(s) if s == "bf16" => gemm_dtype = Some(GemmDtype::Bf16),
-                ExprKind::StringLiteral(s) if s == "fp8" => gemm_dtype = Some(GemmDtype::Fp8),
-                ExprKind::StringLiteral(s) if s == "mxfp8" => gemm_dtype = Some(GemmDtype::Mxfp8),
-                ExprKind::StringLiteral(s) if s == "nvfp4" => gemm_dtype = Some(GemmDtype::Nvfp4),
+            "gemm_dtype" => match *arena.expr_kind(arg.value) {
+                ExprKind::StringLiteral(s) if arena.str(s) == "bf16" => gemm_dtype = Some(GemmDtype::Bf16),
+                ExprKind::StringLiteral(s) if arena.str(s) == "fp8" => gemm_dtype = Some(GemmDtype::Fp8),
+                ExprKind::StringLiteral(s) if arena.str(s) == "mxfp8" => gemm_dtype = Some(GemmDtype::Mxfp8),
+                ExprKind::StringLiteral(s) if arena.str(s) == "nvfp4" => gemm_dtype = Some(GemmDtype::Nvfp4),
                 _ => diags.push(
                     Diagnostic::error(
                         "train 'gemm_dtype' must be \"bf16\", \"fp8\", \"mxfp8\", or \"nvfp4\" (a string literal): \
@@ -536,6 +545,7 @@ pub fn resolve_train_config(
             checkpoint_load,
             schedule_unit,
             precision,
+            optimizer,
             param_dtype,
             gemm_dtype,
         })

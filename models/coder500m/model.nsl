@@ -26,10 +26,10 @@ const ROPE_THETA = 500000.0
 const DROPOUT = 0.0
 
 model NSLCoder:
-    embed: Tensor = randn([32768, 1024]) * full([1], 0.02)
-    rope: RotaryEmbedding = RotaryEmbedding(64, 4096, 500000.0)
-    blocks: [DecoderBlock; 32] = DecoderBlock(1024, 16, 4, 64, 3840, 0.0, 32)
-    norm: RMSNorm = RMSNorm(1024)
+    param embed: Tensor = randn([32768, 1024]) * full([1], 0.02)
+    param rope: RotaryEmbedding = RotaryEmbedding(64, 4096, 500000.0)
+    param blocks: [DecoderBlock; 32] = DecoderBlock(1024, 16, 4, 64, 3840, 0.0, 32)
+    param norm: RMSNorm = RMSNorm(1024)
 
     fn forward(self, input_ids: Tensor) -> Tensor:
         let s = input_ids.shape

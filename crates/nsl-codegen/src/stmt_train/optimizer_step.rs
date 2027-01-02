@@ -40,6 +40,45 @@ pub(crate) struct OptimizerStepInputs<'a> {
 }
 
 impl Compiler<'_> {
+    /// Emit `m_partial += accum_scale * grad` for a single parameter
+    /// (shared by core FullBuffer accumulation and FASE Deferred accumulation).
+    pub(crate) fn fase_emit_accumulate(
+        &mut self,
+        builder: &mut FunctionBuilder,
+        m_partial_ptr: Value,
+        grad_ptr: Value,
+        accum_scale: f64,
+        wrap_offload: bool,
+    ) -> Result<(), crate::error::CodegenError> {
+        if wrap_offload {
+            let work_mp = self.compile_call_by_name(
+                builder,
+                "nsl_tensor_to_device_like",
+                &[m_partial_ptr, grad_ptr],
+            )?;
+            let scale_val = builder.ins().f64const(accum_scale);
+            self.compile_call_by_name(
+                builder,
+                "nsl_tensor_scalar_mul_add_inplace",
+                &[work_mp, grad_ptr, scale_val],
+            )?;
+            self.compile_call_by_name(builder, "nsl_tensor_copy_data", &[m_partial_ptr, work_mp])?;
+            self.compile_call_by_name(builder, "nsl_tensor_free", &[work_mp])?;
+            return Ok(());
+        }
+
+        let grad_migrated =
+            self.compile_call_by_name(builder, "nsl_grad_migrate_like", &[grad_ptr, m_partial_ptr])?;
+        let scale_val = builder.ins().f64const(accum_scale);
+        self.compile_call_by_name(
+            builder,
+            "nsl_tensor_scalar_mul_add_inplace",
+            &[m_partial_ptr, grad_migrated, scale_val],
+        )?;
+        self.compile_call_by_name(builder, "nsl_tensor_free", &[grad_migrated])?;
+        Ok(())
+    }
+
     /// Emit the optimizer step (see the module header).
     pub(crate) fn emit_optimizer_step(
         &mut self,
@@ -393,9 +432,29 @@ impl Compiler<'_> {
                     && !self.features.param_dtype_bf16sr
                     && num_state_buffers >= 2
                 {
-                    Self::match_adamw_program(&crate::fase_optimizer::emit_final_step(
-                        &fase_plan.recipe,
-                    ))
+                    #[cfg(feature = "experimental-fase")]
+                    {
+                        Self::match_adamw_program(&crate::fase_optimizer::emit_final_step(
+                            &fase_plan.recipe,
+                        ))
+                    }
+                    #[cfg(not(feature = "experimental-fase"))]
+                    {
+                        match fase_plan.recipe.optimizer {
+                            crate::fase::FaseOptimizer::AdamW
+                            | crate::fase::FaseOptimizer::Adam => {
+                                Some(crate::stmt_fase::FusedAdamwScalars {
+                                    wd: fase_plan.recipe.weight_decay,
+                                    beta1: fase_plan.recipe.beta1,
+                                    one_minus_beta1: fase_plan.recipe.one_minus_beta1,
+                                    beta2: fase_plan.recipe.beta2,
+                                    one_minus_beta2: fase_plan.recipe.one_minus_beta2,
+                                    eps: fase_plan.recipe.eps,
+                                })
+                            }
+                            _ => None,
+                        }
+                    }
                 } else {
                     None
                 };
@@ -429,6 +488,30 @@ impl Compiler<'_> {
                 }
 
                 if fase_plan.two_phase_clip {
+                    if plan.spec.precision_bf16
+                        && let Some(ref sc) = multi_scalars
+                        && !zero_monolithic
+                        && fase_hook_active
+                        && std::env::var("NSL_FASE_BATCH_SUMSQ").ok().as_deref() != Some("0")
+                    {
+                        let exempt_list_v = decay_exempt_list
+                            .unwrap_or_else(|| builder.ins().iconst(cl_types::I64, 0));
+                        let exempt_nr2_v = builder.ins().iconst(
+                            cl_types::I64,
+                            i64::from(no_decay_scope.exempt_non_rank2),
+                        );
+                        let max_norm_v = builder.ins().f64const(grad_clip);
+                        self.emit_clip_and_adamw_multi_launch(
+                            builder,
+                            (param_list, state_list_1, state_list_2, accum),
+                            sc,
+                            lr,
+                            (bc1_inv, bc2_inv),
+                            (exempt_list_v, exempt_nr2_v),
+                            max_norm_v,
+                            keep_mp,
+                        )?;
+                    } else {
                     // Phase A batching: ONE `nsl_fase_sum_sq_list` call (a
                     // single pipeline drain) instead of one synchronously
                     // read-back `nsl_tensor_sum_sq` per parameter — 74
@@ -680,6 +763,7 @@ impl Compiler<'_> {
                     builder.seal_block(pb_exit);
                     state.current_block = Some(pb_exit);
                     }
+                    }
                     // Offload P0.2: one drain per optimizer step (transfer-
                     // stream sync + deferred frees of the staged tensors).
                     // (Unreachable from the multi arm: its admission requires
@@ -698,7 +782,29 @@ impl Compiler<'_> {
                     // with table addressing, and it folds the shared tail's
                     // m_partial zero). Admission (`multi_scalars`) is hoisted
                     // above the clip fork and shared with the clip arm.
-                    if let Some(sc) = multi_scalars {
+                    if plan.spec.precision_bf16
+                        && let Some(ref sc) = multi_scalars
+                        && !zero_monolithic
+                        && fase_hook_active
+                    {
+                        let exempt_list_v = decay_exempt_list
+                            .unwrap_or_else(|| builder.ins().iconst(cl_types::I64, 0));
+                        let exempt_nr2_v = builder.ins().iconst(
+                            cl_types::I64,
+                            i64::from(no_decay_scope.exempt_non_rank2),
+                        );
+                        let max_norm_v = builder.ins().f64const(f64::MAX);
+                        self.emit_clip_and_adamw_multi_launch(
+                            builder,
+                            (param_list, state_list_1, state_list_2, accum),
+                            sc,
+                            lr,
+                            (bc1_inv, bc2_inv),
+                            (exempt_list_v, exempt_nr2_v),
+                            max_norm_v,
+                            keep_mp,
+                        )?;
+                    } else if let Some(sc) = multi_scalars {
                         // The recipe constants are materialized inside
                         // `emit_fused_multi_launch` now — emitting them here
                         // too would leave four dead Cranelift values and a
@@ -1518,5 +1624,307 @@ impl Compiler<'_> {
         builder.seal_block(join_block);
         state.current_block = Some(join_block);
         Ok(())
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    pub(crate) fn emit_stdlib_optim_call(
+        &mut self,
+        builder: &mut cranelift_frontend::FunctionBuilder,
+        optimizer_name: &str,
+        opt_fn: &str,
+        param_val: cranelift_codegen::ir::Value,
+        grad_val: cranelift_codegen::ir::Value,
+        s1: cranelift_codegen::ir::Value,
+        s2: cranelift_codegen::ir::Value,
+        lr: cranelift_codegen::ir::Value,
+        momentum_const: cranelift_codegen::ir::Value,
+        dampening_const: cranelift_codegen::ir::Value,
+        weight_decay_const: cranelift_codegen::ir::Value,
+        nesterov_const: cranelift_codegen::ir::Value,
+        beta1_const: cranelift_codegen::ir::Value,
+        beta2_const: cranelift_codegen::ir::Value,
+        eps_const: cranelift_codegen::ir::Value,
+        step_count_var: cranelift_frontend::Variable,
+        wrap_precision: bool,
+        t_override: Option<cranelift_codegen::ir::Value>,
+        wrap_offload: bool,
+        muon_extra: Option<(
+            cranelift_codegen::ir::Value,
+            cranelift_codegen::ir::Value,
+            cranelift_codegen::ir::Value,
+        )>,
+    ) -> Result<(), crate::error::CodegenError> {
+        use cranelift_codegen::ir::BlockArg;
+        let offload_combined = wrap_precision && wrap_offload;
+        let wrap_precision = wrap_precision && !offload_combined;
+        let orig_s1 = s1;
+        let orig_s2 = s2;
+        let wrap_s2 = wrap_precision && s1 != s2;
+        let (s1, s2) = if wrap_precision {
+            let f32_code = builder.ins().iconst(cl_types::I64, 1);
+            let ws1 = self.compile_call_by_name(builder, "nsl_tensor_cast", &[s1, f32_code])?;
+            let ws2 = if wrap_s2 {
+                self.compile_call_by_name(builder, "nsl_tensor_cast", &[s2, f32_code])?
+            } else {
+                ws1
+            };
+            (ws1, ws2)
+        } else {
+            (s1, s2)
+        };
+        let offload_only = wrap_offload && !offload_combined;
+        let offload_s2 = offload_only && orig_s1 != orig_s2;
+        let muon_resident_cond = if offload_only
+            && self.compile_options.muon.resident_momentum
+            && optimizer_name == "muon"
+        {
+            use cranelift_codegen::ir::condcodes::FloatCC;
+            let (flag_f, _, _) = muon_extra.ok_or_else(|| {
+                crate::error::CodegenError::new(
+                    "muon_extra is required for muon (resident-momentum envelope)",
+                )
+            })?;
+            let half = builder.ins().f64const(0.5);
+            let is_muon = builder.ins().fcmp(FloatCC::LessThan, flag_f, half);
+            Some(self.emit_muon_route_and_rank2(builder, is_muon, param_val)?)
+        } else {
+            None
+        };
+        let (s1, s2) = if offload_only {
+            if let Some(resident) = muon_resident_cond {
+                use cranelift_codegen::ir::InstBuilder as _;
+                let stage_b = builder.create_block();
+                let merge_b = builder.create_block();
+                builder.append_block_param(merge_b, cl_types::I64);
+                builder.append_block_param(merge_b, cl_types::I64);
+                builder.ins().brif(resident, merge_b, &[BlockArg::Value(s1), BlockArg::Value(s2)], stage_b, &[]);
+
+                builder.switch_to_block(stage_b);
+                builder.seal_block(stage_b);
+                let prof_in = builder.ins().iconst(cl_types::I64, 0);
+                self.compile_call_by_name(builder, "nsl_muon_prof_begin", &[prof_in])?;
+                let ws1 = self.compile_call_by_name(
+                    builder, "nsl_tensor_to_device_like", &[s1, param_val],
+                )?;
+                let ws2 = if offload_s2 {
+                    self.compile_call_by_name(
+                        builder, "nsl_tensor_to_device_like", &[s2, param_val],
+                    )?
+                } else {
+                    ws1
+                };
+                self.compile_call_by_name(builder, "nsl_muon_prof_end", &[prof_in])?;
+                builder.ins().jump(merge_b, &[BlockArg::Value(ws1), BlockArg::Value(ws2)]);
+
+                builder.switch_to_block(merge_b);
+                builder.seal_block(merge_b);
+                let ps = builder.block_params(merge_b);
+                (ps[0], ps[1])
+            } else {
+                let prof = if optimizer_name == "muon" {
+                    let prof_in = builder.ins().iconst(cl_types::I64, 0);
+                    self.compile_call_by_name(builder, "nsl_muon_prof_begin", &[prof_in])?;
+                    Some(prof_in)
+                } else {
+                    None
+                };
+                let ws1 = self.compile_call_by_name(
+                    builder, "nsl_tensor_to_device_like", &[s1, param_val],
+                )?;
+                let ws2 = if offload_s2 {
+                    self.compile_call_by_name(
+                        builder, "nsl_tensor_to_device_like", &[s2, param_val],
+                    )?
+                } else {
+                    ws1
+                };
+                if let Some(prof_in) = prof {
+                    self.compile_call_by_name(builder, "nsl_muon_prof_end", &[prof_in])?;
+                }
+                (ws1, ws2)
+            }
+        } else {
+            (s1, s2)
+        };
+        let combined_s2 = offload_combined && orig_s1 != orig_s2;
+        let (s1, s2) = if offload_combined {
+            let ws1 = self.compile_call_by_name(
+                builder, "nsl_tensor_cast_from_host", &[orig_s1, param_val],
+            )?;
+            let ws2 = if combined_s2 {
+                self.compile_call_by_name(
+                    builder, "nsl_tensor_cast_from_host", &[orig_s2, param_val],
+                )?
+            } else {
+                ws1
+            };
+            (ws1, ws2)
+        } else {
+            (s1, s2)
+        };
+        match optimizer_name {
+            "sgd" => {
+                self.compile_call_by_name(
+                    builder,
+                    opt_fn,
+                    &[
+                        param_val, grad_val, s1,
+                        lr, momentum_const, dampening_const, weight_decay_const, nesterov_const,
+                    ],
+                )?;
+            }
+            "adam" | "adamw" => {
+                let t_float = if let Some(t) = t_override {
+                    t
+                } else {
+                    let t_val = builder.use_var(step_count_var);
+                    let one = builder.ins().iconst(cl_types::I64, 1);
+                    let t_plus_one = builder.ins().iadd(t_val, one);
+                    builder.ins().fcvt_from_sint(cl_types::F64, t_plus_one)
+                };
+                self.compile_call_by_name(
+                    builder,
+                    opt_fn,
+                    &[
+                        param_val, grad_val, s1, s2,
+                        lr, beta1_const, beta2_const, eps_const, weight_decay_const, t_float,
+                    ],
+                )?;
+            }
+            "lion" => {
+                self.compile_call_by_name(
+                    builder,
+                    opt_fn,
+                    &[
+                        param_val, grad_val, s1,
+                        lr, beta1_const, beta2_const, weight_decay_const,
+                    ],
+                )?;
+            }
+            "muon" => {
+                let (route_flag, ns_steps, adamw_lr) = muon_extra.ok_or_else(|| {
+                    crate::error::CodegenError::new(
+                        "internal: muon optimizer call emitted without routing \
+                         flags (muon_extra) — this call site is not wired for \
+                         the mixed Muon/AdamW step",
+                    )
+                })?;
+                let t_float = if let Some(t) = t_override {
+                    t
+                } else {
+                    let t_val = builder.use_var(step_count_var);
+                    let one = builder.ins().iconst(cl_types::I64, 1);
+                    let t_plus_one = builder.ins().iadd(t_val, one);
+                    builder.ins().fcvt_from_sint(cl_types::F64, t_plus_one)
+                };
+                self.compile_call_by_name(
+                    builder,
+                    opt_fn,
+                    &[
+                        param_val, grad_val, s1, s2, route_flag,
+                        lr, adamw_lr, momentum_const, beta1_const, beta2_const,
+                        eps_const, weight_decay_const, nesterov_const, ns_steps, t_float,
+                    ],
+                )?;
+            }
+            "soap" => {
+                let t_float_s = if let Some(t) = t_override {
+                    t
+                } else {
+                    let t_val_s = builder.use_var(step_count_var);
+                    let one_s = builder.ins().iconst(cl_types::I64, 1);
+                    let t_plus_s = builder.ins().iadd(t_val_s, one_s);
+                    builder.ins().fcvt_from_sint(cl_types::F64, t_plus_s)
+                };
+                self.compile_call_by_name(
+                    builder,
+                    opt_fn,
+                    &[
+                        param_val, grad_val, s1, s2,
+                        lr, beta1_const, beta2_const, eps_const, t_float_s,
+                    ],
+                )?;
+            }
+            _ => {
+                return Err(crate::error::CodegenError::new(format!(
+                    "unsupported optimizer '{}' in train block",
+                    optimizer_name
+                )));
+            }
+        }
+        if wrap_precision {
+            self.compile_call_by_name(builder, "nsl_tensor_cast_into", &[orig_s1, s1])?;
+            self.compile_call_by_name(builder, "nsl_tensor_free", &[s1])?;
+            if wrap_s2 {
+                self.compile_call_by_name(builder, "nsl_tensor_cast_into", &[orig_s2, s2])?;
+                self.compile_call_by_name(builder, "nsl_tensor_free", &[s2])?;
+            }
+        }
+        if offload_only {
+            if let Some(resident) = muon_resident_cond {
+                use cranelift_codegen::ir::InstBuilder as _;
+                let wb_b = builder.create_block();
+                let done_b = builder.create_block();
+                builder.ins().brif(resident, done_b, &[], wb_b, &[]);
+
+                builder.switch_to_block(wb_b);
+                builder.seal_block(wb_b);
+                let prof_wb = builder.ins().iconst(cl_types::I64, 10);
+                self.compile_call_by_name(builder, "nsl_muon_prof_begin", &[prof_wb])?;
+                self.compile_call_by_name(builder, "nsl_tensor_copy_data_async", &[orig_s1, s1])?;
+                if offload_s2 {
+                    self.compile_call_by_name(builder, "nsl_tensor_copy_data_async", &[orig_s2, s2])?;
+                }
+                self.compile_call_by_name(builder, "nsl_muon_prof_end", &[prof_wb])?;
+                builder.ins().jump(done_b, &[]);
+
+                builder.switch_to_block(done_b);
+                builder.seal_block(done_b);
+            } else {
+                let prof = if optimizer_name == "muon" {
+                    let prof_wb = builder.ins().iconst(cl_types::I64, 10);
+                    self.compile_call_by_name(builder, "nsl_muon_prof_begin", &[prof_wb])?;
+                    Some(prof_wb)
+                } else {
+                    None
+                };
+                self.compile_call_by_name(builder, "nsl_tensor_copy_data_async", &[orig_s1, s1])?;
+                if offload_s2 {
+                    self.compile_call_by_name(builder, "nsl_tensor_copy_data_async", &[orig_s2, s2])?;
+                }
+                if let Some(prof_wb) = prof {
+                    self.compile_call_by_name(builder, "nsl_muon_prof_end", &[prof_wb])?;
+                }
+            }
+        }
+        if offload_combined {
+            self.compile_call_by_name(builder, "nsl_tensor_cast_to_host_into", &[orig_s1, s1])?;
+            if combined_s2 {
+                self.compile_call_by_name(builder, "nsl_tensor_cast_to_host_into", &[orig_s2, s2])?;
+            }
+        }
+        Ok(())
+    }
+
+    pub(crate) fn emit_param_wd(
+        &mut self,
+        builder: &mut FunctionBuilder,
+        groups: Option<(Value, bool)>,
+        idx: Value,
+        param_val: Value,
+        weight_decay_const: Value,
+    ) -> Result<Value, CodegenError> {
+        let Some((exempt_list, exempt_non_rank2)) = groups else {
+            return Ok(weight_decay_const);
+        };
+        let flag = self.compile_call_by_name(builder, "nsl_list_get", &[exempt_list, idx])?;
+        let nr2 = builder
+            .ins()
+            .iconst(cl_types::I64, i64::from(exempt_non_rank2));
+        self.compile_call_by_name(
+            builder,
+            "nsl_optim_param_wd",
+            &[param_val, flag, nr2, weight_decay_const],
+        )
     }
 }

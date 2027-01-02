@@ -26,18 +26,18 @@ use crate::context::FuncState;
 use crate::error::CodegenError;
 use crate::stmt::SURFACE_WEIGHTS;
 use crate::stmt_train::csla_precompute::WsForwardPlan;
-use crate::wengert::{VarId, WengertList, WengertType};
+use crate::wengert::{VarId, WengertTape, WengertType};
 use crate::wengert_lower::{LoweredWengert, VarMap};
 
 /// Every binding of `compile_train_block_inner` the forward lowering
 /// reads; names are the driver's.
 pub(crate) struct ForwardLoweringInputs<'a> {
     /// The final adjoint tape (the memory-planner scan is asserted unchanged against it).
-    pub(crate) adjoint: &'a crate::wengert::WengertList,
+    pub(crate) adjoint: &'a crate::wengert::WengertTape,
     /// The CCR plan; its segments bound the per-segment early-free slices.
     pub(crate) ccr_plan: &'a Option<crate::ccr::CcrPlan>,
     /// The forward tape to lower.
-    pub(crate) effective_primal: &'a crate::wengert::WengertList,
+    pub(crate) effective_primal: &'a crate::wengert::WengertTape,
     /// The `NslList` of model parameters (the streamed upload / evict calls index it).
     pub(crate) param_list: Value,
     /// The initial VarMap (named inputs and parameters); the lowering starts from a clone.
@@ -49,7 +49,7 @@ pub(crate) struct ForwardLoweringInputs<'a> {
 pub(crate) struct CcrSegmentFree {
     /// (segment index if this slice IS a segment, start, end)
     pub(crate) slices: Vec<(Option<usize>, usize, usize)>,
-    pub(crate) lists: Vec<crate::wengert::WengertList>,
+    pub(crate) lists: Vec<crate::wengert::WengertTape>,
 }
 
 /// The fold state a sliced forward threads through every
@@ -59,7 +59,7 @@ pub(crate) struct CcrSegmentFree {
 /// and the adjoint resolve through; owned and freed sets concatenated).
 struct SlicedForward {
     var_map: VarMap,
-    var_types: std::collections::HashMap<VarId, WengertType>,
+    var_types: crate::wengert::VarTypeTable,
     owned_values: Vec<(VarId, Value, WengertType)>,
     hook_freed_input_vars: std::collections::HashSet<VarId>,
     explicit_freed_vars: std::collections::HashSet<VarId>,
@@ -68,7 +68,7 @@ struct SlicedForward {
 }
 
 impl SlicedForward {
-    fn new(primal_vars: &VarMap, primal: &WengertList) -> Self {
+    fn new(primal_vars: &VarMap, primal: &WengertTape) -> Self {
         Self {
             var_map: primal_vars.clone(),
             var_types: primal.var_types.clone(),
@@ -187,7 +187,7 @@ impl Compiler<'_> {
                     .collect();
                 let slices = crate::layerwise::forward_slices(
                     &seg_bounds,
-                    effective_primal.ops.len(),
+                    effective_primal.len(),
                 )
                 .map_err(CodegenError::new)?;
                 let tagged = crate::layerwise::segment_index_of_slices(&seg_bounds, &slices)
@@ -356,7 +356,7 @@ impl Compiler<'_> {
             // above: the next block's gain may not be resident at the Add.)
             self.add_norm_groups = Some(crate::wengert_lower::add_rmsnorm_groups(
                 effective_primal,
-                0..effective_primal.ops.len(),
+                0..effective_primal.len(),
             ));
             for (k, &(_, s_op, e_op)) in seg_free.slices.iter().enumerate() {
                 self.emit_forward_slice(builder, state, effective_primal, s_op..e_op, &mut fold)?;
@@ -393,7 +393,7 @@ impl Compiler<'_> {
         &mut self,
         builder: &mut FunctionBuilder,
         state: &mut FuncState,
-        primal: &WengertList,
+        primal: &WengertTape,
         range: std::ops::Range<usize>,
         fold: &mut SlicedForward,
     ) -> Result<(), CodegenError> {
@@ -450,10 +450,10 @@ impl Compiler<'_> {
         &mut self,
         builder: &mut FunctionBuilder,
         state: &mut FuncState,
-        free_list: &WengertList,
+        free_list: &WengertTape,
         fold: &mut SlicedForward,
     ) -> Result<usize, CodegenError> {
-        if free_list.ops.is_empty() {
+        if free_list.is_empty() {
             return Ok(0);
         }
         let before = fold.explicit_freed_vars.len();
@@ -465,7 +465,7 @@ impl Compiler<'_> {
             builder,
             state,
             free_list,
-            0..free_list.ops.len(),
+            0..free_list.len(),
             &mut fold.var_map,
             &mut free_var_types,
             &mut fold.owned_values,
@@ -523,13 +523,11 @@ impl Compiler<'_> {
                 "[wengert] primal_vars: {:?}",
                 primal_vars.keys().collect::<Vec<_>>()
             );
-            for op in &extractor.wengert_list().ops {
+            for op in extractor.wengert_list().iter() {
                 let name = extractor
                     .wengert_list()
-                    .var_names
-                    .get(&op.result)
-                    .cloned()
-                    .unwrap_or_default();
+                    .var_name(op.result)
+                    .unwrap_or("");
                 nsl_log::nsl_log!(INFO, "wengert", 
                     "[wengert] VarId {} '{}' = {:?} inputs={:?} in_primal={}",
                     op.result,

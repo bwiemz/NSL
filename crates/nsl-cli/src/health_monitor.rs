@@ -5,7 +5,22 @@ use std::io::{IsTerminal, Write};
 use std::collections::{BTreeMap, HashMap};
 use std::path::Path;
 use std::time::SystemTime;
-use nsl_runtime::health::collector::HealthSnapshot;
+use serde::{Deserialize, Serialize};
+
+#[derive(Debug, Clone, Default, Serialize, Deserialize)]
+pub struct HealthSnapshot {
+    pub step: u64,
+    pub max_steps: Option<u64>,
+    pub loss: Option<f64>,
+    pub loss_ema: Option<f64>,
+    pub loss_ema_slope: Option<f64>,
+    pub grad_norm_total: Option<f64>,
+    pub per_layer_grad_norm: HashMap<u32, f64>,
+    pub weight_norm_total: Option<f64>,
+    pub per_tensor_weight_pct_delta: HashMap<String, f64>,
+    pub nan_inf_count_window: u64,
+    pub steps_in_window: u64,
+}
 
 const BAR_WIDTH: usize = 18;
 const GRAD_NORM_HEALTHY_MAX: f64 = 16.0;

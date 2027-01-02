@@ -320,7 +320,7 @@ No runtime changes. The `nsl_model_create` / `nsl_model_destroy` lifecycle funct
 ### 10. Tests
 
 Files:
-- Snapshot: [`crates/nsl-codegen/tests/c_header_snapshot.rs`](../../crates/nsl-codegen/tests/c_header_snapshot.rs)
+- Snapshot: [`crates/nsl-codegen/tests/core_suite/c_header_snapshot.rs`](../../crates/nsl-codegen/tests/core_suite/c_header_snapshot.rs)
 - Fixture: [`crates/nsl-codegen/tests/fixtures/m62_export_header.nsl`](../../crates/nsl-codegen/tests/fixtures/m62_export_header.nsl)
 - E2E example: [`examples/m62_shared_lib.nsl`](../../examples/m62_shared_lib.nsl)
 - Python E2E: [`python/tests/test_m62_export.py`](../../python/tests/test_m62_export.py)

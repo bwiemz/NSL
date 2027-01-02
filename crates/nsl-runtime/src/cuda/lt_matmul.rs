@@ -105,7 +105,7 @@ use cudarc::cublaslt::sys as lt;
 /// Candidates requested from `cublasLtMatmulAlgoGetHeuristic` per shape.
 /// 8 is the customary depth (the heuristic orders by predicted speed;
 /// measured winners in the wild are overwhelmingly in the first handful).
-pub(super) const HEURISTIC_CANDIDATES: usize = 8;
+pub(super) const HEURISTIC_CANDIDATES: usize = 32;
 
 /// Autotune scratch cap: a shape whose f32 output exceeds this many bytes is
 /// picked untimed (heuristic[0]) rather than risk an allocation spike.
@@ -141,6 +141,16 @@ type Key = (i32, i32, i32, i32, i32, i32, i32, i32, u32, bool);
 /// neither.
 #[derive(Default)]
 struct PlanCache(HashMap<Key, Option<Plan>>);
+
+impl Drop for PlanCache {
+    fn drop(&mut self) {
+        for (_, plan) in self.0.drain() {
+            if let Some(p) = plan {
+                unsafe { destroy_handles(p.desc, p.adesc, p.bdesc, p.cdesc) };
+            }
+        }
+    }
+}
 
 /// Run `f` against this device's plan cache. Holds the context's cache mutex
 /// for the duration, exactly as the `PLANS` mutex did.
@@ -238,62 +248,57 @@ use super::context::LtHandle;
 /// Process-global cublasLt handle, created on first engaged GEMM. `None`
 /// (creation failed) makes every call fall back — printed once below.
 pub(super) fn lt_handle() -> Option<lt::cublasLtHandle_t> {
-    // Roadmap A4 step 3a: per device, not per process — a cublasLt handle
-    // binds the context current at `cublasLtCreate`. Same `OnceLock`, so the
-    // creation and its one-time failure diagnostic still happen exactly once.
     let ctx = super::context::current();
-    ctx.cublaslt
-        .get_or_init(|| {
-            super::inner::ensure_context();
-            let mut h: lt::cublasLtHandle_t = std::ptr::null_mut();
-            // SAFETY: out-pointer to a live local; checked before use.
-            let st = unsafe { lt::cublasLtCreate(&mut h) };
-            if st != lt::cublasStatus_t::CUBLAS_STATUS_SUCCESS || h.is_null() {
-                crate::nsl_log!(ERROR, "nsl-matmul", 
-                    "[nsl-matmul] cublasLtCreate failed ({st:?}) — \
-                     NSL_MATMUL_BF16_LT=1 falls back to cublasGemmEx for this run"
-                );
-                return None;
-            }
-            crate::nsl_log!(INFO, "nsl-matmul", 
-                "[nsl-matmul] bf16 GEMMs via cublasLt heuristics \
-                 (NSL_MATMUL_BF16_LT=1): workspace {} MiB, autotune {}",
-                workspace_bytes_configured() >> 20,
-                if super::graph_capture::enabled() {
-                    "on during eager record passes (--cuda-graphs: timed tuning runs \
-                     before capture and pauses inside cuStreamBeginCapture)"
-                } else if crate::deterministic_ops::is_deterministic() {
-                    "off (--deterministic: a timed winner varies across runs; \
-                     heuristic[0] per shape)"
-                } else if tune_enabled() {
-                    "on (1 warmup + min-of-3 per shape, first sight)"
-                } else {
-                    "off (NSL_MATMUL_BF16_LT_TUNE=0; heuristic[0] per shape)"
-                },
-            );
-            Some(LtHandle(h))
-        })
-        .as_ref()
-        .map(|h| h.0)
+    let mut guard = ctx.cublaslt.lock().unwrap();
+    if let Some(cached) = *guard {
+        return cached.map(|h| h.0);
+    }
+    super::inner::ensure_context();
+    let mut h: lt::cublasLtHandle_t = std::ptr::null_mut();
+    // SAFETY: out-pointer to a live local; checked before use.
+    let st = unsafe { lt::cublasLtCreate(&mut h) };
+    let created = if st != lt::cublasStatus_t::CUBLAS_STATUS_SUCCESS || h.is_null() {
+        crate::nsl_log!(ERROR, "nsl-matmul",
+            "[nsl-matmul] cublasLtCreate failed ({st:?}) — \
+             NSL_MATMUL_BF16_LT=1 falls back to cublasGemmEx for this run"
+        );
+        None
+    } else {
+        crate::nsl_log!(INFO, "nsl-matmul",
+            "[nsl-matmul] bf16 GEMMs via cublasLt heuristics \
+             (NSL_MATMUL_BF16_LT=1): workspace {} MiB, autotune {}",
+            workspace_bytes_configured() >> 20,
+            if super::graph_capture::enabled() {
+                "on during eager record passes (--cuda-graphs: timed tuning runs \
+                 before capture and pauses inside cuStreamBeginCapture)"
+            } else if crate::deterministic_ops::is_deterministic() {
+                "off (--deterministic: a timed winner varies across runs; \
+                 heuristic[0] per shape)"
+            } else if tune_enabled() {
+                "on (1 warmup + min-of-3 per shape, first sight)"
+            } else {
+                "off (NSL_MATMUL_BF16_LT_TUNE=0; heuristic[0] per shape)"
+            },
+        );
+        Some(LtHandle(h))
+    };
+    *guard = Some(created);
+    created.map(|h| h.0)
 }
 
-/// Process-global workspace: allocated once (raw driver path — see
-/// [`raw_device_alloc`]), never freed (captured graph nodes may reference it
-/// for the life of the process). `(0, 0)` when the allocation failed —
-/// heuristics then select zero-workspace kernels, which is still at worst
-/// DFALT-equivalent.
 pub(super) fn workspace() -> (u64, usize) {
-    // Roadmap A4 step 3a: a device pointer, so per device. Still allocated
-    // once and never freed — captured graph nodes may reference it for the
-    // life of the process.
-    *super::context::current().lt_workspace.get_or_init(|| {
-        let bytes = workspace_bytes_configured();
-        if bytes == 0 {
-            return (0, 0);
-        }
+    let ctx = super::context::current();
+    let mut guard = ctx.lt_workspace.lock().unwrap();
+    if let Some(ws) = *guard {
+        return ws;
+    }
+    let bytes = workspace_bytes_configured();
+    let ws = if bytes == 0 {
+        (0, 0)
+    } else {
         let ptr = raw_device_alloc(bytes);
         if ptr == 0 {
-            crate::nsl_log!(WARN, "nsl-matmul", 
+            crate::nsl_log!(WARN, "nsl-matmul",
                 "[nsl-matmul] cublasLt workspace alloc ({} MiB) failed — \
                  continuing with zero workspace (kernel choice degrades)",
                 bytes >> 20
@@ -302,7 +307,9 @@ pub(super) fn workspace() -> (u64, usize) {
         } else {
             (ptr, bytes)
         }
-    })
+    };
+    *guard = Some(ws);
+    ws
 }
 
 pub(super) fn print_fallback_once(what: &str) {
@@ -828,7 +835,7 @@ const ENUM_TILES: [i32; 5] = [19, 20, 21, 23, 24];
 /// inside the algorithm id), the 5 winning TF32/BF16 large tiles (64x256,
 /// 128x128, 256x64, 128x256, 256x128), and `256x256` (513, CUDA 12.8+/Blackwell
 /// wide FP8 tile).
-const MX_ENUM_TILES: [i32; 7] = [0, 19, 20, 21, 23, 24, 513];
+pub(super) const MX_ENUM_TILES: [i32; 7] = [0, 19, 20, 21, 23, 24, 513];
 
 /// Candidates re-timed in the second round of a tune.
 const TUNE_FINALISTS: usize = 4;
@@ -885,6 +892,16 @@ type Tf32Key = (i32, i32, i32, i32, i32, i32, i32, i32, u32);
 #[derive(Default)]
 struct Tf32PlanCache(HashMap<Tf32Key, Option<Plan>>);
 
+impl Drop for Tf32PlanCache {
+    fn drop(&mut self) {
+        for (_, plan) in self.0.drain() {
+            if let Some(p) = plan {
+                unsafe { destroy_handles(p.desc, p.adesc, p.bdesc, p.cdesc) };
+            }
+        }
+    }
+}
+
 fn with_tf32_plans<R>(f: impl FnOnce(&mut HashMap<Tf32Key, Option<Plan>>) -> R) -> R {
     super::context::current().with_cache(|c: &mut Tf32PlanCache| f(&mut c.0))
 }
@@ -912,7 +929,7 @@ pub(super) struct Candidate {
 /// Append `extra` candidates onto `base`, deduplicating by the exact 64-byte
 /// `cublasLtMatmulAlgo_t.data` payload so heuristic candidates preserve their
 /// priority (`from_heuristic == true`) and identical configs are never timed twice.
-fn merge_unique_candidates(base: &mut Vec<Candidate>, extra: Vec<Candidate>) {
+pub(super) fn merge_unique_candidates(base: &mut Vec<Candidate>, extra: Vec<Candidate>) {
     let mut seen: std::collections::HashSet<[u64; 8]> =
         base.iter().map(|c| c.algo.data).collect();
     for c in extra {
@@ -959,13 +976,44 @@ unsafe fn enumerate_configs(
     ct: lt::cublasComputeType_t,
     tile_whitelist: &[i32],
 ) -> Vec<Candidate> {
+    unsafe {
+        enumerate_configs_ab(
+            handle,
+            desc,
+            adesc,
+            bdesc,
+            cdesc,
+            ws_cap,
+            ab_type,
+            ab_type,
+            c_type,
+            ct,
+            tile_whitelist,
+        )
+    }
+}
+
+#[allow(clippy::too_many_arguments)]
+pub(super) unsafe fn enumerate_configs_ab(
+    handle: lt::cublasLtHandle_t,
+    desc: lt::cublasLtMatmulDesc_t,
+    adesc: lt::cublasLtMatrixLayout_t,
+    bdesc: lt::cublasLtMatrixLayout_t,
+    cdesc: lt::cublasLtMatrixLayout_t,
+    ws_cap: usize,
+    a_type: lt::cudaDataType_t,
+    b_type: lt::cudaDataType_t,
+    c_type: lt::cudaDataType_t,
+    ct: lt::cublasComputeType_t,
+    tile_whitelist: &[i32],
+) -> Vec<Candidate> {
     let ok = lt::cublasStatus_t::CUBLAS_STATUS_SUCCESS;
     let f32t = lt::cudaDataType_t::CUDA_R_32F;
     let mut ids = [0i32; 128];
     let mut nids = 0i32;
     // SAFETY: out-array of 128 ints and an out-count, as the API documents.
     if unsafe {
-        lt::cublasLtMatmulAlgoGetIds(handle, ct, f32t, ab_type, ab_type, c_type, c_type, 128, ids.as_mut_ptr(), &mut nids)
+        lt::cublasLtMatmulAlgoGetIds(handle, ct, f32t, a_type, b_type, c_type, c_type, 128, ids.as_mut_ptr(), &mut nids)
     } != ok
     {
         return Vec::new();
@@ -993,7 +1041,7 @@ unsafe fn enumerate_configs(
     for &id in &ids[..nids.clamp(0, 128) as usize] {
         // SAFETY: zeroed POD out-struct, filled by AlgoInit before any read.
         let mut algo: lt::cublasLtMatmulAlgo_t = unsafe { std::mem::zeroed() };
-        if unsafe { lt::cublasLtMatmulAlgoInit(handle, ct, f32t, ab_type, ab_type, c_type, c_type, id, &mut algo) } != ok {
+        if unsafe { lt::cublasLtMatmulAlgoInit(handle, ct, f32t, a_type, b_type, c_type, c_type, id, &mut algo) } != ok {
             continue;
         }
         let tiles = cap_list(&algo, lt::cublasLtMatmulAlgoCapAttributes_t::CUBLASLT_ALGO_CAP_TILE_IDS);
@@ -1551,6 +1599,16 @@ type MxKey = (i32, i32, i32, i32, bool, u32);
 #[derive(Default)]
 struct MxPlanCache(HashMap<MxKey, Option<Plan>>);
 
+impl Drop for MxPlanCache {
+    fn drop(&mut self) {
+        for (_, plan) in self.0.drain() {
+            if let Some(p) = plan {
+                unsafe { destroy_handles(p.desc, p.adesc, p.bdesc, p.cdesc) };
+            }
+        }
+    }
+}
+
 fn with_mx_plans<R>(f: impl FnOnce(&mut HashMap<MxKey, Option<Plan>>) -> R) -> R {
     super::context::current().with_cache(|c: &mut MxPlanCache| f(&mut c.0))
 }
@@ -2028,6 +2086,16 @@ pub(crate) struct BatchedPlanKey {
 
 #[derive(Default)]
 struct BatchedPlanCache(HashMap<BatchedPlanKey, Option<Plan>>);
+
+impl Drop for BatchedPlanCache {
+    fn drop(&mut self) {
+        for (_, plan) in self.0.drain() {
+            if let Some(p) = plan {
+                unsafe { destroy_handles(p.desc, p.adesc, p.bdesc, p.cdesc) };
+            }
+        }
+    }
+}
 
 fn with_batched_plans<R>(f: impl FnOnce(&mut HashMap<BatchedPlanKey, Option<Plan>>) -> R) -> R {
     super::context::current().with_cache(|c: &mut BatchedPlanCache| f(&mut c.0))

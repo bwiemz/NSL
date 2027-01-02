@@ -3,9 +3,10 @@ use std::collections::HashMap;
 use cranelift_codegen::ir::types as cl_types;
 
 use nsl_ast::decl::ModelMember;
-use nsl_ast::expr::{Expr, ExprKind};
-use nsl_ast::stmt::{Stmt, StmtKind};
+use nsl_ast::expr::ExprKind;
+use nsl_ast::stmt::StmtKind;
 use nsl_ast::types::TypeExprKind;
+use nsl_ast::{AstArena, ExprId, StmtId, TypeExprId};
 use nsl_semantic::types::Type;
 
 use super::Compiler;
@@ -25,27 +26,27 @@ use crate::types::nsl_type_to_cl;
 /// (`_`, `Optional<Tensor>`, `Tensor | int`) stays a tensor: that is what
 /// every `I64` slot was taken for before kinds existed, so it changes nothing.
 pub(crate) fn field_kind_of_annotation(
-    ty: &nsl_ast::types::TypeExpr,
+    arena: &AstArena,
+    ty: TypeExprId,
     resolve: &dyn Fn(nsl_ast::Symbol) -> String,
 ) -> FieldKind {
-    match &ty.kind {
-        TypeExprKind::Tensor { .. } | TypeExprKind::Param { .. } => FieldKind::Tensor,
-        TypeExprKind::Buffer { .. } => FieldKind::Buffer,
+    match *arena.type_kind(ty) {
+        TypeExprKind::Tensor { .. } => FieldKind::Tensor,
         TypeExprKind::FixedArray { .. } => FieldKind::Nested,
-        TypeExprKind::Borrow(inner) => field_kind_of_annotation(inner, resolve),
-        TypeExprKind::Named(sym) => match resolve(*sym).as_str() {
-            "Tensor" | "Param" => FieldKind::Tensor,
-            "Buffer" => FieldKind::Buffer,
+        TypeExprKind::Borrow(inner) => field_kind_of_annotation(arena, inner, resolve),
+        TypeExprKind::Named(sym) => match resolve(sym).as_str() {
+            "Tensor" => FieldKind::Tensor,
             name if is_scalar_builtin_type_name(name) => FieldKind::Scalar,
             _ => FieldKind::Nested,
         },
         TypeExprKind::Wildcard => FieldKind::Tensor,
         // `resolve_generic`'s builtins; any other name is a user generic
         // struct or model (`Foo<T>`).
-        TypeExprKind::Generic { name, args } => match resolve(*name).as_str() {
-            "Optional" => args
+        TypeExprKind::Generic { name, args } => match resolve(name).as_str() {
+            "Optional" => arena
+                .types(args)
                 .first()
-                .map_or(FieldKind::Scalar, |inner| field_kind_of_annotation(inner, resolve)),
+                .map_or(FieldKind::Scalar, |&inner| field_kind_of_annotation(arena, inner, resolve)),
             "list" | "List" | "dict" | "Dict" => FieldKind::Scalar,
             _ => FieldKind::Nested,
         },
@@ -56,8 +57,7 @@ pub(crate) fn field_kind_of_annotation(
 /// [`field_kind_of_annotation`] for a type the checker already resolved.
 pub(crate) fn field_kind_of_type(ty: &Type) -> FieldKind {
     match ty {
-        Type::Tensor { .. } | Type::Param { .. } | Type::QuantizedTensor => FieldKind::Tensor,
-        Type::Buffer { .. } => FieldKind::Buffer,
+        Type::Tensor { .. } | Type::QuantizedTensor => FieldKind::Tensor,
         Type::Model { .. }
         | Type::Struct { .. }
         | Type::FixedModelArray { .. }
@@ -83,20 +83,20 @@ fn is_scalar_builtin_type_name(name: &str) -> bool {
 impl Compiler<'_> {
     // ── Pass 0: Collect string literals ─────────────────────────────
 
-    pub fn collect_strings(&mut self, stmts: &[Stmt]) -> Result<(), CodegenError> {
-        for stmt in stmts {
+    pub fn collect_strings(&mut self, stmts: &[StmtId]) -> Result<(), CodegenError> {
+        for &stmt in stmts {
             self.collect_strings_in_stmt(stmt)?;
         }
         Ok(())
     }
 
-    fn collect_strings_in_stmt(&mut self, stmt: &Stmt) -> Result<(), CodegenError> {
-        match &stmt.kind {
+    fn collect_strings_in_stmt(&mut self, stmt: StmtId) -> Result<(), CodegenError> {
+        match self.arena.stmt_kind(stmt).clone() {
             StmtKind::VarDecl {
                 value: Some(expr), ..
             } => self.collect_strings_in_expr(expr),
             StmtKind::FnDef(fn_def) => {
-                for s in &fn_def.body.stmts {
+                for s in self.arena.stmts(fn_def.body.stmts).to_vec() {
                     self.collect_strings_in_stmt(s)?;
                 }
                 Ok(())
@@ -108,17 +108,17 @@ impl Compiler<'_> {
                 else_block,
             } => {
                 self.collect_strings_in_expr(condition)?;
-                for s in &then_block.stmts {
+                for s in self.arena.stmts(then_block.stmts).to_vec() {
                     self.collect_strings_in_stmt(s)?;
                 }
-                for (cond, block) in elif_clauses {
+                for (cond, block) in self.arena.elifs(elif_clauses).to_vec() {
                     self.collect_strings_in_expr(cond)?;
-                    for s in &block.stmts {
+                    for s in self.arena.stmts(block.stmts).to_vec() {
                         self.collect_strings_in_stmt(s)?;
                     }
                 }
                 if let Some(block) = else_block {
-                    for s in &block.stmts {
+                    for s in self.arena.stmts(block.stmts).to_vec() {
                         self.collect_strings_in_stmt(s)?;
                     }
                 }
@@ -126,39 +126,39 @@ impl Compiler<'_> {
             }
             StmtKind::For { iterable, body, .. } => {
                 self.collect_strings_in_expr(iterable)?;
-                for s in &body.stmts {
+                for s in self.arena.stmts(body.stmts).to_vec() {
                     self.collect_strings_in_stmt(s)?;
                 }
                 Ok(())
             }
             StmtKind::While { condition, body } => {
                 self.collect_strings_in_expr(condition)?;
-                for s in &body.stmts {
+                for s in self.arena.stmts(body.stmts).to_vec() {
                     self.collect_strings_in_stmt(s)?;
                 }
                 Ok(())
             }
             StmtKind::WhileLet { expr, body, .. } => {
                 self.collect_strings_in_expr(expr)?;
-                for s in &body.stmts {
+                for s in self.arena.stmts(body.stmts).to_vec() {
                     self.collect_strings_in_stmt(s)?;
                 }
                 Ok(())
             }
             StmtKind::Match { subject, arms } => {
                 self.collect_strings_in_expr(subject)?;
-                for arm in arms {
-                    if let nsl_ast::pattern::PatternKind::Literal(lit) = &arm.pattern.kind {
+                for arm in self.arena.match_arms(arms).to_vec() {
+                    if let nsl_ast::pattern::PatternKind::Literal(lit) = *self.arena.pattern_kind(arm.pattern) {
                         self.collect_strings_in_expr(lit)?;
                     }
-                    for s in &arm.body.stmts {
+                    for s in self.arena.stmts(arm.body.stmts).to_vec() {
                         self.collect_strings_in_stmt(s)?;
                     }
                 }
                 Ok(())
             }
             StmtKind::ModelDef(md) => {
-                for member in &md.members {
+                for member in self.arena.model_members(md.members).to_vec() {
                     match member {
                         ModelMember::LayerDecl {
                             init: Some(expr), ..
@@ -166,7 +166,7 @@ impl Compiler<'_> {
                             self.collect_strings_in_expr(expr)?;
                         }
                         ModelMember::Method(fn_def, _decos) => {
-                            for s in &fn_def.body.stmts {
+                            for s in self.arena.stmts(fn_def.body.stmts).to_vec() {
                                 self.collect_strings_in_stmt(s)?;
                             }
                         }
@@ -180,8 +180,8 @@ impl Compiler<'_> {
             StmtKind::Assign { value, .. } => self.collect_strings_in_expr(value),
             StmtKind::Expr(expr) => self.collect_strings_in_expr(expr),
             StmtKind::GradBlock(grad) => {
-                self.collect_strings_in_expr(&grad.targets)?;
-                for s in &grad.body.stmts {
+                self.collect_strings_in_expr(grad.targets)?;
+                for s in self.arena.stmts(grad.body.stmts).to_vec() {
                     self.collect_strings_in_stmt(s)?;
                 }
                 Ok(())
@@ -190,18 +190,20 @@ impl Compiler<'_> {
         }
     }
 
-    fn collect_strings_in_expr(&mut self, expr: &Expr) -> Result<(), CodegenError> {
-        match &expr.kind {
-            ExprKind::StringLiteral(s) => {
-                self.intern_string(s)?;
+    fn collect_strings_in_expr(&mut self, expr: ExprId) -> Result<(), CodegenError> {
+        match self.arena.expr_kind(expr).clone() {
+            ExprKind::StringLiteral(sid) => {
+                let s = self.arena.str(sid).to_owned();
+                self.intern_string(&s)?;
                 Ok(())
             }
             ExprKind::FString(parts) => {
-                for part in parts {
+                for part in self.arena.fstring_parts(parts).to_vec() {
                     match part {
-                        nsl_ast::expr::FStringPart::Text(s)
-                        | nsl_ast::expr::FStringPart::Spec(s) => {
-                            self.intern_string(s)?;
+                        nsl_ast::expr::FStringPart::Text(sid)
+                        | nsl_ast::expr::FStringPart::Spec(sid) => {
+                            let s = self.arena.str(sid).to_owned();
+                            self.intern_string(&s)?;
                         }
                         nsl_ast::expr::FStringPart::Expr(e) => {
                             self.collect_strings_in_expr(e)?;
@@ -217,13 +219,13 @@ impl Compiler<'_> {
             ExprKind::UnaryOp { operand, .. } => self.collect_strings_in_expr(operand),
             ExprKind::Call { callee, args } => {
                 self.collect_strings_in_expr(callee)?;
-                for arg in args {
-                    self.collect_strings_in_expr(&arg.value)?;
+                for arg in self.arena.args(args).to_vec() {
+                    self.collect_strings_in_expr(arg.value)?;
                 }
                 Ok(())
             }
             ExprKind::ListLiteral(elems) => {
-                for e in elems {
+                for e in self.arena.exprs(elems).to_vec() {
                     self.collect_strings_in_expr(e)?;
                 }
                 Ok(())
@@ -232,7 +234,7 @@ impl Compiler<'_> {
                 self.collect_strings_in_expr(object)
             }
             ExprKind::BlockExpr(block) => {
-                for stmt in &block.stmts {
+                for stmt in self.arena.stmts(block.stmts).to_vec() {
                     self.collect_strings_in_stmt(stmt)?;
                 }
                 Ok(())
@@ -248,26 +250,44 @@ impl Compiler<'_> {
             }
             ExprKind::Subscript { object, index } => {
                 self.collect_strings_in_expr(object)?;
-                index.exprs().into_iter().try_for_each(|e| self.collect_strings_in_expr(e))
+                let mut sub_exprs = Vec::new();
+                fn collect_sub(arena: &nsl_ast::AstArena, sub: nsl_ast::SubscriptId, out: &mut Vec<nsl_ast::ExprId>) {
+                    match *arena.subscript(sub) {
+                        nsl_ast::expr::SubscriptKind::Index(e) => out.push(e),
+                        nsl_ast::expr::SubscriptKind::Slice { lower, upper, step } => {
+                            out.extend([lower, upper, step].into_iter().flatten());
+                        }
+                        nsl_ast::expr::SubscriptKind::MultiDim(parts) => {
+                            for &p in arena.subscript_slice(parts) {
+                                collect_sub(arena, p, out);
+                            }
+                        }
+                    }
+                }
+                collect_sub(&self.arena, index, &mut sub_exprs);
+                for e in sub_exprs {
+                    self.collect_strings_in_expr(e)?;
+                }
+                Ok(())
             }
             ExprKind::ListComp {
                 element,
                 generators,
             } => {
                 self.collect_strings_in_expr(element)?;
-                for generator in generators {
-                    self.collect_strings_in_expr(&generator.iterable)?;
-                    for cond in &generator.conditions {
+                for generator in self.arena.comp_gens(generators).to_vec() {
+                    self.collect_strings_in_expr(generator.iterable)?;
+                    for cond in self.arena.exprs(generator.conditions).to_vec() {
                         self.collect_strings_in_expr(cond)?;
                     }
                 }
                 Ok(())
             }
             ExprKind::DictLiteral(pairs) => {
-                for (k, v) in pairs {
-                    match &k.kind {
+                for (k, v) in self.arena.pair_exprs(pairs).to_vec() {
+                    match *self.arena.expr_kind(k) {
                         ExprKind::Ident(sym) => {
-                            let name = self.resolve_sym(*sym).to_string();
+                            let name = self.resolve_sym(sym).to_string();
                             self.intern_string(&name)?;
                         }
                         _ => {
@@ -279,7 +299,7 @@ impl Compiler<'_> {
                 Ok(())
             }
             ExprKind::TupleLiteral(elems) => {
-                for e in elems {
+                for e in self.arena.exprs(elems).to_vec() {
                     self.collect_strings_in_expr(e)?;
                 }
                 Ok(())
@@ -300,12 +320,12 @@ impl Compiler<'_> {
 
     // ── Pass 0.5a: Collect enum definitions ─────────────────────────
 
-    pub fn collect_enums(&mut self, stmts: &[Stmt]) -> Result<(), CodegenError> {
-        for stmt in stmts {
-            if let StmtKind::EnumDef(ed) = &stmt.kind {
+    pub fn collect_enums(&mut self, stmts: &[StmtId]) -> Result<(), CodegenError> {
+        for &stmt in stmts {
+            if let StmtKind::EnumDef(ref ed) = *self.arena.stmt_kind(stmt) {
                 let enum_name = self.resolve_sym(ed.name).to_string();
                 let mut variants = Vec::new();
-                for (i, variant) in ed.variants.iter().enumerate() {
+                for (i, variant) in self.arena.enum_variants(ed.variants).iter().enumerate() {
                     let variant_name = self.resolve_sym(variant.name).to_string();
                     let tag = i as i64;
                     // Store qualified name (always unique)
@@ -328,37 +348,38 @@ impl Compiler<'_> {
     /// earlier constant. `/` of two integers is true division, as the checker
     /// types it. A `const` whose value does not fold (a tensor, a call) is
     /// left out: it stays a variable of `main` only.
-    pub fn collect_module_consts(&mut self, stmts: &[Stmt]) -> Result<(), CodegenError> {
-        for stmt in stmts {
-            let StmtKind::VarDecl { is_const, pattern, value, .. } = &stmt.kind else {
+    pub fn collect_module_consts(&mut self, stmts: &[StmtId]) -> Result<(), CodegenError> {
+        for &stmt in stmts {
+            let StmtKind::VarDecl { is_const, pattern, value, .. } = *self.arena.stmt_kind(stmt) else {
                 continue;
             };
-            let nsl_ast::pattern::PatternKind::Ident(sym) = &pattern.kind else {
+            let nsl_ast::pattern::PatternKind::Ident(sym) = *self.arena.pattern_kind(pattern) else {
                 continue;
             };
+            let stmt_span = self.arena.stmt_span(stmt);
             self.types
                 .module_bindings
-                .entry((stmt.span.file_id, *sym))
-                .or_insert(stmt.span.start);
-            if *is_const
+                .entry((stmt_span.file_id, sym))
+                .or_insert(stmt_span.start);
+            if is_const
                 && let Some(value) = value
                 && let Some(v) = self.fold_module_const(value)
             {
-                self.types.module_consts.insert(*sym, v);
+                self.types.module_consts.insert(sym, v);
             }
         }
         Ok(())
     }
 
-    fn fold_module_const(&self, expr: &Expr) -> Option<crate::compiler::ModuleConst> {
+    fn fold_module_const(&self, expr: ExprId) -> Option<crate::compiler::ModuleConst> {
         use crate::compiler::ModuleConst as C;
         use nsl_ast::operator::{BinOp, UnaryOp};
-        match &expr.kind {
-            ExprKind::IntLiteral(v) => Some(C::Int(*v)),
-            ExprKind::FloatLiteral(v) => Some(C::Float(*v)),
-            ExprKind::BoolLiteral(v) => Some(C::Bool(*v)),
-            ExprKind::StringLiteral(v) => Some(C::Str(v.clone())),
-            ExprKind::Ident(sym) => self.types.module_consts.get(sym).cloned(),
+        match *self.arena.expr_kind(expr) {
+            ExprKind::IntLiteral(v) => Some(C::Int(v)),
+            ExprKind::FloatLiteral(v) => Some(C::Float(v)),
+            ExprKind::BoolLiteral(v) => Some(C::Bool(v)),
+            ExprKind::StringLiteral(v) => Some(C::Str(self.arena.str(v).to_owned())),
+            ExprKind::Ident(sym) => self.types.module_consts.get(&sym).cloned(),
             ExprKind::Paren(inner) => self.fold_module_const(inner),
             ExprKind::UnaryOp { op: UnaryOp::Neg, operand } => match self.fold_module_const(operand)? {
                 C::Int(v) => v.checked_neg().map(C::Int),
@@ -421,14 +442,14 @@ impl Compiler<'_> {
 
     // ── Pass 0.5b: Collect struct definitions ─────────────────────────
 
-    pub fn collect_structs(&mut self, stmts: &[Stmt]) -> Result<(), CodegenError> {
-        for stmt in stmts {
-            if let StmtKind::StructDef(sd) = &stmt.kind {
+    pub fn collect_structs(&mut self, stmts: &[StmtId]) -> Result<(), CodegenError> {
+        for &stmt in stmts {
+            if let StmtKind::StructDef(ref sd) = *self.arena.stmt_kind(stmt) {
                 let name = self.resolve_sym(sd.name).to_string();
                 let mut fields = Vec::new();
                 let mut offset = 0usize;
 
-                let struct_type = self.node_type(stmt.id).clone();
+                let struct_type = self.node_type(self.arena.stmt_id(stmt)).clone();
                 if let Type::Struct {
                     fields: type_fields,
                     ..
@@ -450,21 +471,21 @@ impl Compiler<'_> {
                         offset += size;
                     }
                 } else {
-                    for field in &sd.fields {
+                    for field in self.arena.struct_fields(sd.fields) {
                         let field_name = self.resolve_sym(field.name).to_string();
-                        let cl_type = match &field.type_ann.kind {
-                            TypeExprKind::Named(sym) => self.resolve_type_name_to_cl(*sym),
+                        let cl_type = match *self.arena.type_kind(field.type_ann) {
+                            TypeExprKind::Named(sym) => self.resolve_type_name_to_cl(sym),
                             _ => cl_types::I64,
                         };
                         let size = cl_type.bytes() as usize;
                         let align = size.max(1);
                         offset = (offset + align - 1) & !(align - 1);
-                        let kind = field_kind_of_annotation(&field.type_ann, &|s| {
+                        let kind = field_kind_of_annotation(&self.arena, field.type_ann, &|s| {
                             self.resolve_sym(s).to_string()
                         });
                         let may_be_unset = matches!(
-                            &field.type_ann.kind,
-                            TypeExprKind::Generic { name, .. } if self.resolve_sym(*name) == "Optional"
+                            *self.arena.type_kind(field.type_ann),
+                            TypeExprKind::Generic { name, .. } if self.resolve_sym(name) == "Optional"
                         );
                         fields.push(StructField {
                             name: field_name,
@@ -488,17 +509,47 @@ impl Compiler<'_> {
                 );
             }
         }
+        // Register prelude error structs (`Error`, `ValueError`, etc.) so
+        // constructor calls like `ValueError("...")` and `.message` field
+        // accesses compile when not explicitly declared in user source.
+        for err_name in [
+            "Error",
+            "IoError",
+            "ShapeMismatch",
+            "ParseError",
+            "KeyError",
+            "ValueError",
+            "RuntimeError",
+            "GradError",
+            "DeviceError",
+        ] {
+            self.types
+                .struct_layouts
+                .entry(err_name.to_string())
+                .or_insert_with(|| StructLayout {
+                    name: err_name.to_string(),
+                    fields: vec![StructField {
+                        name: "message".to_string(),
+                        cl_type: cl_types::I64,
+                        offset: 0,
+                        kind: FieldKind::Scalar,
+                        may_be_unset: false,
+                    }],
+                    total_size: 8,
+                    adapter_sidetable_offset: None,
+                });
+        }
         Ok(())
     }
 
     // ── Pass 0.5c: Collect model definitions ─────────────────────────
 
-    pub fn collect_models(&mut self, stmts: &[Stmt]) -> Result<(), CodegenError> {
-        for stmt in stmts {
-            let model_def = match &stmt.kind {
-                StmtKind::ModelDef(md) => Some(md),
-                StmtKind::Decorated { stmt: inner, .. } => match &inner.kind {
-                    StmtKind::ModelDef(md) => Some(md),
+    pub fn collect_models(&mut self, stmts: &[StmtId]) -> Result<(), CodegenError> {
+        for &stmt in stmts {
+            let model_def = match *self.arena.stmt_kind(stmt) {
+                StmtKind::ModelDef(ref md) => Some(md.clone()),
+                StmtKind::Decorated { stmt: inner, .. } => match *self.arena.stmt_kind(inner) {
+                    StmtKind::ModelDef(ref md) => Some(md.clone()),
                     _ => None,
                 },
                 _ => None,
@@ -506,55 +557,45 @@ impl Compiler<'_> {
 
             if let Some(md) = model_def {
                 let name = self.resolve_sym(md.name).to_string();
+                self.models.model_arenas.remove(&name);
                 let mut fields = Vec::new();
                 let mut offset = 0usize;
                 let mut field_type_map: HashMap<String, String> = HashMap::new();
                 let containers =
-                    crate::container_fields(md, &|s| self.resolve_sym(s).to_string());
+                    crate::container_fields(&self.arena, &md, &|s| self.resolve_sym(s).to_string());
                 self.models.model_container_fields.insert(name.clone(), containers);
 
                 // Extract fields from AST LayerDecl members (type_map may not have stmt types)
-                for member in &md.members {
+                for member in self.arena.model_members(md.members).to_vec() {
                     if let nsl_ast::decl::ModelMember::LayerDecl {
+                        modifier,
                         name: field_sym,
                         type_ann,
                         init,
                         ..
                     } = member
                     {
-                        let field_name = self.resolve_sym(*field_sym).to_string();
-                        let may_be_unset = init.as_ref().is_none_or(|init| {
-                            matches!(init.kind, nsl_ast::expr::ExprKind::NoneLiteral)
-                                || matches!(self.node_type(init.id), Type::Optional(_))
+                        let field_name = self.resolve_sym(field_sym).to_string();
+                        if modifier == nsl_ast::decl::FieldModifier::Buffer {
+                            self.models
+                                .model_buffer_fields
+                                .insert((name.clone(), field_name.clone()));
+                        }
+                        let may_be_unset = init.is_none_or(|init| {
+                            matches!(*self.arena.expr_kind(init), nsl_ast::expr::ExprKind::NoneLiteral)
+                                || matches!(self.node_type(self.arena.expr_id(init)), Type::Optional(_))
                         }) || matches!(
-                            &type_ann.kind,
+                            *self.arena.type_kind(type_ann),
                             nsl_ast::types::TypeExprKind::Generic { name, .. }
-                                if self.resolve_sym(*name) == "Optional"
+                                if self.resolve_sym(name) == "Optional"
                         );
-                        // B.2.1 Task 5.5: for Tensor fields with a shape-bearing
-                        // init like `zeros([8, 8])`, record a structured
-                        // `Tensor<[d0, d1], f32>` string (the two dims in
-                        // declaration order) in a SEPARATE map so downstream
-                        // passes (notably wrga_adapter_inject::resolve_sites)
-                        // can recover the weight shape. Stored separately from
-                        // `model_field_types` because that map drives
-                        // sub-model traversal in source-AD; polluting it
-                        // with Tensor type strings would make source-AD
-                        // attempt to inline `forward` on a fictitious
-                        // `Tensor<...>` model.
-                        if let nsl_ast::types::TypeExprKind::Named(type_sym) = &type_ann.kind {
-                            let tname = self.resolve_sym(*type_sym).to_string();
+                        if let nsl_ast::types::TypeExprKind::Named(type_sym) = *self.arena.type_kind(type_ann) {
+                            let tname = self.resolve_sym(type_sym).to_string();
                             if tname == "Tensor" {
-                                // Stage-2A veto support: a Tensor field whose
-                                // dims can NOT be derived must still be able
-                                // to VETO the unique-field-name bridge — a
-                                // same-named derivable field in another model
-                                // would otherwise win uncontested and size
-                                // this one's params wrong.
                                 let mut derived_dims = false;
                                 if let Some(init_expr) = init
                                     && let Some(shape) =
-                                        extract_shape_from_tensor_init(init_expr, &|s| {
+                                        extract_shape_from_tensor_init(&self.arena, init_expr, &|s| {
                                             self.resolve_sym(s).to_string()
                                         })
                                 {
@@ -569,27 +610,12 @@ impl Compiler<'_> {
                                             .or_default()
                                             .insert(field_name.clone(), type_str);
                                     }
-                                    // CFTP v10 (item 5): record rank for
-                                    // every derivable shape, not just
-                                    // rank-2, so the fused-LCE matcher
-                                    // can refuse rank-3+ model-field W
-                                    // operands (e.g. MoE expert stack
-                                    // `self.experts.weight: [D, V, H]`).
-                                    // Zero-rank means the initializer
-                                    // literal was empty — treat as
-                                    // unknown per resolvable_tensor_rank
-                                    // conventions.
                                     if !shape.is_empty() {
                                         self.models
                                             .model_field_ranks
                                             .entry(name.clone())
                                             .or_default()
                                             .insert(field_name.clone(), shape.len());
-                                        // Stage-2A: keep the FULL dims at
-                                        // every rank (the string map above
-                                        // is rank-2-only and formatted) —
-                                        // the transient-arena hint bridge
-                                        // sizes param gradients from these.
                                         self.models
                                             .model_field_dims
                                             .entry(name.clone())
@@ -606,28 +632,21 @@ impl Compiler<'_> {
                             }
                         }
 
-                        // CFTP v10 (item 5): also derive rank from an
-                        // explicit `Tensor<[..], dtype>` type annotation on
-                        // the field.  Model fields typically annotate
-                        // shape at the type-annotation layer even when the
-                        // initializer is opaque (e.g. `zeros_like(...)` or
-                        // an external load).  Non-empty declared shape ⇒
-                        // known rank.
                         if let nsl_ast::types::TypeExprKind::Tensor { shape, .. } =
-                            &type_ann.kind
-                            && !shape.is_empty()
+                            *self.arena.type_kind(type_ann)
+                            && !self.arena.dims(shape).is_empty()
                         {
                             self.models
                                 .model_field_ranks
                                 .entry(name.clone())
                                 .or_default()
                                 .entry(field_name.clone())
-                                .or_insert(shape.len());
+                                .or_insert(self.arena.dims(shape).len());
                         }
 
                         // Check if this is a FixedArray type
                         if let nsl_ast::types::TypeExprKind::FixedArray { element_type, size } =
-                            &type_ann.kind
+                            *self.arena.type_kind(type_ann)
                         {
                             let align = 8usize;
                             offset = (offset + align - 1) & !(align - 1);
@@ -639,34 +658,34 @@ impl Compiler<'_> {
                                 kind: FieldKind::Nested,
                                 may_be_unset,
                             });
-                            offset += (*size as usize) * 8;
+                            offset += (size as usize) * 8;
 
                             // Record array marker in field_type_map
                             if let nsl_ast::types::TypeExprKind::Named(elem_sym) =
-                                &element_type.kind
+                                *self.arena.type_kind(element_type)
                             {
-                                let elem_name = self.resolve_sym(*elem_sym).to_string();
+                                let elem_name = self.resolve_sym(elem_sym).to_string();
                                 field_type_map
                                     .insert(field_name, format!("[{};{}]", elem_name, size));
                             }
                             continue;
                         }
 
-                        let cl_type = match &type_ann.kind {
+                        let cl_type = match *self.arena.type_kind(type_ann) {
                             nsl_ast::types::TypeExprKind::Named(sym) => {
-                                self.resolve_type_name_to_cl(*sym)
+                                self.resolve_type_name_to_cl(sym)
                             }
                             _ => cl_types::I64,
                         };
                         let size = cl_type.bytes() as usize;
                         let align = size.max(1);
                         offset = (offset + align - 1) & !(align - 1);
-                        // The declared kind, not `cl_type`, says whether this
-                        // slot holds a tensor: `n: int` and `buf: Buffer<..>`
-                        // are `I64` slots like any weight.
-                        let kind = field_kind_of_annotation(type_ann, &|s| {
-                            self.resolve_sym(s).to_string()
-                        });
+                        let kind = match modifier {
+                            nsl_ast::decl::FieldModifier::Buffer => FieldKind::Buffer,
+                            _ => field_kind_of_annotation(&self.arena, type_ann, &|s| {
+                                self.resolve_sym(s).to_string()
+                            }),
+                        };
                         fields.push(StructField {
                             name: field_name.clone(),
                             cl_type,
@@ -676,16 +695,11 @@ impl Compiler<'_> {
                         });
                         offset += size;
 
-                        // Record named non-builtin field types so nested model
-                        // traversal still works for forward references where the
-                        // referenced layout may not have been collected yet.
-                        // A bare `Param` / `Buffer` is the builtin tensor
-                        // type, not a sub-model to descend into.
-                        if let nsl_ast::types::TypeExprKind::Named(type_sym) = &type_ann.kind {
-                            let type_name = self.resolve_sym(*type_sym).to_string();
+                        if let nsl_ast::types::TypeExprKind::Named(type_sym) = *self.arena.type_kind(type_ann) {
+                            let type_name = self.resolve_sym(type_sym).to_string();
                             let is_builtin_named = matches!(
                                 type_name.as_str(),
-                                "Tensor" | "Param" | "Buffer" | "int" | "float" | "bool" | "str"
+                                "Tensor" | "int" | "float" | "bool" | "str"
                             );
                             if !is_builtin_named {
                                 field_type_map.insert(field_name, type_name);
@@ -695,48 +709,38 @@ impl Compiler<'_> {
                 }
 
                 // Check for layer decorators on members
-                for member in &md.members {
+                for member in self.arena.model_members(md.members).to_vec() {
                     if let nsl_ast::decl::ModelMember::LayerDecl {
                         name: field_sym,
                         decorators,
                         ..
                     } = member
                     {
-                        for deco in decorators {
-                            // M32: @moe decorator extraction (+ v2.4 activation parse).
-                            // Errors out of extract_moe_decorator are
-                            // INVALID-VALUE-FATAL (e.g. `@moe(activation="gleu")`):
-                            // surface them as CodegenError so the build
-                            // fails LOUDLY rather than silently defaulting.
-                            if deco.name.len() == 1 && self.resolve_sym(deco.name[0]) == "moe" {
+                        for deco in self.arena.decorators(decorators).to_vec() {
+                            let deco_name = self.arena.symbols(deco.name).to_vec();
+                            #[cfg(feature = "experimental-cpdt")]
+                            if deco_name.len() == 1 && self.resolve_sym(deco_name[0]) == "moe" {
                                 let extracted = crate::moe::extract_moe_decorator(
-                                    std::slice::from_ref(deco),
+                                    &self.arena,
+                                    std::slice::from_ref(&deco),
                                     &|sym| self.resolve_sym(sym),
                                 )
                                 .map_err(crate::error::CodegenError::new)?;
                                 if let Some(info) = extracted {
                                     let model_name = self.resolve_sym(md.name).to_string();
-                                    let layer_name_str = self.resolve_sym(*field_sym).to_string();
+                                    let layer_name_str = self.resolve_sym(field_sym).to_string();
                                     let layer_key = format!("{}.{}", model_name, layer_name_str);
                                     self.features.moe_configs.insert(layer_key, info);
                                 }
                             }
-                            // P1 Muon item 6: @param_role("embedding"|"head"|"hidden")
-                            // — explicit optimizer-routing role for a model
-                            // tensor field. Invalid or missing role string is
-                            // INVALID-VALUE-FATAL (same policy as @moe): a
-                            // typo'd role silently falling back to structural
-                            // inference would misroute the param without a
-                            // trace.
-                            if deco.name.len() == 1 && self.resolve_sym(deco.name[0]) == "param_role"
+                            if deco_name.len() == 1 && self.resolve_sym(deco_name[0]) == "param_role"
                             {
                                 let role = deco
                                     .args
-                                    .as_ref()
-                                    .and_then(|args| args.first())
-                                    .and_then(|a| match &a.value.kind {
+                                    .and_then(|args| self.arena.args(args).first().copied())
+                                    .and_then(|a| match *self.arena.expr_kind(a.value) {
                                         nsl_ast::expr::ExprKind::StringLiteral(s) => {
-                                            Some(s.clone())
+                                            Some(self.arena.str(s).to_owned())
                                         }
                                         _ => None,
                                     })
@@ -756,7 +760,7 @@ impl Compiler<'_> {
                                     )));
                                 }
                                 let model_name = self.resolve_sym(md.name).to_string();
-                                let layer_name_str = self.resolve_sym(*field_sym).to_string();
+                                let layer_name_str = self.resolve_sym(field_sym).to_string();
                                 self.models
                                     .model_field_roles
                                     .entry(model_name)
@@ -764,59 +768,63 @@ impl Compiler<'_> {
                                     .insert(layer_name_str, role);
                             }
                             // M34: @context_parallel decorator extraction
-                            if deco.name.len() == 1
-                                && self.resolve_sym(deco.name[0]) == "context_parallel"
+                            #[cfg(feature = "experimental-cpdt")]
+                            if deco_name.len() == 1
+                                && self.resolve_sym(deco_name[0]) == "context_parallel"
                                 && let Some(info) =
                                     crate::context_parallel::extract_context_parallel_decorator(
-                                        std::slice::from_ref(deco),
+                                        &self.arena,
+                                        std::slice::from_ref(&deco),
                                         &|sym| self.resolve_sym(sym),
                                     )
                             {
                                 let model_name = self.resolve_sym(md.name).to_string();
-                                let layer_name_str = self.resolve_sym(*field_sym).to_string();
+                                let layer_name_str = self.resolve_sym(field_sym).to_string();
                                 let layer_key = format!("{}.{}", model_name, layer_name_str);
                                 self.features
                                     .context_parallel_configs
                                     .insert(layer_key, info);
                             }
                             // M33: @speculative decorator extraction
-                            if deco.name.len() == 1
-                                && self.resolve_sym(deco.name[0]) == "speculative"
+                            #[cfg(feature = "experimental-cfie")]
+                            if deco_name.len() == 1
+                                && self.resolve_sym(deco_name[0]) == "speculative"
                                 && let Some(info) =
                                     crate::speculative::extract_speculative_decorator(
-                                        std::slice::from_ref(deco),
+                                        &self.arena,
+                                        std::slice::from_ref(&deco),
                                         &|sym| self.resolve_sym(sym),
                                     )
                             {
                                 let model_name = self.resolve_sym(md.name).to_string();
-                                let layer_name_str = self.resolve_sym(*field_sym).to_string();
+                                let layer_name_str = self.resolve_sym(field_sym).to_string();
                                 let layer_key = format!("{}.{}", model_name, layer_name_str);
                                 self.features.speculative_configs.insert(layer_key, info);
                             }
                             // M43b: @pipeline decorator extraction
-                            if deco.name.len() == 1 && self.resolve_sym(deco.name[0]) == "pipeline"
+                            if deco_name.len() == 1 && self.resolve_sym(deco_name[0]) == "pipeline"
                             {
                                 let mut stages = 4usize; // default
                                 let mut schedule_type = crate::pipeline::ScheduleType::OneF1B;
                                 let mut checkpoint_stages = true;
-                                if let Some(ref args) = deco.args {
-                                    for arg in args {
-                                        if let Some(ref name_sym) = arg.name {
-                                            let key = self.resolve_sym(*name_sym).to_string();
+                                if let Some(args) = deco.args {
+                                    for arg in self.arena.args(args) {
+                                        if let Some(name_sym) = arg.name {
+                                            let key = self.resolve_sym(name_sym).to_string();
                                             match key.as_str() {
                                                 "stages" => {
                                                     if let nsl_ast::expr::ExprKind::IntLiteral(v) =
-                                                        &arg.value.kind
+                                                        *self.arena.expr_kind(arg.value)
                                                     {
-                                                        stages = *v as usize;
+                                                        stages = v as usize;
                                                     }
                                                 }
                                                 "schedule" => {
                                                     if let nsl_ast::expr::ExprKind::StringLiteral(
                                                         s,
-                                                    ) = &arg.value.kind
+                                                    ) = *self.arena.expr_kind(arg.value)
                                                     {
-                                                        schedule_type = match s.as_str() {
+                                                        schedule_type = match self.arena.str(s) {
                                                             "gpipe" => crate::pipeline::ScheduleType::GPipe,
                                                             _ => crate::pipeline::ScheduleType::OneF1B,
                                                         };
@@ -824,9 +832,9 @@ impl Compiler<'_> {
                                                 }
                                                 "checkpoint_stages" => {
                                                     if let nsl_ast::expr::ExprKind::BoolLiteral(b) =
-                                                        &arg.value.kind
+                                                        *self.arena.expr_kind(arg.value)
                                                     {
-                                                        checkpoint_stages = *b;
+                                                        checkpoint_stages = b;
                                                     }
                                                 }
                                                 _ => {}
@@ -892,16 +900,11 @@ impl Compiler<'_> {
 /// like `zeros([H, W])`, `ones([H, W])`, `randn([H, W])`, `full([H, W], v)`.
 /// Returns `None` if the initializer is not a recognised shape-bearing call
 /// or the shape list contains non-integer literals.
-fn extract_shape_from_tensor_init<F>(expr: &Expr, resolve: &F) -> Option<Vec<i64>>
+fn extract_shape_from_tensor_init<F>(arena: &AstArena, expr: ExprId, resolve: &F) -> Option<Vec<i64>>
 where
     F: Fn(nsl_ast::Symbol) -> String,
 {
-    // Stage-2A: peel a top-level scalar scale — `randn([64, 128]) * 0.15` is
-    // the dominant field-init idiom and previously derived NO shape. Sound
-    // only for elementwise ARITHMETIC with a scalar-literal operand (shape =
-    // the tensor side); the op whitelist keeps the argument local instead of
-    // leaning on the type checker to reject scalar MatMul/Is/In.
-    if let ExprKind::BinaryOp { op, left, right } = &expr.kind {
+    if let ExprKind::BinaryOp { op, left, right } = *arena.expr_kind(expr) {
         use nsl_ast::operator::BinOp;
         if !matches!(
             op,
@@ -909,48 +912,41 @@ where
         ) {
             return None;
         }
-        // Item 4: a ONE-ELEMENT tensor init counts as the scalar side too.
-        // `randn([49152, 512]) * full([1], 0.02)` is what
-        // `models/coder50m/model.nsl` actually writes, and the literal-only
-        // rule derived no shape for it — so the production LM head's dims were
-        // invisible to every consumer of `model_field_dims`, including the
-        // inference this item adds. Broadcasting a 1-element tensor over the
-        // other operand yields the other operand's shape, so taking that side
-        // is exact rather than approximate.
-        let is_scalar_side = |e: &Expr| {
-            matches!(e.kind, ExprKind::IntLiteral(_) | ExprKind::FloatLiteral(_))
-                || extract_shape_from_tensor_init(e, resolve)
+        let is_scalar_side = |e: ExprId| {
+            matches!(*arena.expr_kind(e), ExprKind::IntLiteral(_) | ExprKind::FloatLiteral(_))
+                || extract_shape_from_tensor_init(arena, e, resolve)
                     .is_some_and(|s| s.iter().product::<i64>() == 1)
         };
         if is_scalar_side(right) {
-            return extract_shape_from_tensor_init(left, resolve);
+            return extract_shape_from_tensor_init(arena, left, resolve);
         }
         if is_scalar_side(left) {
-            return extract_shape_from_tensor_init(right, resolve);
+            return extract_shape_from_tensor_init(arena, right, resolve);
         }
         return None;
     }
-    let ExprKind::Call { callee, args } = &expr.kind else {
+    let ExprKind::Call { callee, args } = *arena.expr_kind(expr) else {
         return None;
     };
-    let ExprKind::Ident(sym) = &callee.kind else {
+    let ExprKind::Ident(sym) = *arena.expr_kind(callee) else {
         return None;
     };
-    let fname = resolve(*sym);
+    let fname = resolve(sym);
     if !matches!(
         fname.as_str(),
         "zeros" | "ones" | "randn" | "rand" | "full" | "arange"
     ) {
         return None;
     }
-    let first = args.first()?;
-    let ExprKind::ListLiteral(items) = &first.value.kind else {
+    let first = arena.args(args).first()?;
+    let ExprKind::ListLiteral(items) = *arena.expr_kind(first.value) else {
         return None;
     };
-    let mut shape = Vec::with_capacity(items.len());
-    for item in items {
-        if let ExprKind::IntLiteral(n) = &item.kind {
-            shape.push(*n);
+    let item_slice = arena.exprs(items);
+    let mut shape = Vec::with_capacity(item_slice.len());
+    for &item in item_slice {
+        if let ExprKind::IntLiteral(n) = *arena.expr_kind(item) {
+            shape.push(n);
         } else {
             return None;
         }

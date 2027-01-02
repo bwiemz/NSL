@@ -28,12 +28,14 @@ pub fn parse(tokens: &[Token], interner: &mut Interner) -> ParseResult {
     }
 
     let span = match (stmts.first(), stmts.last()) {
-        (Some(first), Some(last)) => first.span.merge(last.span),
+        (Some(&first), Some(&last)) => p.arena.stmt_span(first).merge(p.arena.stmt_span(last)),
         _ => Span::DUMMY,
     };
 
+    let stmts = p.arena.alloc_stmts(stmts);
+    let arena = std::mem::take(&mut p.arena);
     ParseResult {
-        module: Module { stmts, span },
+        module: Module::new(arena, stmts, span),
         diagnostics: p.finish(),
     }
 }

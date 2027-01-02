@@ -106,7 +106,7 @@ fn converted(ptr: i64, dtype: u16) -> i64 {
 /// An owned f32 copy of the host tensor `ptr`.
 pub(crate) fn widen(ptr: i64) -> i64 {
     // A trace does not see the copy. (`narrow`'s result is one it does see.)
-    #[cfg(feature = "interop")]
+    #[cfg(feature = "interop-onnx")]
     let _untraced = crate::trace::TracePause::new();
     converted(ptr, DTYPE_F32)
 }
@@ -121,7 +121,7 @@ pub(crate) fn narrow(wide: i64, dtype: u16) -> i64 {
 /// What `run` does is recorded neither on the tape nor in a trace.
 pub(crate) fn unrecorded<R>(run: impl FnOnce() -> R) -> R {
     let _untaped = TapePause::new();
-    #[cfg(feature = "interop")]
+    #[cfg(feature = "interop-onnx")]
     let _untraced = crate::trace::TracePause::new();
     run()
 }

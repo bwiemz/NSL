@@ -20,8 +20,9 @@
 //! again, its link goes back to Unknown and the matching assertion here goes
 //! red — BEFORE the leak has to be re-measured on hardware.
 
-use nsl_ast::expr::{Expr, ExprKind};
+use nsl_ast::expr::ExprKind;
 use nsl_ast::stmt::StmtKind;
+use nsl_ast::{AstArena, ExprId, PatternId};
 use nsl_errors::FileId;
 use nsl_lexer::Interner;
 use nsl_semantic::types::Type;
@@ -41,11 +42,12 @@ fn type_of_let_init(src: &str, name: &str) -> Type {
 
     // Find the initializer expression id BEFORE analysis moves the module.
     let mut init_id = None;
-    for stmt in &parse_result.module.stmts {
-        if let StmtKind::VarDecl { pattern, value: Some(value), .. } = &stmt.kind
-            && pattern_name(pattern, &interner).as_deref() == Some(name)
+    let arena = &parse_result.module.arena;
+    for &stmt in parse_result.module.stmts() {
+        if let StmtKind::VarDecl { pattern, value: Some(value), .. } = *arena.stmt_kind(stmt)
+            && pattern_name(arena, pattern, &interner).as_deref() == Some(name)
         {
-            init_id = Some(value.id);
+            init_id = Some(arena.expr_id(value));
         }
     }
     let init_id = init_id.unwrap_or_else(|| panic!("no `let {name} = ...` in snippet"));
@@ -58,9 +60,9 @@ fn type_of_let_init(src: &str, name: &str) -> Type {
         .unwrap_or_else(|| panic!("no type recorded for `let {name}` initializer"))
 }
 
-fn pattern_name(pattern: &nsl_ast::pattern::Pattern, interner: &Interner) -> Option<String> {
+fn pattern_name(arena: &AstArena, pattern: PatternId, interner: &Interner) -> Option<String> {
     use nsl_ast::pattern::PatternKind;
-    match &pattern.kind {
+    match *arena.pattern_kind(pattern) {
         PatternKind::Ident(sym) => interner.resolve(sym.0).map(|s| s.to_string()),
         _ => None,
     }
@@ -149,15 +151,16 @@ fn the_gqa_expand_contiguous_reshape_chain_stays_tensor_typed_end_to_end() {
     let (tokens, _) = nsl_lexer::tokenize(&src, FileId(0), &mut interner);
     let parse_result = nsl_parser::parse(&tokens, &mut interner);
     let mut chain_ids = Vec::new();
-    for stmt in &parse_result.module.stmts {
-        if let StmtKind::VarDecl { pattern, value: Some(value), .. } = &stmt.kind
-            && pattern_name(pattern, &interner).as_deref() == Some("k_exp")
+    let arena = &parse_result.module.arena;
+    for &stmt in parse_result.module.stmts() {
+        if let StmtKind::VarDecl { pattern, value: Some(value), .. } = *arena.stmt_kind(stmt)
+            && pattern_name(arena, pattern, &interner).as_deref() == Some("k_exp")
         {
-            let mut cur: &Expr = value;
+            let mut cur: ExprId = value;
             loop {
-                chain_ids.push(cur.id);
-                let ExprKind::Call { callee, .. } = &cur.kind else { break };
-                let ExprKind::MemberAccess { object, .. } = &callee.kind else { break };
+                chain_ids.push(arena.expr_id(cur));
+                let ExprKind::Call { callee, .. } = *arena.expr_kind(cur) else { break };
+                let ExprKind::MemberAccess { object, .. } = *arena.expr_kind(callee) else { break };
                 cur = object;
             }
         }

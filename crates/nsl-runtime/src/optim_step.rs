@@ -84,7 +84,7 @@ fn in_place_operands<const N: usize>(handles: [i64; N]) -> Option<Operands<N>> {
     if crate::autodiff::is_recording() {
         return None;
     }
-    #[cfg(feature = "interop")]
+    #[cfg(feature = "interop-onnx")]
     if crate::trace::is_tracing() {
         return None;
     }
@@ -346,6 +346,57 @@ pub extern "C" fn nsl_optim_sgd_step(
         }
     }
     1
+}
+
+/// Zero a gradient tensor buffer (`nsl_grad_zero`) — shared by core Muon/AdamW
+/// training and ZeRO paths.
+#[unsafe(no_mangle)]
+pub extern "C" fn nsl_grad_zero(grad_ptr: i64, num_elems: i64) -> i64 {
+    if grad_ptr == 0 {
+        return -1;
+    }
+
+    let tensor = NslTensor::from_ptr_ref(grad_ptr);
+    let n = num_elems as usize;
+
+    let byte_width = match tensor.dtype {
+        0 => 8usize, // f64
+        1 => 4,      // f32
+        2 | 3 => 2,  // f16/bf16
+        4..=6 => 1,  // i8/fp8
+        9 => 4,      // i32 (DTYPE_I32)
+        _ => 8,      // default to f64 width
+    };
+    let total_bytes = n * byte_width;
+
+    if tensor.device != 0 {
+        if tensor.dtype != 1 {
+            crate::nsl_log!(
+                WARN,
+                "nsl",
+                "nsl: nsl_grad_zero: GPU grad buffer must be f32 (dtype 1), \
+                 got dtype {}; refusing",
+                tensor.dtype
+            );
+            return -1;
+        }
+        #[cfg(feature = "cuda")]
+        {
+            crate::cuda::inner::memset_d8(tensor.data, total_bytes);
+            return 0;
+        }
+        #[cfg(not(feature = "cuda"))]
+        {
+            crate::nsl_log!(WARN, "nsl", "nsl: nsl_grad_zero: GPU tensor requires the cuda feature");
+            return -1;
+        }
+    }
+
+    unsafe {
+        std::ptr::write_bytes(tensor.data as *mut u8, 0, total_bytes);
+    }
+
+    0
 }
 
 #[cfg(test)]

@@ -1,3 +1,4 @@
+#![cfg(feature = "experimental-wggo")]
 //! Renders WGGO decision explanations (PDF §3.3) from a [`WggoPlan`].
 //!
 //! Pure rendering — takes a plan and returns the human-readable

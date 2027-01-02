@@ -6,9 +6,9 @@
 //! `sqrt(x)` on possibly-negative args, and division by potentially-zero tensors.
 
 use std::collections::HashMap;
-use nsl_ast::expr::{Expr, ExprKind};
+use nsl_ast::expr::ExprKind;
 use nsl_ast::stmt::{StmtKind, Block};
-use nsl_ast::{Module, Symbol};
+use nsl_ast::{AstArena, ExprId, Module, StmtId, Symbol};
 use nsl_errors::Diagnostic;
 use nsl_lexer::Interner;
 
@@ -131,30 +131,31 @@ impl NanAnalyzer {
     /// that variable is marked with the inferred constraint. Subsequent calls to
     /// log/sqrt/div are checked against those constraints.
     pub fn analyze_module(&mut self, module: &Module, interner: &Interner) {
-        for stmt in &module.stmts {
-            self.walk_stmt(stmt, interner);
+        let arena = &module.arena;
+        for &stmt in module.stmts() {
+            self.walk_stmt(arena, stmt, interner);
         }
     }
 
     /// Walk a single statement, descending into function bodies and blocks.
-    fn walk_stmt(&mut self, stmt: &nsl_ast::stmt::Stmt, interner: &Interner) {
-        match &stmt.kind {
-            StmtKind::FnDef(fndef) => {
+    fn walk_stmt(&mut self, arena: &AstArena, stmt: StmtId, interner: &Interner) {
+        match *arena.stmt_kind(stmt) {
+            StmtKind::FnDef(ref fndef) => {
                 // Reset constraints per function body (local scope)
                 let saved = self.constraints.clone();
-                self.walk_block(&fndef.body, interner);
+                self.walk_block(arena, &fndef.body, interner);
                 self.constraints = saved;
             }
-            StmtKind::ModelDef(modeldef) => {
-                for member in &modeldef.members {
-                    match member {
-                        nsl_ast::decl::ModelMember::Method(fndef, _) => {
+            StmtKind::ModelDef(ref modeldef) => {
+                for member in arena.model_members(modeldef.members) {
+                    match *member {
+                        nsl_ast::decl::ModelMember::Method(ref fndef, _) => {
                             let saved = self.constraints.clone();
-                            self.walk_block(&fndef.body, interner);
+                            self.walk_block(arena, &fndef.body, interner);
                             self.constraints = saved;
                         }
                         nsl_ast::decl::ModelMember::LayerDecl { init: Some(expr), .. } => {
-                            self.walk_expr(expr, interner);
+                            self.walk_expr(arena, expr, interner);
                         }
                         _ => {}
                     }
@@ -163,81 +164,83 @@ impl NanAnalyzer {
             StmtKind::VarDecl { pattern, value: Some(val_expr), .. } => {
                 // If the RHS is a function call that produces a known constraint,
                 // propagate it to the LHS binding.
-                if let Some(constraint) = self.expr_constraint(val_expr, interner)
-                    && let nsl_ast::pattern::PatternKind::Ident(sym) = &pattern.kind
+                if let Some(constraint) = self.expr_constraint(arena, val_expr, interner)
+                    && let nsl_ast::pattern::PatternKind::Ident(sym) = *arena.pattern_kind(pattern)
                     && constraint != ValueConstraint::Unconstrained
                 {
-                    self.set_constraint(*sym, constraint);
+                    self.set_constraint(sym, constraint);
                 }
                 // Also check the RHS expression itself for risky calls
-                self.walk_expr(val_expr, interner);
+                self.walk_expr(arena, val_expr, interner);
             }
-            StmtKind::If { condition, then_block, elif_clauses, else_block } => {
-                self.walk_expr(condition, interner);
-                self.walk_block(then_block, interner);
-                for (cond, block) in elif_clauses {
-                    self.walk_expr(cond, interner);
-                    self.walk_block(block, interner);
+            StmtKind::If { condition, ref then_block, elif_clauses, ref else_block } => {
+                self.walk_expr(arena, condition, interner);
+                self.walk_block(arena, then_block, interner);
+                for &(cond, ref body) in arena.elifs(elif_clauses) {
+                    self.walk_expr(arena, cond, interner);
+                    self.walk_block(arena, body, interner);
                 }
                 if let Some(eb) = else_block {
-                    self.walk_block(eb, interner);
+                    self.walk_block(arena, eb, interner);
                 }
             }
-            StmtKind::For { iterable, body, .. } => {
-                self.walk_expr(iterable, interner);
-                self.walk_block(body, interner);
+            StmtKind::For { iterable, ref body, .. } => {
+                self.walk_expr(arena, iterable, interner);
+                self.walk_block(arena, body, interner);
             }
-            StmtKind::While { condition, body } => {
-                self.walk_expr(condition, interner);
-                self.walk_block(body, interner);
+            StmtKind::While { condition, ref body } => {
+                self.walk_expr(arena, condition, interner);
+                self.walk_block(arena, body, interner);
             }
-            StmtKind::WhileLet { expr, body, .. } => {
-                self.walk_expr(expr, interner);
-                self.walk_block(body, interner);
+            StmtKind::WhileLet { expr, ref body, .. } => {
+                self.walk_expr(arena, expr, interner);
+                self.walk_block(arena, body, interner);
             }
             StmtKind::Assign { target, value, .. } => {
-                if let Some(constraint) = self.expr_constraint(value, interner)
-                    && let ExprKind::Ident(sym) = &target.kind
+                if let Some(constraint) = self.expr_constraint(arena, value, interner)
+                    && let ExprKind::Ident(sym) = *arena.expr_kind(target)
                     && constraint != ValueConstraint::Unconstrained
                 {
-                    self.set_constraint(*sym, constraint);
+                    self.set_constraint(sym, constraint);
                 }
-                self.walk_expr(value, interner);
+                self.walk_expr(arena, value, interner);
             }
             StmtKind::Return(Some(expr)) | StmtKind::Expr(expr) => {
-                self.walk_expr(expr, interner);
+                self.walk_expr(arena, expr, interner);
             }
             _ => {}
         }
     }
 
-    fn walk_block(&mut self, block: &Block, interner: &Interner) {
-        for stmt in &block.stmts {
-            self.walk_stmt(stmt, interner);
+    fn walk_block(&mut self, arena: &AstArena, block: &Block, interner: &Interner) {
+        for &stmt in arena.stmts(block.stmts) {
+            self.walk_stmt(arena, stmt, interner);
         }
     }
 
     /// Recursively walk an expression, checking calls for NaN risks.
-    fn walk_expr(&mut self, expr: &Expr, interner: &Interner) {
-        match &expr.kind {
+    fn walk_expr(&mut self, arena: &AstArena, expr: ExprId, interner: &Interner) {
+        let span = arena.expr_span(expr);
+        match *arena.expr_kind(expr) {
             ExprKind::Call { callee, args, .. } => {
                 // Resolve callee name (handles both `log(x)` and `x.log()`)
-                let func_name = self.resolve_call_name(callee, interner)
-                    .or_else(|| self.resolve_method_name(callee, interner));
+                let func_name = self.resolve_call_name(arena, callee, interner)
+                    .or_else(|| self.resolve_method_name(arena, callee, interner));
 
                 if let Some(ref name) = func_name {
-                    let arg_syms: Vec<Symbol> = args.iter().filter_map(|a| {
-                        if let ExprKind::Ident(sym) = &a.value.kind {
-                            Some(*sym)
+                    let arg_slice = arena.args(args);
+                    let arg_syms: Vec<Symbol> = arg_slice.iter().filter_map(|a| {
+                        if let ExprKind::Ident(sym) = *arena.expr_kind(a.value) {
+                            Some(sym)
                         } else {
                             None
                         }
                     }).collect();
 
                     // For method calls like x.log(), prepend the receiver as first arg
-                    let effective_syms = if let ExprKind::MemberAccess { object, .. } = &callee.kind {
-                        if let ExprKind::Ident(sym) = &object.kind {
-                            let mut syms = vec![*sym];
+                    let effective_syms = if let ExprKind::MemberAccess { object, .. } = *arena.expr_kind(callee) {
+                        if let ExprKind::Ident(sym) = *arena.expr_kind(object) {
+                            let mut syms = vec![sym];
                             syms.extend(arg_syms.iter());
                             syms
                         } else {
@@ -247,79 +250,79 @@ impl NanAnalyzer {
                         arg_syms.clone()
                     };
 
-                    if let Some(diag) = self.check_call_risk(name, &effective_syms, expr.span) {
+                    if let Some(diag) = self.check_call_risk(name, &effective_syms, span) {
                         self.diagnostics.push(diag);
                     }
 
                     // Detect log(softmax(x)) — should use log_softmax instead
                     if name == "log"
-                        && let Some(inner) = args.first()
-                        && self.is_call_to(&inner.value, "softmax", interner)
+                        && let Some(inner) = arg_slice.first()
+                        && self.is_call_to(arena, inner.value, "softmax", interner)
                     {
                         self.diagnostics.push(
                             Diagnostic::warning("log(softmax(x)) is numerically unstable — use log_softmax(x) instead")
-                                .with_label(expr.span, "here")
+                                .with_label(span, "here")
                         );
                     }
                 }
 
                 // Walk into argument sub-expressions
-                for arg in args {
-                    self.walk_expr(&arg.value, interner);
+                for arg in arena.args(args) {
+                    self.walk_expr(arena, arg.value, interner);
                 }
             }
             ExprKind::BinaryOp { op, left, right } => {
                 // Check a / b where b may be zero
                 if matches!(op, nsl_ast::operator::BinOp::Div)
-                    && let ExprKind::Ident(sym) = &right.kind
+                    && let ExprKind::Ident(sym) = *arena.expr_kind(right)
                 {
-                    let c = self.get_constraint(sym);
+                    let c = self.get_constraint(&sym);
                     if c != ValueConstraint::StrictlyPositive {
                         self.diagnostics.push(
                             Diagnostic::warning("division by value that may be zero — Inf risk")
-                                .with_label(expr.span, "here")
+                                .with_label(span, "here")
                         );
                     }
                 }
-                self.walk_expr(left, interner);
-                self.walk_expr(right, interner);
+                self.walk_expr(arena, left, interner);
+                self.walk_expr(arena, right, interner);
             }
             ExprKind::UnaryOp { op: _, operand } => {
-                self.walk_expr(operand, interner);
+                self.walk_expr(arena, operand, interner);
             }
             ExprKind::Pipe { left, right } => {
-                self.walk_expr(left, interner);
-                self.walk_expr(right, interner);
+                self.walk_expr(arena, left, interner);
+                self.walk_expr(arena, right, interner);
             }
             ExprKind::MemberAccess { object, .. } => {
-                self.walk_expr(object, interner);
+                self.walk_expr(arena, object, interner);
             }
             ExprKind::ListLiteral(exprs) | ExprKind::TupleLiteral(exprs) => {
-                for e in exprs {
-                    self.walk_expr(e, interner);
+                for &e in arena.exprs(exprs) {
+                    self.walk_expr(arena, e, interner);
                 }
             }
             ExprKind::Subscript { object, .. } => {
-                self.walk_expr(object, interner);
+                self.walk_expr(arena, object, interner);
             }
-            ExprKind::BlockExpr(block) => {
-                self.walk_block(block, interner);
+            ExprKind::BlockExpr(ref block) => {
+                self.walk_block(arena, block, interner);
             }
             ExprKind::IfExpr { condition, then_expr, else_expr } => {
-                self.walk_expr(condition, interner);
-                self.walk_expr(then_expr, interner);
-                self.walk_expr(else_expr, interner);
+                self.walk_expr(arena, condition, interner);
+                self.walk_expr(arena, then_expr, interner);
+                self.walk_expr(arena, else_expr, interner);
             }
             ExprKind::Lambda { body, .. } => {
-                self.walk_expr(body, interner);
+                self.walk_expr(arena, body, interner);
             }
             _ => {}
         }
     }
 
     /// Try to extract a simple function name from a callee expression.
-    fn resolve_call_name(&self, callee: &Expr, interner: &Interner) -> Option<String> {
-        match &callee.kind {
+    fn resolve_call_name(&self, arena: &AstArena, callee: ExprId, interner: &Interner) -> Option<String> {
+        match *arena.expr_kind(callee) {
             ExprKind::Ident(sym) => {
                 interner.resolve(sym.0).map(|s| s.to_string())
             }
@@ -328,8 +331,8 @@ impl NanAnalyzer {
     }
 
     /// Resolve a method call name from `x.method(...)` patterns.
-    fn resolve_method_name(&self, callee: &Expr, interner: &Interner) -> Option<String> {
-        if let ExprKind::MemberAccess { member, .. } = &callee.kind {
+    fn resolve_method_name(&self, arena: &AstArena, callee: ExprId, interner: &Interner) -> Option<String> {
+        if let ExprKind::MemberAccess { member, .. } = *arena.expr_kind(callee) {
             interner.resolve(member.0).map(|s| s.to_string())
         } else {
             None
@@ -337,9 +340,9 @@ impl NanAnalyzer {
     }
 
     /// Check if an expression is a call to a specific function name.
-    fn is_call_to(&self, expr: &Expr, name: &str, interner: &Interner) -> bool {
-        if let ExprKind::Call { callee, .. } = &expr.kind {
-            self.resolve_call_name(callee, interner)
+    fn is_call_to(&self, arena: &AstArena, expr: ExprId, name: &str, interner: &Interner) -> bool {
+        if let ExprKind::Call { callee, .. } = *arena.expr_kind(expr) {
+            self.resolve_call_name(arena, callee, interner)
                 .map(|n| n == name)
                 .unwrap_or(false)
         } else {
@@ -348,27 +351,27 @@ impl NanAnalyzer {
     }
 
     /// Infer the constraint of an expression — used for let-binding propagation.
-    fn expr_constraint(&self, expr: &Expr, interner: &Interner) -> Option<ValueConstraint> {
-        match &expr.kind {
+    fn expr_constraint(&self, arena: &AstArena, expr: ExprId, interner: &Interner) -> Option<ValueConstraint> {
+        match *arena.expr_kind(expr) {
             ExprKind::Call { callee, .. } => {
-                let name = self.resolve_call_name(callee, interner)
-                    .or_else(|| self.resolve_method_name(callee, interner));
+                let name = self.resolve_call_name(arena, callee, interner)
+                    .or_else(|| self.resolve_method_name(arena, callee, interner));
                 name.map(|n| self.infer_constraint(&n))
             }
             // `relu(x) + eps` or `abs(x) + 1e-6` — adding a positive constant
             // to a NonNegative value produces StrictlyPositive
             ExprKind::BinaryOp { op: nsl_ast::operator::BinOp::Add, left, right } => {
-                let lc = self.expr_constraint(left, interner);
-                let rc = self.expr_constraint(right, interner);
-                let l_positive = matches!(&right.kind, ExprKind::FloatLiteral(v) if *v > 0.0)
-                    || matches!(&right.kind, ExprKind::IntLiteral(v) if *v > 0);
+                let lc = self.expr_constraint(arena, left, interner);
+                let rc = self.expr_constraint(arena, right, interner);
+                let l_positive = matches!(*arena.expr_kind(right), ExprKind::FloatLiteral(v) if v > 0.0)
+                    || matches!(*arena.expr_kind(right), ExprKind::IntLiteral(v) if v > 0);
                 let r_non_neg = matches!(lc, Some(ValueConstraint::NonNegative | ValueConstraint::StrictlyPositive));
                 if r_non_neg && l_positive {
                     return Some(ValueConstraint::StrictlyPositive);
                 }
                 // Symmetric: eps + relu(x)
-                let r_positive = matches!(&left.kind, ExprKind::FloatLiteral(v) if *v > 0.0)
-                    || matches!(&left.kind, ExprKind::IntLiteral(v) if *v > 0);
+                let r_positive = matches!(*arena.expr_kind(left), ExprKind::FloatLiteral(v) if v > 0.0)
+                    || matches!(*arena.expr_kind(left), ExprKind::IntLiteral(v) if v > 0);
                 let l_non_neg = matches!(rc, Some(ValueConstraint::NonNegative | ValueConstraint::StrictlyPositive));
                 if l_non_neg && r_positive {
                     return Some(ValueConstraint::StrictlyPositive);
@@ -377,7 +380,7 @@ impl NanAnalyzer {
             }
             // x * x is always NonNegative
             ExprKind::BinaryOp { op: nsl_ast::operator::BinOp::Mul, left, right } => {
-                if let (ExprKind::Ident(a), ExprKind::Ident(b)) = (&left.kind, &right.kind)
+                if let (ExprKind::Ident(a), ExprKind::Ident(b)) = (arena.expr_kind(left), arena.expr_kind(right))
                     && a == b
                 {
                     return Some(ValueConstraint::NonNegative);
@@ -385,7 +388,7 @@ impl NanAnalyzer {
                 None
             }
             ExprKind::Ident(sym) => {
-                let c = self.get_constraint(sym);
+                let c = self.get_constraint(&sym);
                 if c != ValueConstraint::Unconstrained {
                     Some(c)
                 } else {
@@ -577,18 +580,17 @@ mod tests {
         let mut interner = Interner::new();
         let x = make_sym(&mut interner, "x");
         let analyzer = NanAnalyzer::new();
-        // Build x * x expression manually
-        let x_expr = Expr { kind: ExprKind::Ident(x), span: Span::dummy(), id: nsl_ast::NodeId(0) };
-        let mul_expr = Expr {
-            kind: ExprKind::BinaryOp {
+        let mut arena = AstArena::new();
+        let x_expr = arena.alloc_expr(ExprKind::Ident(x), Span::dummy());
+        let mul_expr = arena.alloc_expr(
+            ExprKind::BinaryOp {
                 op: nsl_ast::operator::BinOp::Mul,
-                left: Box::new(x_expr.clone()),
-                right: Box::new(x_expr),
+                left: x_expr,
+                right: x_expr,
             },
-            span: Span::dummy(),
-            id: nsl_ast::NodeId(1),
-        };
-        let c = analyzer.expr_constraint(&mul_expr, &interner);
+            Span::dummy(),
+        );
+        let c = analyzer.expr_constraint(&arena, mul_expr, &interner);
         assert_eq!(c, Some(ValueConstraint::NonNegative), "x * x should be NonNegative");
     }
 }

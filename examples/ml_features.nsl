@@ -7,8 +7,8 @@ let weights: Tensor<[8, 32], f32> = zeros([8, 32])
 
 # A model with parameters
 model FeedForward(in_features: int, out_features: int):
-    linear1: Linear = Linear(in_features, out_features * 4)
-    linear2: Linear = Linear(out_features * 4, out_features)
+    param linear1: Linear = Linear(in_features, out_features * 4)
+    param linear2: Linear = Linear(out_features * 4, out_features)
 
     fn forward(self, x: Tensor) -> Tensor:
         let h = self.linear1.forward(x) |> relu

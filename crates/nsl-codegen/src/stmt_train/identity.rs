@@ -325,7 +325,6 @@ mod tests {
         // No accumulation: one micro-batch is one optimizer step.
         i.grad_accumulation_steps = 1;
         assert!(!render_train_config_record(&i).contains("sched_unit"));
-        i.grad_accumulation_steps = 4;
         // A schedule that ignores the step, or none.
         for unstepped in [Some(ResolvedScheduler::ConstantLr), None] {
             let mut j = inputs(&nd, &unstepped);

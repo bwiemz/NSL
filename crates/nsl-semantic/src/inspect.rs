@@ -16,15 +16,16 @@
 
 use nsl_ast::decl::Decorator;
 use nsl_ast::expr::ExprKind;
-use nsl_ast::Symbol;
+use nsl_ast::{AstArena, Symbol};
 use nsl_errors::Diagnostic;
 
 pub fn validate_inspect_decorator(
+    arena: &AstArena,
     deco: &Decorator,
     resolve_sym: &dyn Fn(Symbol) -> String,
     diagnostics: &mut Vec<Diagnostic>,
 ) {
-    let args = match &deco.args {
+    let args_slice = match deco.args {
         Some(a) => a,
         None => {
             diagnostics.push(
@@ -37,6 +38,7 @@ pub fn validate_inspect_decorator(
             return;
         }
     };
+    let args = arena.args(args_slice);
 
     if args.is_empty() {
         diagnostics.push(
@@ -77,24 +79,24 @@ pub fn validate_inspect_decorator(
         match aname.as_str() {
             "every" => {
                 has_every = true;
-                let ok = matches!(arg.value.kind, ExprKind::IntLiteral(n) if n > 0);
+                let ok = matches!(*arena.expr_kind(arg.value), ExprKind::IntLiteral(n) if n > 0);
                 if !ok {
                     diagnostics.push(
                         Diagnostic::error(
                             "@inspect every= must be a positive integer literal".to_string(),
                         )
-                        .with_label(arg.value.span, "not a positive int literal"),
+                        .with_label(arena.expr_span(arg.value), "not a positive int literal"),
                     );
                 }
             }
             "condition" => {
                 has_cond = true;
-                if !matches!(arg.value.kind, ExprKind::StringLiteral(_)) {
+                if !matches!(*arena.expr_kind(arg.value), ExprKind::StringLiteral(_)) {
                     diagnostics.push(
                         Diagnostic::error(
                             "@inspect condition= must be a string literal".to_string(),
                         )
-                        .with_label(arg.value.span, "not a string literal"),
+                        .with_label(arena.expr_span(arg.value), "not a string literal"),
                     );
                 }
             }

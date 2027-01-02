@@ -1,0 +1,126 @@
+# NeuralScript (NSL)
+
+> Statically typed tensor & systems language for AI models, effect/error safety, and compiled CUDA/CPU execution. Generated via `nsl doc llms`.
+
+## Quick Commands
+
+- `nsl abi`: The runtime C-ABI tables in `nsl-abi`: render the host-language mirrors
+- `nsl autotune`: Measure @autotune kernel variants on this GPU and cache the winners (roadmap item 10 — the measured path; compiles themselves never benchmark). A Measured cache record short-circuits the cost model at every subsequent compile of the same kernel on the same device
+- `nsl bench`: Run an NSL benchmark multiple times and report latency statistics
+- `nsl build`: Compile an NSL file to a native executable
+- `nsl check`: Parse and type-check an NSL file
+- `nsl convert`: Convert between checkpoint formats (.nslm ↔ .safetensors)
+- `nsl debug`: Read and analyze a tensor operation trace (.nsltrace binary)
+- `nsl doc`: Generated reference documentation: the CLI and standard-library reference pages
+- `nsl env`: The `NSL_*` environment variables the toolchain reads: list the registry, or show which are set in the current environment
+- `nsl export`: Export model to ONNX or checkpoint to safetensors
+- `nsl fmt`: Format NeuralScript source files
+- `nsl guide`: Read built-in NeuralScript language & idioms guides offline
+- `nsl init`: Initialize a new NeuralScript project (alias of `nsl new`)
+- `nsl map`: Search typed builtin and standard-library signatures
+- `nsl new`: Create a new NeuralScript project
+- `nsl profile`: Predictive performance profile for a target GPU
+- `nsl ptx-metadata`: Report static per-kernel PTX metadata (declared registers, shared memory, target SM) parsed from a synthesized `.ptx` file. Pure text analysis — no GPU or CUDA toolkit required
+- `nsl run`: Compile and execute an NSL program
+- `nsl show`: Inspect full documentation and effects for a symbol
+- `nsl test`: Run @test functions in an NSL file
+
+## Canonical Grammar Summary
+
+- Tensors: `Tensor<[B, S, D], bf16>`, `Tensor<[B, S < 4096, D], bf16>`, `Tensor<[_, D], f32>`
+- Model fields: `param w: Tensor<[D, D], bf16>`, `buffer cache: Tensor<[S, D], f32>`
+- Signatures: `fn name(x: &Tensor<[B, D], bf16>) -> Tensor<[B, D], bf16> needs { Gpu } fails { ShapeMismatch }:`
+- Capabilities: `Io`, `Fs`, `Random`, `Mutation`, `Gpu`, `Grad`, `Comm`; local handler `provide { ... }:` (`fn main()` may omit `needs` for ambient host capabilities, or declare exact `needs { Io }` with pure models like `RMSNorm`)
+- Errors: `?`, `catch { Pat => val }`, `??`, `fail Err(...)`
+- Training: `train(model: m, optimizer: AdamW(lr: 3e-4, wd: 0.01), precision: bf16):` with optional `scheduler: warmup_cosine(...)` / `cosine_anneal(...)` / `constant_lr()` (omit for fixed LR), `step(batch): return loss`, `callbacks: on_step(step, loss):` (`step` is `int`, `loss` is `Tensor`, use `let loss_val = loss.item()` or `print(loss.item())`)
+- Assertions: `assert(cond, "msg")`, `assert cond`, `assert cond, "msg"`, `assert_eq(a, b)`, `assert_close(a, b, tol)` (or `assert_close(a, b, rtol, atol)`)
+- Data loading: `load_mmap(path, dtype_tag)` + `DataLoader(tokens, batch_size=..., seq_len=..., shuffle=false, drop_last=true)`
+- AD scopes: `with grad:`, `with no_grad:`, `let (loss, dw) = grad(w):` (must end with a bare scalar loss expression, e.g. `sum(y)`, not `let loss = ...`)
+
+## Builtins
+
+- `fn zeros(shape: list<int>) -> Tensor<_, f32>` [Pure] — Create a zero-initialized tensor on CPU.
+- `fn ones(shape: list<int>) -> Tensor<_, f32>` [Pure] — Create a one-initialized tensor on CPU.
+- `fn full(shape: list<int>, value: float) -> Tensor<_, f32>` [Pure] — Create a tensor filled with `value`.
+- `fn empty(shape: list<int>) -> Tensor<_, f32>` [Pure] — Allocate an uninitialized tensor.
+- `fn rand(shape: list<int>) -> Tensor<_, f32>` [Random] — Create a uniform [0, 1) random tensor.
+- `fn randn(shape: list<int>) -> Tensor<_, f32>` [Random] — Create a standard normal random tensor.
+- `fn arange(start: int, stop: int, step: int) -> Tensor<_, f32>` [Pure] — Create a 1D arithmetic sequence tensor.
+- `fn matmul(a: Tensor, b: Tensor) -> Tensor` [Pure] — Matrix multiplication (supports batched 3D/4D broadcasting).
+- `fn sum(x: Tensor, dim: int, keepdim: bool) -> Tensor` [Pure] — Sum tensor elements globally or along `dim`.
+- `fn mean(x: Tensor, dim: int, keepdim: bool) -> Tensor` [Pure] — Arithmetic mean globally or along `dim`.
+- `fn max(x: Tensor, dim: int) -> Tensor` [Pure] — Maximum value across tensor or dimension.
+- `fn min(x: Tensor, dim: int) -> Tensor` [Pure] — Minimum value across tensor or dimension.
+- `fn argmax(x: Tensor, dim: int) -> Tensor<_, i64>` [Pure] — Indices of maximum values along `dim`.
+- `fn reshape(x: Tensor, shape: list<int>) -> Tensor` [Pure] — Reshape tensor to `shape` (one `-1` dimension allowed); also `x.reshape(shape)`.
+- `fn transpose(x: Tensor, d0: int, d1: int) -> Tensor` [Pure] — Swap dimensions `d0` and `d1`; also `x.transpose(d0, d1)`.
+- `fn cat(tensors: list<Tensor>, dim: int) -> Tensor` [Pure] — Concatenate tensors along `dim` (alias `tensor_cat`).
+- `fn stack(tensors: list<Tensor>, dim: int) -> Tensor` [Pure] — Stack tensors along a new dimension `dim`.
+- `fn slice(x: Tensor, dim: int, start: int, end: int) -> Tensor` [Pure] — Slice `x` along `dim` from `start` to `end` (alias `tensor_slice`; also `x.slice(dim, start, end)`).
+- `fn unsqueeze(x: Tensor, dim: int) -> Tensor` [Pure] — Insert size-1 axis at `dim`; also `x.unsqueeze(dim)`.
+- `fn squeeze(x: Tensor, dim: int) -> Tensor` [Pure] — Remove size-1 axis at `dim` (or all size-1 axes via `squeeze(x)` / `x.squeeze(...)`).
+- `fn contiguous(x: Tensor) -> Tensor` [Pure] — Return contiguous tensor copy if strided; also `x.contiguous()`.
+- `fn relu(x: Tensor) -> Tensor` [Pure] — Rectified linear unit activation.
+- `fn gelu(x: Tensor) -> Tensor` [Pure] — Gaussian error linear unit activation.
+- `fn silu(x: Tensor) -> Tensor` [Pure] — Sigmoid linear unit (Swish) activation.
+- `fn sigmoid(x: Tensor) -> Tensor` [Pure] — Logistic sigmoid activation.
+- `fn tanh(x: Tensor) -> Tensor` [Pure] — Hyperbolic tangent activation.
+- `fn softmax(x: Tensor, dim: int) -> Tensor` [Pure] — Normalized exponential softmax along `dim`.
+- `fn log_softmax(x: Tensor, dim: int) -> Tensor` [Pure] — Logarithm of softmax along `dim`.
+- `fn layernorm(x: Tensor, weight: Tensor, bias: Tensor, eps: float) -> Tensor` [Pure] — Layer normalization.
+- `fn rmsnorm(x: Tensor, weight: Tensor, eps: float) -> Tensor` [Pure] — Root mean square layer normalization.
+- `fn embedding_lookup(table: Tensor, indices: Tensor) -> Tensor` [Pure] — Lookup embeddings by integer token IDs.
+- `fn exp(x: Tensor) -> Tensor` [Pure] — Element-wise natural exponential.
+- `fn log(x: Tensor) -> Tensor` [Pure] — Element-wise natural logarithm.
+- `fn sqrt(x: Tensor) -> Tensor` [Pure] — Element-wise square root.
+- `fn sin(x: Tensor) -> Tensor` [Pure] — Element-wise sine.
+- `fn cos(x: Tensor) -> Tensor` [Pure] — Element-wise cosine.
+- `fn abs(x: Tensor) -> Tensor` [Pure] — Element-wise absolute value.
+- `fn sign(x: Tensor) -> Tensor` [Pure] — Element-wise sign (-1, 0, +1).
+- `fn clamp(x: Tensor, min: float, max: float) -> Tensor` [Pure] — Clamp tensor values into [min, max].
+- `fn print(value: _) -> void needs { Io }` [Io] — Write formatted value to stdout.
+- `fn read_file(path: str) -> str needs { Fs } fails { IoError }` [Fs] — Read UTF-8 text file from disk.
+- `fn write_file(path: str, content: str) -> void needs { Fs } fails { IoError }` [Fs] — Write UTF-8 text file to disk.
+- `fn model_save(model: Model, path: str) -> void needs { Fs } fails { IoError }` [Fs] — Save model checkpoint/safetensors to `path`.
+- `fn model_load(model: Model, path: str) -> void needs { Fs, Mutation } fails { IoError }` [Fs, Mutation] — Load model weights from `path` into `model` in place.
+- `fn save_safetensors(weights: dict<str, Tensor>, path: str) -> void needs { Fs } fails { IoError }` [Fs] — Save tensor dictionary to a `.safetensors` file at `path`.
+- `fn load_safetensors(path: str, device: int = 0) -> dict<str, Tensor> needs { Fs } fails { IoError }` [Fs] — Load tensor dictionary from a `.safetensors` file (`0` = CPU, `1` = CUDA).
+- `fn load_mmap(path: str, dtype: int) -> Tensor needs { Fs } fails { IoError }` [Fs] — Memory-map a flat binary token/tensor shard (`0` = f32, `1` = i32/tokens).
+- `fn DataLoader(data: Tensor, batch_size: int = 32, seq_len: int = 128, shuffle: bool = false, drop_last: bool = true) -> list<dict<str, Tensor>>` [Pure] — Create streaming batch iterator over tokenized/packed tensor data.
+- `fn len(x: _) -> int` [Pure] — Length of list, dict, or string (use `x.shape` for tensors).
+- `fn range(start: int, stop: int) -> list<int>` [Pure] — Integer sequence.
+- `fn assert(cond: bool, msg: str = "assertion failed") -> void` [Pure] — Abort if `cond` is false (`assert(cond, "msg")`, `assert cond`, or `assert cond, "msg"`).
+- `fn assert_eq(a: _, b: _) -> void` [Pure] — Assert two scalars, strings, or containers are equal (use `assert_close` for tensors).
+- `fn assert_close(a: Tensor, b: Tensor, tol: float = 1e-5, atol: float = 1e-5) -> void` [Pure] — Assert tensors `a` and `b` are close (`assert_close(a, b, tol)` or `assert_close(a, b, rtol, atol)`).
+- `fn clock() -> float` [Pure] — Monotonic wall-clock time in seconds.
+- `fn gpu_peak_bytes() -> int needs { Gpu }` [Gpu] — Peak allocated CUDA VRAM in bytes.
+
+## Standard Library Index
+
+- `nsl.compat`: compat_version
+- `nsl.data.loader`: data_version
+- `nsl.inference.generate`: @no_grad fn _decode_next_token_ng, decode_next_token, @no_grad fn _append_token_ng, append_token, @no_grad fn _generate_ng, generate, @no_grad fn _generate_cached_ng, generate_cached
+- `nsl.inference.sampling`: sample_top_k, sample_top_p, sample_greedy, apply_repetition_penalty, sample_token
+- `nsl.io`: input
+- `nsl.math`: clamp, lerp, sign, max_val, min_val
+- `nsl.nn.activations`: relu_act, gelu_act, silu_act, sigmoid_act, tanh_act, softmax_act
+- `nsl.nn.attention`: Attention
+- `nsl.nn.decoder`: SwiGLUFFN, GQAttention, DecoderBlock
+- `nsl.nn.dropout`: Dropout
+- `nsl.nn.gqa`: GroupedQueryAttention
+- `nsl.nn.layers`: Linear, Embedding, MLP
+- `nsl.nn.losses`: mse_loss, l1_loss, cross_entropy, cross_entropy_per_token, token_log_probs, bce_loss, fused_linear_ce, fused_linear_ce_nobias, fused_kl_ce
+- `nsl.nn.norms`: LayerNorm, RMSNorm
+- `nsl.nn.position`: PositionalEmbedding
+- `nsl.nn.rope`: rope_freq_table, rope_freq_table_scaled, RotaryEmbedding
+- `nsl.nn.transformer`: TransformerBlock
+- `nsl.optim.adam`: adam_step
+- `nsl.optim.adamw`: adamw_step
+- `nsl.optim.lion`: lion_step
+- `nsl.optim.muon`: muon_orthogonalize, muon_step
+- `nsl.optim.schedulers`: constant_lr, step_lr, exponential_lr, linear_decay, cosine_anneal, warmup_cosine, warmup_stable_decay, one_cycle
+- `nsl.optim.sgd`: sgd_step
+- `nsl.optim.soap`: soap_step
+- `nsl.peft`: WrgaAdapter, LoRALinear, GatedLoRA
+- `nsl.quant.ops`: _dtype_code, _gran_code, quantize, quantize_mse, quantize_calibrated, dequantize, matmul_quantized, qtensor_to_device, qtensor_memory_bytes, save_quantized_safetensors, load_quantized_safetensors, _fake_quant_mode, fake_quant, fake_quant_ste
+- `nsl.tokenize.tokenizer`: create_byte_tokenizer, encode, decode, vocab_size, save, load

@@ -40,21 +40,28 @@ pub fn analysis_to_fused_ce_configs(
 /// the codegen-side `FusedKlCeDecoratorConfig` newtype. Mirrors
 /// `analysis_to_fused_ce_configs`.
 pub fn analysis_to_fused_kl_ce_configs(
-    a: &nsl_semantic::AnalysisResult,
+    _a: &nsl_semantic::AnalysisResult,
 ) -> Vec<nsl_codegen::FusedKlCeDecoratorConfig> {
-    a.fused_kl_ce_configs
-        .iter()
-        .map(|c| nsl_codegen::FusedKlCeDecoratorConfig {
-            enabled: c.enabled,
-            vocab_size: c.vocab_size,
-            student_hidden: c.hidden_size,
-            teacher_hidden: c.teacher_hidden,
-            batch_size: c.batch_size,
-            seq_len: c.seq_len,
-            vocab_tile: c.vocab_tile,
-            distill_block_stmt_id: c.distill_block_stmt_id,
-        })
-        .collect()
+    #[cfg(not(feature = "experimental-cpkd"))]
+    {
+        Vec::new()
+    }
+    #[cfg(feature = "experimental-cpkd")]
+    {
+        _a.fused_kl_ce_configs
+            .iter()
+            .map(|c| nsl_codegen::FusedKlCeDecoratorConfig {
+                enabled: c.enabled,
+                vocab_size: c.vocab_size,
+                student_hidden: c.hidden_size,
+                teacher_hidden: c.teacher_hidden,
+                batch_size: c.batch_size,
+                seq_len: c.seq_len,
+                vocab_tile: c.vocab_tile,
+                distill_block_stmt_id: c.distill_block_stmt_id,
+            })
+            .collect()
+    }
 }
 
 /// CFTP §4.3 G2 Strategy 3 (Item 4): bridge `@pca(strategy=...)` configs
@@ -75,9 +82,16 @@ pub fn analysis_to_pca_user_strategies(
 /// `CompileOptions.csha_configs` expects. Empty when the program has no
 /// `@csha` decorators.
 pub fn analysis_to_csha_configs(
-    a: &nsl_semantic::AnalysisResult,
+    _a: &nsl_semantic::AnalysisResult,
 ) -> HashMap<String, nsl_semantic::csha::CshaConfig> {
-    a.csha_configs.iter().cloned().collect()
+    #[cfg(not(feature = "experimental-csha"))]
+    {
+        HashMap::new()
+    }
+    #[cfg(feature = "experimental-csha")]
+    {
+        _a.csha_configs.iter().cloned().collect()
+    }
 }
 
 /// Cycle-10 §5.3 paper checkpointing-aware backward (Task 6): expose
@@ -91,15 +105,23 @@ pub fn analysis_to_checkpoint_policies(
 }
 
 pub fn analysis_to_wrga_inputs(
-    a: &nsl_semantic::AnalysisResult,
+    _a: &nsl_semantic::AnalysisResult,
     ctx: &nsl_codegen::WrgaCheckContext,
 ) -> nsl_codegen::WrgaInputs {
+    #[cfg(not(feature = "experimental-wrga"))]
+    {
+        let mut inputs = nsl_codegen::WrgaInputs::default();
+        apply_wrga_check_overrides(&mut inputs, ctx);
+        return inputs;
+    }
+    #[cfg(feature = "experimental-wrga")]
+    {
     use nsl_codegen::{
         AdapterDecoratorConfig, AdapterKind, FreezeDecoratorConfig, WrgaDecoratorConfig,
         WrgaInputs,
     };
     let mut inputs = WrgaInputs {
-        wrga: a
+        wrga: _a
             .wrga_configs
             .iter()
             .map(|c| WrgaDecoratorConfig {
@@ -110,7 +132,7 @@ pub fn analysis_to_wrga_inputs(
                 custom_adapter: c.adapter_name.clone(),
             })
             .collect(),
-        freeze: a
+        freeze: _a
             .freeze_configs
             .iter()
             .map(|c| FreezeDecoratorConfig {
@@ -126,7 +148,7 @@ pub fn analysis_to_wrga_inputs(
                 }),
             })
             .collect(),
-        adapter: a
+        adapter: _a
             .adapter_configs
             .iter()
             .map(|c| AdapterDecoratorConfig {
@@ -145,6 +167,7 @@ pub fn analysis_to_wrga_inputs(
     };
     apply_wrga_check_overrides(&mut inputs, ctx);
     inputs
+    }
 }
 
 /// Apply the CLI-side `nsl check --wrga-analyze | --wrga-compare` overrides

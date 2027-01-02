@@ -8,8 +8,11 @@ pub fn infix_binding_power(op: &TokenKind) -> Option<(u8, u8)> {
         // Pipe (lowest precedence)
         TokenKind::Pipe => Some((2, 3)),
 
+        // Null/error coalescing (right-associative)
+        TokenKind::QuestionQuestion => Some((4, 3)),
+
         // Logical or
-        TokenKind::Or => Some((4, 5)),
+        TokenKind::Or => Some((5, 6)),
 
         // Logical and
         TokenKind::And => Some((6, 7)),

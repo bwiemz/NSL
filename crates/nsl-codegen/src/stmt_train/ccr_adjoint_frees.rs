@@ -18,12 +18,12 @@ use crate::compiler::Compiler;
 /// reads; names are the driver's.
 pub(crate) struct CcrAdjointFreesInputs<'a> {
     /// The adjoint tape; the frees are inserted in place.
-    pub(crate) adjoint: &'a mut crate::wengert::WengertList,
+    pub(crate) adjoint: &'a mut crate::wengert::WengertTape,
     /// The next fresh VarId for the inserted markers (advanced past both tapes first).
     pub(crate) ccr_fresh: crate::wengert::VarId,
     /// The CCR plan; `None` means no last-use freeing.
     pub(crate) ccr_plan: &'a Option<crate::ccr::CcrPlan>,
-    pub(crate) effective_primal: &'a crate::wengert::WengertList,
+    pub(crate) effective_primal: &'a crate::wengert::WengertTape,
     /// The forward extractor (its named parameter VarIds seed the protected set).
     pub(crate) extractor: &'a crate::source_ad::WengertExtractor<'a>,
     pub(crate) fase_hook_active: bool,
@@ -97,26 +97,32 @@ impl Compiler<'_> {
             // param with no accum slot loses its `a_t` marker to the
             // bulk free. It cannot mis-fuse anything, because the
             // lowerer's plan — not this one — decides what is elided.
-            let wgrad_chains = if self.compile_options.fusion.wgrad_accum
-                && fase_hook_active
-            {
+            let wgrad_chains = if self.wgrad_fusion_active() && fase_hook_active {
                 Some(crate::wgrad_fusion::plan(adjoint, &ccr_protect))
             } else {
                 None
             };
-            for op in &adjoint.ops {
+            for op in adjoint.iter() {
                 if ccr_protect.contains(&op.result) {
-                    for input in &op.inputs {
-                        ccr_protect.insert(*input);
+                    if !fase_hook_active {
+                        for &input in op.inputs {
+                            ccr_protect.insert(input);
+                        }
+                    } else if matches!(
+                        op.op,
+                        crate::wengert::PrimalOp::Passthrough(n) if n == "reduce_to_shape"
+                    ) && let Some(&raw_grad) = op.inputs.first()
+                    {
+                        ccr_protect.insert(raw_grad);
                     }
                 }
             }
             ccr_fresh = ccr_fresh.max(
                 effective_primal
-                    .ops
+                    .results
                     .iter()
-                    .map(|o| o.result)
-                    .chain(adjoint.ops.iter().map(|o| o.result))
+                    .chain(adjoint.results.iter())
+                    .copied()
                     .max()
                     .unwrap_or(0)
                     + 1,

@@ -11,12 +11,15 @@
 //! returns — no leak into any in-process follow-on CLI invocation.
 
 use std::path::PathBuf;
+#[cfg(feature = "experimental-wrga")]
 use std::sync::{Arc, Mutex};
 
+#[cfg(feature = "experimental-wrga")]
 use super::normal::run_build_inner;
 
 /// Build the explicit WRGA check-mode context from the CLI flags. `ablation` is
 /// forwarded only when active so the normal (non-ablated) plan is unaffected.
+#[cfg(feature = "experimental-wrga")]
 fn wrga_check_context(
     wrga_target: Option<&str>,
     ablation: nsl_codegen::wrga::WrgaAblation,
@@ -61,6 +64,14 @@ pub(crate) fn run_check_wrga_analyze(
     ablation: nsl_codegen::wrga::WrgaAblation,
     weights: Option<&std::path::Path>,
 ) -> i32 {
+    #[cfg(not(feature = "experimental-wrga"))]
+    {
+        let _ = (file, report_path, wrga_target, ablation, weights);
+        nsl_log::nsl_log!(ERROR, "nsl", "error: --wrga-analyze requires `--features experimental-wrga`");
+        return 1;
+    }
+    #[cfg(feature = "experimental-wrga")]
+    {
     // Pre-check: surface "no decorators" as exit 2 BEFORE running codegen.
     // The build path would silently report "no plan" with exit 0, which the
     // paper's `--wrga-analyze` contract treats as a distinct error class.
@@ -139,6 +150,7 @@ pub(crate) fn run_check_wrga_analyze(
         let _ = std::fs::remove_file(&source_adjacent_obj);
     }
     0
+    }
 }
 
 /// WRGA paper §8.3: `nsl check --wrga-compare` — run the WRGA pass on the
@@ -161,10 +173,14 @@ pub(crate) fn run_check_wrga_compare(
     ablation: nsl_codegen::wrga::WrgaAblation,
     weights: Option<&std::path::Path>,
 ) -> i32 {
-    // With `--wrga-ablate=spectral` the stage that turns ranks into
-    // parameter counts does not run (`spectral_noop` gives every site
-    // `adapter_params: 0`), so the table's WRGA row would read as "no
-    // parameters". Warn rather than continuing into a misleading report.
+    #[cfg(not(feature = "experimental-wrga"))]
+    {
+        let _ = (file, report_path, wrga_target, ablation, weights);
+        nsl_log::nsl_log!(ERROR, "nsl", "error: --wrga-compare requires `--features experimental-wrga`");
+        return 1;
+    }
+    #[cfg(feature = "experimental-wrga")]
+    {
     if ablation.skip_spectral_allocation {
         nsl_log::nsl_log!(WARN, "nsl", 
             "nsl: --wrga-compare: warning — --wrga-ablate=spectral skips the stage that sizes \
@@ -257,4 +273,5 @@ pub(crate) fn run_check_wrga_compare(
         return 1;
     }
     0
+    }
 }

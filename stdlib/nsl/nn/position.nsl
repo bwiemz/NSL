@@ -11,7 +11,7 @@
 ## `x` is `[seq_len, dim]` or a batch `[batch, seq_len, dim]`; every sequence
 ## of the batch gets the same positions. `seq_len` may not exceed `max_seq`.
 model PositionalEmbedding(max_seq: int, dim: int):
-    pe: Tensor = randn([max_seq, dim]) * full([1], 0.02)
+    param pe: Tensor = randn([max_seq, dim]) * full([1], 0.02)
 
     fn forward(self, x: Tensor) -> Tensor:
         assert(x.ndim >= 2, "PositionalEmbedding: x must be [seq_len, dim] or [batch, seq_len, dim]")

@@ -17,10 +17,10 @@ use nsl_ast::block::*;
 use nsl_ast::decl::*;
 use nsl_ast::expr::*;
 use nsl_ast::operator::*;
-use nsl_ast::pattern::{Pattern, PatternKind};
+use nsl_ast::pattern::PatternKind;
 use nsl_ast::stmt::*;
-use nsl_ast::types::{TypeExpr, TypeExprKind};
-use nsl_ast::{Module, NodeId, Symbol};
+use nsl_ast::types::TypeExprKind;
+use nsl_ast::{AstArena, ExprId, Module, NodeId, PatternId, StmtId, Symbol, TypeExprId};
 use nsl_errors::{Diagnostic, Span};
 use nsl_lexer::Interner;
 
@@ -29,8 +29,8 @@ use crate::scope::*;
 use crate::shapes;
 use crate::types::*;
 
-/// Maps each expression NodeId to its resolved Type.
-pub type TypeMap = HashMap<NodeId, Type>;
+/// Maps each expression NodeId to its resolved Type (backed by `TypePool` + dense `Vec<TypeId>`).
+pub type TypeMap = crate::types::TypeMap;
 
 /// See `TypeChecker::retyped_by_loop`.
 struct LoopRetype {
@@ -42,6 +42,7 @@ struct LoopRetype {
 }
 
 pub struct TypeChecker<'a> {
+    pub arena: &'a AstArena,
     pub interner: &'a mut Interner,
     pub scopes: &'a mut ScopeMap,
     pub diagnostics: Vec<Diagnostic>,
@@ -106,34 +107,30 @@ pub struct TypeChecker<'a> {
     /// M51: Tracks callee function names during function body checking
     /// for effect call graph construction.
     current_callees: Vec<String>,
+    /// Effects masked locally by enclosing `provide { ... }:` blocks.
+    active_provides: crate::effects::EffectSet,
+    /// Callees paired with the `active_provides` mask at each call site.
+    fn_callees_masked: Vec<(String, crate::effects::EffectSet)>,
+    /// Direct (non-call) effects observed in the current function body.
+    current_local_effects: crate::effects::EffectSet,
+    /// Declared `fails { ... }` error types for the enclosing function, if any.
+    current_fails: Option<Vec<Symbol>>,
+    /// Declared `fails { ... }` error types per function symbol.
+    fn_fails: HashMap<Symbol, Vec<Symbol>>,
     /// Pre-resolved types for imported symbols (from other modules).
     import_types: HashMap<Symbol, Type>,
-    /// WRGA: `@wrga(...)` configs captured during semantic analysis (one per
-    /// decorated model or let-binding). Consumed by `nsl-codegen::wrga::run`.
+    #[cfg(feature = "experimental-wrga")]
     pub wrga_configs: Vec<crate::wrga::WrgaConfig>,
-    /// WRGA: `@freeze(...)` configs captured during semantic analysis.
+    #[cfg(feature = "experimental-wrga")]
     pub freeze_configs: Vec<crate::wrga::FreezeConfig>,
-    /// WRGA: `@adapter(...)` configs captured during semantic analysis.
+    #[cfg(feature = "experimental-wrga")]
     pub adapter_configs: Vec<crate::wrga::AdapterConfig>,
-    /// CSHA Sprint 2: `@csha(...)` configs captured during semantic analysis,
-    /// keyed by the decorated model's name (or the LHS binding name for
-    /// `@csha let m = SomeModel()`). Consumed by `nsl-codegen` via the
-    /// `CompileOptions.csha_configs` side-channel so per-model `level=`,
-    /// `target=`, and `disable=` actually affect codegen.
+    #[cfg(feature = "experimental-csha")]
     pub csha_configs: Vec<(String, crate::csha::CshaConfig)>,
-    /// Span of the first `@cpdt` decorator seen in this module. Phase 1
-    /// requires exactly one `@cpdt` decorator per program; a second
-    /// decorator emits a diagnostic error naming both spans. Phase 2 may
-    /// extend to per-decorator scope if multi-decorator programs become
-    /// useful — see docs/superpowers/specs/2026-04-20-cpdt-weight-aware-opt-out-design.md.
+    #[cfg(feature = "experimental-cpdt")]
     pub cpdt_decorator_span: Option<nsl_ast::Span>,
-    /// CFTP §4.4 G3: `@fused_lm_ce(...)` configs captured during semantic
-    /// analysis (one per decorated `train` block).  Consumed by codegen
-    /// (Sprint 2.5 will use these to drive automatic substitution of the
-    /// composite cross_entropy path with the fused linear-CE kernel; v1
-    /// only collects + plumbs).
     pub fused_ce_configs: Vec<crate::cftp::FusedCeConfig>,
-    /// CPKD: validated @fused_kl_ce configs (distill-block-only).
+    #[cfg(feature = "experimental-cpkd")]
     pub fused_kl_ce_configs: Vec<crate::cpkd::FusedKlCeConfig>,
     /// CFTP §4.3 G2 Strategy 3: `@pca(...)` configs captured during
     /// semantic analysis (one per decorated `train` / `dataset` block).
@@ -167,12 +164,13 @@ pub struct TypeChecker<'a> {
 }
 
 impl<'a> TypeChecker<'a> {
-    pub fn new(interner: &'a mut Interner, scopes: &'a mut ScopeMap) -> Self {
+    pub fn new(interner: &'a mut Interner, scopes: &'a mut ScopeMap, arena: &'a AstArena) -> Self {
         Self {
+            arena,
             interner,
             scopes,
             diagnostics: Vec::new(),
-            type_map: HashMap::new(),
+            type_map: TypeMap::new(),
             model_calls: Vec::new(),
             rewrites: HashMap::new(),
             class_bindings: HashSet::new(),
@@ -196,13 +194,24 @@ impl<'a> TypeChecker<'a> {
             repeating_scopes: HashSet::new(),
             own_bindings: HashSet::new(),
             current_callees: Vec::new(),
+            active_provides: crate::effects::EffectSet::PURE,
+            fn_callees_masked: Vec::new(),
+            current_local_effects: crate::effects::EffectSet::PURE,
+            current_fails: None,
+            fn_fails: HashMap::new(),
             import_types: HashMap::new(),
+            #[cfg(feature = "experimental-wrga")]
             wrga_configs: Vec::new(),
+            #[cfg(feature = "experimental-wrga")]
             freeze_configs: Vec::new(),
+            #[cfg(feature = "experimental-wrga")]
             adapter_configs: Vec::new(),
+            #[cfg(feature = "experimental-csha")]
             csha_configs: Vec::new(),
+            #[cfg(feature = "experimental-cpdt")]
             cpdt_decorator_span: None,
             fused_ce_configs: Vec::new(),
+            #[cfg(feature = "experimental-cpkd")]
             fused_kl_ce_configs: Vec::new(),
             pca_configs: Vec::new(),
             call_param_names: HashMap::new(),
@@ -213,9 +222,9 @@ impl<'a> TypeChecker<'a> {
     }
 
     /// Record the parameter names of every function, model constructor and
-    /// method declared in `stmts` (decorated declarations included).
-    fn collect_call_param_names(&mut self, stmts: &[Stmt]) {
-        self.call_param_names = crate::declared_param_names(stmts, self.interner);
+    /// method declared in `module` (decorated declarations included).
+    fn collect_call_param_names(&mut self, module: &Module) {
+        self.call_param_names = crate::declared_param_names(module, self.interner);
     }
 
     /// Set pre-resolved import types from other modules.
@@ -229,72 +238,122 @@ impl<'a> TypeChecker<'a> {
         self.import_param_names = names.clone();
     }
 
-    pub fn check_module(&mut self, module: &Module) {
-        // Two-pass: first collect top-level declarations, then check bodies
-        self.collect_top_level_decls(&module.stmts);
-        self.collect_model_signatures(&module.stmts);
-        self.collect_call_param_names(&module.stmts);
-        self.collect_program_names(&module.stmts);
+    /// Set pre-resolved effect sets for imported functions and model methods.
+    pub fn set_import_effects(
+        &mut self,
+        effects: &HashMap<String, crate::effects::EffectSet>,
+    ) {
+        self.effect_checker.set_imported_effects(effects.clone());
+    }
 
-        for stmt in &module.stmts {
+    pub fn check_module(&mut self, module: &Module) {
+        self.check_module_selective(module, None);
+    }
+
+    /// Check `module`, optionally restricting body checking to only top-level
+    /// statement indices present in `only_stmts` (when `Some`). Top-level
+    /// signature collection always runs over all statements so clean callers
+    /// and dirty callees resolve against exact module signatures.
+    pub fn check_module_selective(
+        &mut self,
+        module: &Module,
+        only_stmts: Option<&HashSet<usize>>,
+    ) -> HashMap<usize, Vec<nsl_errors::Diagnostic>> {
+        let stmts = module.stmts();
+        // Two-pass: first collect top-level declarations, then check bodies
+        self.collect_top_level_decls(stmts);
+        self.collect_model_signatures(stmts);
+        self.collect_call_param_names(module);
+        self.collect_program_names(stmts);
+
+        let mut per_stmt_diags = HashMap::new();
+        for (idx, &stmt) in stmts.iter().enumerate() {
+            if let Some(allowed) = only_stmts
+                && !allowed.contains(&idx)
+            {
+                continue;
+            }
+            let start = self.diagnostics.len();
             self.check_stmt(stmt);
+            per_stmt_diags.insert(idx, self.diagnostics[start..].to_vec());
         }
 
         // M51: Propagate effects through call graph and validate assertions.
-        self.effect_checker.propagate();
-        self.effect_checker.validate();
-        self.diagnostics.append(&mut self.effect_checker.diagnostics);
+        if only_stmts.is_none() {
+            self.effect_checker.propagate();
+            self.effect_checker.validate();
+            self.diagnostics.append(&mut self.effect_checker.diagnostics);
+        }
+        per_stmt_diags
     }
 
     /// Pre-declare top-level names so forward references work.
     /// Two sub-passes: first imports (so types are available), then declarations.
-    fn collect_top_level_decls(&mut self, stmts: &[Stmt]) {
+    fn collect_top_level_decls(&mut self, stmts: &[StmtId]) {
         // Sub-pass 1: Process imports first so imported types are available
-        for stmt in stmts {
-            match &stmt.kind {
-                StmtKind::Import(import) => self.check_import(import),
-                StmtKind::FromImport(import) => self.check_from_import(import),
+        for &stmt in stmts {
+            match *self.arena.stmt_kind(stmt) {
+                StmtKind::Import(import) => self.check_import(&import),
+                StmtKind::FromImport(import) => self.check_from_import(&import),
                 _ => {}
             }
         }
         // Sub-pass 2: Pre-declare type/function names
-        for stmt in stmts {
-            match &stmt.kind {
+        for &stmt in stmts {
+            let span = self.arena.stmt_span(stmt);
+            match *self.arena.stmt_kind(stmt) {
                 StmtKind::FnDef(fn_def) => {
                     // `check_fn_def` resolves the signature again and
                     // reports what resolving it raises; reporting it here too
                     // printed every signature error twice.
                     let before = self.diagnostics.len();
-                    let ty = self.build_fn_type(fn_def);
+                    let ty = self.build_fn_type(&fn_def);
                     self.diagnostics.truncate(before);
-                    self.declare_symbol(fn_def.name, ty, stmt.span, true, false);
+                    self.declare_symbol(fn_def.name, ty, span, true, false);
                     self.fn_bindings.insert((self.current_scope, fn_def.name));
+                    if fn_def.fails_span.is_some() {
+                        let syms: Vec<Symbol> = self
+                            .arena
+                            .types(fn_def.fails)
+                            .iter()
+                            .filter_map(|&tid| match *self.arena.type_kind(tid) {
+                                TypeExprKind::Named(sym) => Some(sym),
+                                _ => None,
+                            })
+                            .collect();
+                        self.fn_fails.insert(fn_def.name, syms);
+                    }
                 }
                 StmtKind::ModelDef(model_def) => {
                     // Declare model name as Unknown initially, refined during check
-                    self.declare_symbol(model_def.name, Type::Unknown, stmt.span, true, false);
+                    self.declare_symbol(model_def.name, Type::Unknown, span, true, false);
                     self.class_bindings.insert((self.current_scope, model_def.name));
                 }
                 StmtKind::StructDef(struct_def) => {
-                    self.declare_symbol(struct_def.name, Type::Unknown, stmt.span, true, false);
+                    self.declare_symbol(struct_def.name, Type::Unknown, span, true, false);
                 }
                 StmtKind::EnumDef(enum_def) => {
-                    self.declare_symbol(enum_def.name, Type::Unknown, stmt.span, true, false);
-                    let variants = enum_def.variants.iter().map(|v| v.name).collect();
+                    self.declare_symbol(enum_def.name, Type::Unknown, span, true, false);
+                    let variants = self
+                        .arena
+                        .enum_variants(enum_def.variants)
+                        .iter()
+                        .map(|v| v.name)
+                        .collect();
                     self.enum_variants.push((enum_def.name, variants));
                 }
                 StmtKind::DatasetDef(def) => {
-                    self.declare_symbol(def.name, Type::Unknown, stmt.span, true, false);
+                    self.declare_symbol(def.name, Type::Unknown, span, true, false);
                 }
                 StmtKind::DatatypeDef(def) => {
-                    self.declare_symbol(def.name, Type::Unknown, stmt.span, true, false);
+                    self.declare_symbol(def.name, Type::Unknown, span, true, false);
                 }
                 StmtKind::ServeBlock(_) => {
                     // No top-level pre-declaration needed for serve blocks
                 }
                 StmtKind::Decorated { stmt, .. } => {
                     // Recurse into the inner stmt for pre-declaration
-                    self.collect_top_level_decls(std::slice::from_ref(stmt));
+                    self.collect_top_level_decls(&[stmt]);
                 }
                 _ => {}
             }
@@ -317,30 +376,30 @@ impl<'a> TypeChecker<'a> {
     /// model known. Bodies and initialisers are checked later, in source
     /// order, by `check_model_def`, which reports any diagnostic resolving
     /// a type raises: the ones raised here are dropped so none is doubled.
-    fn collect_model_signatures(&mut self, stmts: &[Stmt]) {
-        fn models_in<'s>(stmts: &'s [Stmt], out: &mut Vec<&'s ModelDef>) {
-            for stmt in stmts {
-                match &stmt.kind {
+    fn collect_model_signatures(&mut self, stmts: &[StmtId]) {
+        fn models_in(arena: &AstArena, stmts: &[StmtId], out: &mut Vec<ModelDef>) {
+            for &stmt in stmts {
+                match *arena.stmt_kind(stmt) {
                     StmtKind::ModelDef(md) => out.push(md),
-                    StmtKind::Decorated { stmt, .. } => models_in(std::slice::from_ref(stmt), out),
+                    StmtKind::Decorated { stmt, .. } => models_in(arena, &[stmt], out),
                     _ => {}
                 }
             }
         }
-        fn named_in(ty: &TypeExpr, out: &mut Vec<Symbol>) {
-            match &ty.kind {
-                TypeExprKind::Named(sym) => out.push(*sym),
+        fn named_in(arena: &AstArena, ty: TypeExprId, out: &mut Vec<Symbol>) {
+            match *arena.type_kind(ty) {
+                TypeExprKind::Named(sym) => out.push(sym),
                 TypeExprKind::Generic { name, args } => {
-                    out.push(*name);
-                    for arg in args {
-                        named_in(arg, out);
+                    out.push(name);
+                    for &arg in arena.types(args) {
+                        named_in(arena, arg, out);
                     }
                 }
-                TypeExprKind::FixedArray { element_type, .. } => named_in(element_type, out),
-                TypeExprKind::Borrow(inner) => named_in(inner, out),
+                TypeExprKind::FixedArray { element_type, .. } => named_in(arena, element_type, out),
+                TypeExprKind::Borrow(inner) => named_in(arena, inner, out),
                 TypeExprKind::Tuple(items) => {
-                    for t in items {
-                        named_in(t, out);
+                    for &t in arena.types(items) {
+                        named_in(arena, t, out);
                     }
                 }
                 _ => {}
@@ -348,10 +407,11 @@ impl<'a> TypeChecker<'a> {
         }
 
         let mut models = Vec::new();
-        models_in(stmts, &mut models);
-        for md in &models {
-            let has_default = md.params.iter().any(|p| p.default.is_some());
-            self.model_ctor_params.insert(md.name, (md.params.len(), has_default));
+        models_in(self.arena, stmts, &mut models);
+        for &md in &models {
+            let params = self.arena.params(md.params);
+            let has_default = params.iter().any(|p| p.default.is_some());
+            self.model_ctor_params.insert(md.name, (params.len(), has_default));
         }
         if models.is_empty() {
             return;
@@ -361,8 +421,9 @@ impl<'a> TypeChecker<'a> {
         // Depth-first, field dependencies first. A model already on the
         // stack (a field cycle, which no finite model has) is skipped.
         fn visit(
+            arena: &AstArena,
             i: usize,
-            models: &[&ModelDef],
+            models: &[ModelDef],
             index: &HashMap<Symbol, usize>,
             state: &mut [u8],
             order: &mut Vec<usize>,
@@ -372,14 +433,14 @@ impl<'a> TypeChecker<'a> {
             }
             state[i] = 1;
             let mut deps = Vec::new();
-            for member in &models[i].members {
+            for member in arena.model_members(models[i].members) {
                 if let ModelMember::LayerDecl { type_ann, .. } = member {
-                    named_in(type_ann, &mut deps);
+                    named_in(arena, *type_ann, &mut deps);
                 }
             }
             for dep in deps {
                 if let Some(&j) = index.get(&dep) {
-                    visit(j, models, index, state, order);
+                    visit(arena, j, models, index, state, order);
                 }
             }
             state[i] = 2;
@@ -388,13 +449,13 @@ impl<'a> TypeChecker<'a> {
         let mut state = vec![0u8; models.len()];
         let mut order = Vec::with_capacity(models.len());
         for i in 0..models.len() {
-            visit(i, &models, &index, &mut state, &mut order);
+            visit(self.arena, i, &models, &index, &mut state, &mut order);
         }
 
         let diagnostics_before = self.diagnostics.len();
         for _round in 0..2 {
             for &i in &order {
-                let md = models[i];
+                let md = &models[i];
                 let ty = self.model_signature(md);
                 if let Some(info) = self.scopes.lookup_mut(self.current_scope, md.name) {
                     info.ty = ty;
@@ -412,20 +473,19 @@ impl<'a> TypeChecker<'a> {
         let scope = self.scopes.push_scope(self.current_scope, ScopeKind::Model);
         let prev = self.current_scope;
         self.current_scope = scope;
-        for param in &model_def.params {
+        for param in self.arena.params(model_def.params) {
             let param_ty = param
                 .type_ann
-                .as_ref()
                 .map(|t| self.resolve_type(t))
                 .unwrap_or(Type::Unknown);
             self.declare_symbol(param.name, param_ty, param.span, false, true);
         }
         let mut fields = Vec::new();
         let mut methods = Vec::new();
-        for member in &model_def.members {
+        for member in self.arena.model_members(model_def.members) {
             match member {
                 ModelMember::LayerDecl { name, type_ann, .. } => {
-                    fields.push((*name, self.resolve_field_type(type_ann)));
+                    fields.push((*name, self.resolve_field_type(*type_ann)));
                 }
                 ModelMember::Method(fn_def, _) => {
                     methods.push((fn_def.name, self.build_fn_type(fn_def)));
@@ -463,15 +523,16 @@ impl<'a> TypeChecker<'a> {
         let scope = self.scopes.push_scope(self.current_scope, kind);
         let prev = self.current_scope;
         self.current_scope = scope;
-        for s in &block.stmts {
+        for &s in self.arena.stmts(block.stmts) {
             self.check_stmt(s);
         }
         self.current_scope = prev;
     }
 
     fn build_fn_type(&mut self, fn_def: &FnDef) -> Type {
-        let params: Vec<Type> = fn_def
-            .params
+        let params: Vec<Type> = self
+            .arena
+            .params(fn_def.params)
             .iter()
             .filter_map(|p| {
                 let name = self.resolve_name(p.name);
@@ -480,7 +541,6 @@ impl<'a> TypeChecker<'a> {
                 }
                 Some(
                     p.type_ann
-                        .as_ref()
                         .map(|t| self.resolve_type(t))
                         .unwrap_or(Type::Unknown),
                 )
@@ -488,7 +548,6 @@ impl<'a> TypeChecker<'a> {
             .collect();
         let ret = fn_def
             .return_type
-            .as_ref()
             .map(|t| self.resolve_type(t))
             .unwrap_or(Type::Void);
         Type::Function {
@@ -507,7 +566,7 @@ impl<'a> TypeChecker<'a> {
             _ => Vec::new(),
         };
         let mut resolved = resolved.into_iter();
-        for param in &fn_def.params {
+        for param in self.arena.params(fn_def.params) {
             if self.resolve_name(param.name) == "self" {
                 continue;
             }
@@ -517,7 +576,7 @@ impl<'a> TypeChecker<'a> {
                 let function = self.scopes.kind(self.current_scope) == ScopeKind::Function;
                 self.untyped_params.insert((self.current_scope, param.name), function);
             }
-            if let Some(default) = &param.default {
+            if let Some(default) = param.default {
                 self.check_expr(default);
             }
         }
@@ -525,19 +584,19 @@ impl<'a> TypeChecker<'a> {
 
     /// A model field's declared type. A `[Tensor; N]` field holds its tensors
     /// inline, as a `[Block; N]` field holds its models. Only a bare element
-    /// name (`Tensor`, `Param`, `Buffer`) says so: a field written
+    /// name (`Tensor`) says so: a field written
     /// `[Tensor<[4], f32>; N]` is one untyped slot, which programs use to hold
     /// a list. Elsewhere (a struct field, a parameter) the annotation names no
     /// type of its own, and what is there is a list.
-    fn resolve_field_type(&mut self, type_expr: &TypeExpr) -> Type {
+    fn resolve_field_type(&mut self, type_expr: TypeExprId) -> Type {
         use nsl_ast::types::TypeExprKind as T;
-        if let T::FixedArray { element_type, size } = &type_expr.kind
-            && matches!(element_type.kind, T::Named(_))
+        if let T::FixedArray { element_type, size } = *self.arena.type_kind(type_expr)
+            && matches!(self.arena.type_kind(element_type), T::Named(_))
         {
             return match self.resolve_type(element_type) {
-                Type::Model { name, .. } => Type::FixedModelArray { element_model: name, size: *size },
+                Type::Model { name, .. } => Type::FixedModelArray { element_model: name, size },
                 element if element.is_tensor() => {
-                    Type::FixedTensorArray { element: Box::new(element), size: *size }
+                    Type::FixedTensorArray { element: Box::new(element), size }
                 }
                 _ => Type::Unknown,
             };
@@ -545,8 +604,9 @@ impl<'a> TypeChecker<'a> {
         self.resolve_type(type_expr)
     }
 
-    fn resolve_type(&mut self, type_expr: &TypeExpr) -> Type {
+    fn resolve_type(&mut self, type_expr: TypeExprId) -> Type {
         let mut resolver = TypeResolver {
+            arena: self.arena,
             interner: self.interner,
             scopes: self.scopes,
             diagnostics: &mut self.diagnostics,
@@ -649,23 +709,26 @@ impl<'a> TypeChecker<'a> {
         self.own_bindings.extend(self.scopes.names(scope).map(|name| (scope, name)));
     }
 
-    fn declare_pattern(&mut self, pattern: &Pattern, ty: &Type) {
+    fn declare_pattern(&mut self, pattern: PatternId, ty: &Type) {
         self.declare_pattern_with_const(pattern, ty, false);
     }
 
-    fn declare_pattern_with_const(&mut self, pattern: &Pattern, ty: &Type, is_const: bool) {
-        match &pattern.kind {
+    fn declare_pattern_with_const(&mut self, pattern: PatternId, ty: &Type, is_const: bool) {
+        let pat_id = self.arena.pattern_id(pattern);
+        let pat_span = self.arena.pattern_span(pattern);
+        match *self.arena.pattern_kind(pattern) {
             PatternKind::Ident(sym) => {
                 // Codegen reads the declared type here: `let x: float = 3`
                 // stores a float.
-                self.type_map.insert(pattern.id, ty.clone());
-                self.declare_value(*sym, ty.clone(), pattern.span, is_const);
+                self.type_map.insert(pat_id, ty.clone());
+                self.declare_value(sym, ty.clone(), pat_span, is_const);
             }
             PatternKind::Tuple(pats) | PatternKind::List(pats) => {
+                let pats = self.arena.patterns(pats);
                 let rest_positions: Vec<usize> = pats
                     .iter()
                     .enumerate()
-                    .filter_map(|(i, pat)| matches!(pat.kind, PatternKind::Rest(_)).then_some(i))
+                    .filter_map(|(i, &pat)| matches!(self.arena.pattern_kind(pat), PatternKind::Rest(_)).then_some(i))
                     .collect();
                 let rest_index = rest_positions.first().copied();
 
@@ -676,18 +739,18 @@ impl<'a> TypeChecker<'a> {
                     && pats.len() == 2
                     && pats
                         .iter()
-                        .all(|p| matches!(p.kind, PatternKind::Ident(_) | PatternKind::Wildcard));
+                        .all(|&p| matches!(self.arena.pattern_kind(p), PatternKind::Ident(_) | PatternKind::Wildcard));
 
                 if let (true, Type::Dict(_, value)) = (batch, ty) {
-                    for p in pats {
+                    for &p in pats {
                         self.declare_pattern_with_const(p, value, is_const);
                     }
                 } else if matches!(ty, Type::Tuple(_) | Type::List(_)) {
-                    for (i, p) in pats.iter().enumerate() {
-                        match &p.kind {
+                    for (i, &p) in pats.iter().enumerate() {
+                        match *self.arena.pattern_kind(p) {
                             PatternKind::Rest(Some(sym)) => {
                                 let rest_ty = self.pattern_rest_type(ty, i, pats.len());
-                                self.declare_value(*sym, rest_ty, p.span, is_const);
+                                self.declare_value(sym, rest_ty, self.arena.pattern_span(p), is_const);
                             }
                             PatternKind::Rest(None) => {}
                             _ => {
@@ -697,15 +760,15 @@ impl<'a> TypeChecker<'a> {
                         }
                     }
                 } else {
-                    self.refuse_unpacking(ty, pattern.span);
-                    for p in pats {
+                    self.refuse_unpacking(ty, pat_span);
+                    for &p in pats {
                         self.declare_pattern_with_const(p, &Type::Unknown, is_const);
                     }
                 }
             }
             PatternKind::Wildcard => {} // Don't bind anything
             PatternKind::Rest(Some(sym)) => {
-                self.declare_value(*sym, Type::Unknown, pattern.span, is_const);
+                self.declare_value(sym, Type::Unknown, pat_span, is_const);
             }
             _ => {} // Literal, Constructor, etc. — no bindings in M2
         }
@@ -801,8 +864,8 @@ pub(crate) fn is_float_scalar(ty: &Type) -> bool {
 }
 
 /// What to say where a float stands for an int: `/` is true division.
-pub(crate) fn float_where_int_hint(expr: &Expr) -> &'static str {
-    if matches!(expr.kind, ExprKind::BinaryOp { op: BinOp::Div, .. }) {
+pub(crate) fn float_where_int_hint(arena: &AstArena, expr: ExprId) -> &'static str {
+    if matches!(arena.expr_kind(expr), ExprKind::BinaryOp { op: BinOp::Div, .. }) {
         "`/` is true division and gives a float; use `//` for integer division"
     } else {
         "an int is needed here: use `//` for integer division, or `int(...)`"

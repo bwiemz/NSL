@@ -1,0 +1,9 @@
+let w1 = full([3, 4], 1.25)
+let w2 = arange(0.0, 4.0)
+let bundle = {proj: w1, scale: w2}
+save_safetensors(bundle, "task10_weights.safetensors")
+
+let loaded = load_safetensors("task10_weights.safetensors")
+assert_close(loaded["proj"], w1, 0.0001, 0.0001)
+assert_close(loaded["scale"], w2, 0.0001, 0.0001)
+print("TASK10_PASS")

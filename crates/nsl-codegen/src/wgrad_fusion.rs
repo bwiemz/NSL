@@ -37,7 +37,7 @@
 //! never correctness. Everything this module checks is about *aliasing and
 //! lifetime* — the things the runtime cannot see.
 
-use crate::wengert::{PrimalOp, VarId, WengertList, WengertOp};
+use crate::wengert::{PrimalOp, VarId, WengertTape};
 use std::collections::{HashMap, HashSet};
 
 /// One fusable weight-gradient chain.
@@ -103,18 +103,20 @@ fn is_reduce_to_shape(op: &PrimalOp) -> bool {
 /// at the reduce and the free follows it; not fused, the freed values live
 /// one or two ops longer. Requiring the full shape (not just "a transpose")
 /// keeps every other free where its pass put it.
-pub fn chain_reduce_covering(ops: &[WengertOp], idx: usize) -> Option<usize> {
+pub fn chain_reduce_covering(tape: &WengertTape, idx: usize) -> Option<usize> {
     let is_chain_at = |t: usize| -> bool {
-        let (Some(t_op), Some(m_op), Some(r_op)) = (ops.get(t), ops.get(t + 1), ops.get(t + 2))
-        else {
+        if t + 2 >= tape.len() {
             return false;
-        };
-        is_last_two_dims_transpose(&t_op.op)
+        }
+        let t_op = tape.op_view(t);
+        let m_op = tape.op_view(t + 1);
+        let r_op = tape.op_view(t + 2);
+        is_last_two_dims_transpose(t_op.op)
             && t_op.inputs.len() == 1
-            && m_op.op == PrimalOp::Matmul
+            && *m_op.op == PrimalOp::Matmul
             && m_op.inputs.len() == 2
             && m_op.inputs[0] == t_op.result
-            && is_reduce_to_shape(&r_op.op)
+            && is_reduce_to_shape(r_op.op)
             && r_op.inputs.len() == 2
             && r_op.inputs[0] == m_op.result
     };
@@ -148,7 +150,7 @@ pub fn chain_reduce_covering(ops: &[WengertOp], idx: usize) -> Option<usize> {
 ///    nothing to elide.
 /// 4. **`X` is not the fused output.** A self-referential chain would read
 ///    `m_partial` while writing it.
-pub fn plan(wengert: &WengertList, param_adj_set: &HashSet<VarId>) -> WgradFusionPlan {
+pub fn plan(wengert: &WengertTape, param_adj_set: &HashSet<VarId>) -> WgradFusionPlan {
     let mut out = WgradFusionPlan::default();
     if param_adj_set.is_empty() {
         return out;
@@ -158,34 +160,34 @@ pub fn plan(wengert: &WengertList, param_adj_set: &HashSet<VarId>) -> WgradFusio
     // that reads the same VarId twice (`x * x`) counts as two readers, which
     // correctly disqualifies it.
     let mut read_count: HashMap<VarId, usize> = HashMap::new();
-    for op in &wengert.ops {
-        for &inp in &op.inputs {
+    for op in wengert.iter() {
+        for &inp in op.inputs {
             *read_count.entry(inp).or_insert(0) += 1;
         }
     }
 
-    for (i, t_op) in wengert.ops.iter().enumerate() {
-        // Walk forward from a candidate transpose so the contiguity check is
-        // structural rather than a lookup that could stride over other ops.
-        if !is_last_two_dims_transpose(&t_op.op) || t_op.inputs.len() != 1 {
+    for i in 0..wengert.len() {
+        if !is_last_two_dims_transpose(&wengert.ops[i]) || wengert.inputs(i).len() != 1 {
             continue;
         }
-        let (Some(m_op), Some(r_op)) = (wengert.ops.get(i + 1), wengert.ops.get(i + 2)) else {
+        if i + 2 >= wengert.len() {
             continue;
-        };
+        }
+        let m_op = wengert.op_view(i + 1);
+        let r_op = wengert.op_view(i + 2);
 
         // Shape of the chain.
-        if m_op.op != PrimalOp::Matmul || m_op.inputs.len() != 2 {
+        if *m_op.op != PrimalOp::Matmul || m_op.inputs.len() != 2 {
             continue;
         }
-        if !is_reduce_to_shape(&r_op.op) || r_op.inputs.len() != 2 {
+        if !is_reduce_to_shape(r_op.op) || r_op.inputs.len() != 2 {
             continue;
         }
 
         // Wiring: transpose feeds the matmul's LEFT operand, matmul feeds the
         // reduce's value operand. `MatmulTransposeLeft` produces a transpose
         // on the RIGHT and must not match here.
-        let a_t = t_op.result;
+        let a_t = wengert.results[i];
         let raw_grad = m_op.result;
         if m_op.inputs[0] != a_t || r_op.inputs[0] != raw_grad {
             continue;
@@ -199,7 +201,7 @@ pub fn plan(wengert: &WengertList, param_adj_set: &HashSet<VarId>) -> WgradFusio
             continue;
         }
 
-        let x = t_op.inputs[0];
+        let x = wengert.inputs(i)[0];
         let g = m_op.inputs[1];
 
         // (2) Single reader for each deleted intermediate.
@@ -273,14 +275,9 @@ mod tests {
         )
     }
 
-    fn list(ops: Vec<WengertOp>) -> WengertList {
+    fn list(ops: Vec<WengertOp>) -> WengertTape {
         let output = ops.last().map(|o| o.result).unwrap_or(0);
-        WengertList {
-            ops,
-            output,
-            var_names: HashMap::new(),
-            var_types: HashMap::new(),
-        }
+        WengertTape::from_ops(ops, output)
     }
 
     /// x=0, g=1, w=2 ; a_t=10, raw=11, dw=12
@@ -298,16 +295,18 @@ mod tests {
 
     #[test]
     fn a_free_after_a_chain_op_moves_to_its_reduce_and_nowhere_else() {
-        let ops = canonical_chain();
+        let ops = list(canonical_chain());
         assert_eq!(chain_reduce_covering(&ops, 0), Some(2), "after the transpose");
         assert_eq!(chain_reduce_covering(&ops, 1), Some(2), "after the matmul");
         assert_eq!(chain_reduce_covering(&ops, 2), None, "after the reduce: already outside");
         // A transpose whose next op is not the chain's matmul is not a chain.
-        let mut broken = canonical_chain();
-        broken[1].inputs = vec![1, 10];
+        let mut broken_v = canonical_chain();
+        broken_v[1].inputs = vec![1, 10];
+        let broken = list(broken_v);
         assert_eq!(chain_reduce_covering(&broken, 0), None, "matmul reads a_t on the right");
-        let mut no_reduce = canonical_chain();
-        no_reduce[2].op = PrimalOp::Add;
+        let mut no_reduce_v = canonical_chain();
+        no_reduce_v[2].op = PrimalOp::Add;
+        let no_reduce = list(no_reduce_v);
         assert_eq!(chain_reduce_covering(&no_reduce, 0), None, "no reduce");
         assert_eq!(chain_reduce_covering(&no_reduce, 1), None, "no reduce");
         assert_eq!(chain_reduce_covering(&ops, 7), None, "past the end");

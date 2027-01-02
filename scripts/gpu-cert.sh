@@ -111,7 +111,7 @@ DEFAULT_PER_GATE_TIMEOUT=1200
 # which calls into nsl-codegen internals). Without these the targets compile
 # to ZERO tests and the gates silently do not exist. The first sweep reported
 # them as NOTFOUND, which is exactly what that status is for.
-CERT_FEATURES="${NSL_CERT_FEATURES:-cuda,test-hooks,test-helpers}"
+CERT_FEATURES="${NSL_CERT_FEATURES:-cuda,test-hooks,test-helpers,experimental-all}"
 
 # ---------------------------------------------------------------------------
 # Inventory
@@ -135,6 +135,10 @@ target_args() {
     local path="$1" pkg target
     pkg="$(printf '%s' "${path}" | cut -d/ -f2)"
     case "${path}" in
+        crates/*/tests/*/*.rs)
+            target="$(printf '%s' "${path}" | cut -d/ -f4)"
+            printf -- '-p\n%s\n--test\n%s\n' "${pkg}" "${target}"
+            ;;
         crates/*/tests/*)
             target="$(basename "${path}" .rs)"
             printf -- '-p\n%s\n--test\n%s\n' "${pkg}" "${target}"

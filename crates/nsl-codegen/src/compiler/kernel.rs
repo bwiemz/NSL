@@ -2,9 +2,13 @@ use std::collections::HashMap;
 
 use cranelift_module::{DataDescription, DataId, Module};
 
-use nsl_ast::decl::{Decorator, ModelMember};
+use nsl_ast::arena::AstArena;
+use nsl_ast::decl::ModelMember;
+use nsl_ast::DecoratorSlice;
 use nsl_ast::expr::ExprKind;
-use nsl_ast::stmt::{Stmt, StmtKind};
+use nsl_ast::ExprId;
+use nsl_ast::stmt::StmtKind;
+use nsl_ast::StmtId;
 
 use super::{Compiler, FlashAttentionCompileContext, SdpaBwdVariant};
 use crate::error::CodegenError;
@@ -40,23 +44,23 @@ pub(crate) fn parse_gpu_sm_from_target(target: &str) -> Result<u32, CodegenError
 /// synthesizes the extra CSHA-with-saves forward PTX and the fused
 /// backward PTX.  Recursively scans `Decorated` wrappers because
 /// train blocks often sit inside test/bench decorators.
-fn stmts_contain_train_block(stmts: &[Stmt]) -> bool {
-    for s in stmts {
-        if contains_train_block_stmt(s) {
+fn stmts_contain_train_block(arena: &AstArena, stmts: &[StmtId]) -> bool {
+    for &s in stmts {
+        if contains_train_block_stmt(arena, s) {
             return true;
         }
     }
     false
 }
 
-fn contains_train_block_stmt(stmt: &Stmt) -> bool {
-    match &stmt.kind {
+fn contains_train_block_stmt(arena: &AstArena, stmt: StmtId) -> bool {
+    match arena.stmt_kind(stmt) {
         StmtKind::TrainBlock(_) => true,
         // CPKD: a distill block is a training loop over the student — the
         // CSHA training-PTX synthesis (with-saves forward + fused backward)
         // must fire for it exactly as for `train`.
         StmtKind::DistillBlock(_) => true,
-        StmtKind::Decorated { stmt: inner, .. } => contains_train_block_stmt(inner),
+        StmtKind::Decorated { stmt: inner, .. } => contains_train_block_stmt(arena, *inner),
         _ => false,
     }
 }
@@ -70,12 +74,12 @@ fn contains_train_block_stmt(stmt: &Stmt) -> bool {
 /// square projection (in_features=out_features=d_model). We take the
 /// FIRST dim (in_features) — that's the one that must equal d_model
 /// for `x @ wq` to typecheck.
-fn first_dim_from_init_expr(expr: &nsl_ast::expr::Expr) -> Option<i64> {
-    if let ExprKind::Call { args, .. } = &expr.kind {
-        let first_arg = args.first()?;
-        if let ExprKind::ListLiteral(elems) = &first_arg.value.kind
-            && let Some(first) = elems.first()
-            && let ExprKind::IntLiteral(v) = first.kind
+fn first_dim_from_init_expr(arena: &AstArena, expr: ExprId) -> Option<i64> {
+    if let ExprKind::Call { args, .. } = arena.expr_kind(expr) {
+        let first_arg = arena.args(*args).first()?;
+        if let ExprKind::ListLiteral(elems) = arena.expr_kind(first_arg.value)
+            && let Some(&first) = arena.exprs(*elems).first()
+            && let ExprKind::IntLiteral(v) = *arena.expr_kind(first)
         {
             return Some(v);
         }
@@ -83,12 +87,12 @@ fn first_dim_from_init_expr(expr: &nsl_ast::expr::Expr) -> Option<i64> {
     None
 }
 
-fn last_dim_from_init_expr(expr: &nsl_ast::expr::Expr) -> Option<i64> {
-    if let ExprKind::Call { args, .. } = &expr.kind {
-        let first_arg = args.first()?;
-        if let ExprKind::ListLiteral(elems) = &first_arg.value.kind
-            && let Some(last) = elems.last()
-            && let ExprKind::IntLiteral(v) = last.kind
+fn last_dim_from_init_expr(arena: &AstArena, expr: ExprId) -> Option<i64> {
+    if let ExprKind::Call { args, .. } = arena.expr_kind(expr) {
+        let first_arg = arena.args(*args).first()?;
+        if let ExprKind::ListLiteral(elems) = arena.expr_kind(first_arg.value)
+            && let Some(&last) = arena.exprs(*elems).last()
+            && let ExprKind::IntLiteral(v) = *arena.expr_kind(last)
         {
             return Some(v);
         }
@@ -107,20 +111,23 @@ pub(crate) const SEGMENT_MASK_NEEDS_CAUSAL_MESSAGE: &str =
 impl Compiler<'_> {
     // ── Compile kernel definitions (PTX → .rodata, before functions) ──
 
-    pub fn compile_kernels(&mut self, stmts: &[Stmt]) -> Result<(), CodegenError> {
-        for stmt in stmts {
-            match &stmt.kind {
-                StmtKind::KernelDef(kernel) => {
-                    self.compile_single_kernel(kernel)?;
+    pub fn compile_kernels(&mut self, stmts: &[StmtId]) -> Result<(), CodegenError> {
+        for &stmt in stmts {
+            match *self.arena.stmt_kind(stmt) {
+                StmtKind::KernelDef(ref kernel) => {
+                    let kernel = kernel.clone();
+                    self.compile_single_kernel(&kernel)?;
                 }
                 StmtKind::Decorated {
                     decorators,
                     stmt: inner,
                 } => {
-                    if let StmtKind::KernelDef(kernel) = &inner.kind {
-                        let has_autotune = decorators.iter().any(|d| {
-                            d.name.len() == 1
-                                && self.interner.resolve(d.name[0].0).unwrap_or("") == "autotune"
+                    if let StmtKind::KernelDef(ref kernel) = *self.arena.stmt_kind(inner) {
+                        let kernel = kernel.clone();
+                        let has_autotune = self.arena.decorators(decorators).iter().any(|d| {
+                            let syms = self.arena.symbols(d.name);
+                            syms.len() == 1
+                                && self.interner.resolve(syms[0].0).unwrap_or("") == "autotune"
                         });
 
                         if has_autotune {
@@ -139,18 +146,18 @@ impl Compiler<'_> {
                                 );
                                 let middle = crate::autotune::select_middle_values(&params);
                                 let const_map: HashMap<String, i64> = middle.into_iter().collect();
-                                self.compile_single_kernel_with_constants(kernel, &const_map)?;
+                                self.compile_single_kernel_with_constants(&kernel, &const_map)?;
                             } else {
                                 // M26: cost-model-based autotune variant selection
                                 let winning_constants =
-                                    self.autotune_select_best(&kernel_name, kernel, &params)?;
+                                    self.autotune_select_best(&kernel_name, &kernel, &params)?;
                                 self.compile_single_kernel_with_constants(
-                                    kernel,
+                                    &kernel,
                                     &winning_constants,
                                 )?;
                             }
                         } else {
-                            self.compile_single_kernel(kernel)?;
+                            self.compile_single_kernel(&kernel)?;
                         }
                     }
                 }
@@ -178,7 +185,8 @@ impl Compiler<'_> {
             .unwrap_or("__kernel")
             .to_string();
 
-        let kir = crate::kernel_lower::lower_kernel_to_ir(kernel, self.interner, target)?;
+        let kir =
+            crate::kernel_lower::lower_kernel_to_ir(&self.arena, kernel, self.interner, target)?;
 
         // Validate that the kernel's required features are supported by the target
         let missing = target.features().missing(kir.required_features);
@@ -261,28 +269,27 @@ impl Compiler<'_> {
     /// Returns a list of (parameter_name, candidate_values) pairs.
     fn extract_autotune_params(
         &self,
-        decorators: &[Decorator],
+        decorators: DecoratorSlice,
     ) -> Result<crate::autotune::TuningParams, CodegenError> {
-        // Shared with the offline `nsl autotune` command, which has no
-        // Compiler — one implementation so the two paths cannot drift on
-        // what a decorator means.
-        crate::autotune::extract_autotune_params(decorators, self.interner)
-            .map_err(CodegenError::new)
+        crate::autotune::extract_autotune_params(
+            &self.arena,
+            self.arena.decorators(decorators),
+            self.interner,
+        )
+        .map_err(CodegenError::new)
     }
 
-    // ── @autotune variant generation + cost-model selection (M26) ──────
-
-    /// Compile a single kernel with constant substitutions applied.
-    ///
-    /// `@autotune` substitutes its chosen constants into the AST
-    /// (`kernel_lower::substitute_constants`) and the variant compiles like
-    /// any other kernel, on every target.
     fn compile_single_kernel_with_constants(
         &mut self,
         kernel: &nsl_ast::block::KernelDef,
         constants: &HashMap<String, i64>,
     ) -> Result<(), CodegenError> {
-        let substituted = crate::kernel_lower::substitute_constants(kernel, self.interner, constants);
+        let substituted = crate::kernel_lower::substitute_constants(
+            self.arena.to_mut(),
+            kernel,
+            self.interner,
+            constants,
+        );
         self.compile_single_kernel(&substituted)
     }
 
@@ -355,7 +362,7 @@ impl Compiler<'_> {
         // `nsl build`) and would put measured records under keys no compile
         // looks at. See resolve_symbols_for_hash.
         let ast_bytes = crate::autotune::resolve_symbols_for_hash(
-            &format!("{:?}", kernel.body),
+            &format!("{:?}", self.arena.stmts(kernel.body.stmts)),
             self.interner,
         )
         .into_bytes();
@@ -382,11 +389,16 @@ impl Compiler<'_> {
 
         // PTX generator closure: compile kernel with substituted constants
         let interner = self.interner;
+        let arena = self.arena.as_ref();
         let ptx_generator = |variant: &crate::autotune::Variant| -> Result<String, String> {
             let const_map: HashMap<String, i64> = variant.iter().cloned().collect();
-            let ptx_bytes =
-                crate::kernel_lower::compile_kernel_ptx_with_constants(kernel, interner, &const_map)
-                    .map_err(|e| e.to_string())?;
+            let ptx_bytes = crate::kernel_lower::compile_kernel_ptx_with_constants(
+                arena,
+                kernel,
+                interner,
+                &const_map,
+            )
+            .map_err(|e| e.to_string())?;
             // Convert to string (PTX is null-terminated UTF-8)
             let ptx_str = String::from_utf8_lossy(&ptx_bytes).to_string();
             Ok(ptx_str)
@@ -415,10 +427,11 @@ impl Compiler<'_> {
                 name: kernel_name.to_string(),
                 params: tuning_params.clone(),
                 hash: cache_hash.clone(),
-                args: kernel
-                    .params
+                args: self
+                    .arena
+                    .params(kernel.params)
                     .iter()
-                    .map(|p| crate::autotune::bench_arg_for_param(p, self.interner))
+                    .map(|p| crate::autotune::bench_arg_for_param(&self.arena, p, self.interner))
                     .collect(),
                 variant_ptx,
             });
@@ -486,47 +499,23 @@ impl Compiler<'_> {
 
     /// Walk function definitions for `@flash_attention` decorator, synthesize PTX,
     /// embed it in .rodata, and store the `FlashAttentionCompileContext`.
-    pub fn compile_flash_attention_kernels(&mut self, stmts: &[Stmt]) -> Result<(), CodegenError> {
-        // Item 2 step 2: the phase scope lives at the CALLEE, not at each call
-        // site. WGGO's prepass and PCA's packing detection run inside this call, before
-        // any train block exists — which is why WGGO precedes FASE in the trace
-        // despite its later PipelineStage.
-        // Scoping here means every caller — including ones added later — is
-        // covered by construction; the call-site approach left 16 of 26 sites
-        // unscoped, which is how `nsl check --training-report` silently
-        // reported an unattributed pass.
+    pub fn compile_flash_attention_kernels(&mut self, stmts: &[StmtId]) -> Result<(), CodegenError> {
         let _phase = crate::pass_trace::enter_phase(
             crate::pass_registry::CompilePhase::KernelPrepass,
         );
-        // WGGO-before-kernel-synthesis: solve the per-train-block plans NOW,
-        // before any kernel decision, so `maybe_synthesize_csha_training_ptx`
-        // (per-doc admission, packing fork) can consume them and the train
-        // blocks can reuse them ahead of FASE recipe selection. This is the
-        // single choke point every entry point funnels through, which is what
-        // makes the ordering guarantee structural rather than per-call-site.
-        //
-        // Packing honesty signal for the plan's constraint defaults.
-        //
-        // The signal is what this module itself declares: a packed dataset,
-        // or a masked attention call in its own statements. It used to also
-        // be true whenever ANY model method body known to the compiler
-        // called a masked attention builtin, and the stdlib's grouped-query
-        // attention always carries `forward_masked` and `forward_packed`,
-        // so every program importing it was "packing-capable": a model
-        // trained through the unpacked `forward` was planned
-        // `PCA=segment_id` with a whole-layer discount. Whether a train
-        // block's own tape reaches a packed attention call is decided where
-        // the tape exists (`wggo::run_on_wengert_with_weights`).
         self.features.packing_supported_in_module =
-            crate::pca_activation::detect_packing_for_stmts(stmts, self.interner)
-                || crate::wggo_prepass::stmts_contain_masked_sdpa(stmts, self.interner);
-        // WGGO campaign item 6: resolve the train block's packed-dataset
-        // document-length statistics once here (AST-only, same lifetime as the
-        // packing-supported signal) so both the pre-pass and the in-place
-        // planner can price packing from the real distribution. `None` when no
-        // train block references a packing-enabled dataset — legacy planning.
+            crate::pca_activation::detect_packing_for_stmts(&self.arena, stmts, self.interner)
+                || crate::wggo_prepass::stmts_contain_masked_sdpa(
+                    &self.arena,
+                    stmts,
+                    self.interner,
+                );
         self.features.dataset_packing_stats =
-            crate::pca_activation::resolve_packing_config_for_stmts(stmts, self.interner);
+            crate::pca_activation::resolve_packing_config_for_stmts(
+                &self.arena,
+                stmts,
+                self.interner,
+            );
         // PCA Stage C note: `packed_sdpa_in_module` is deliberately NOT set
         // here. An AST scan over model method bodies would over-claim — the
         // stdlib GQA model always CARRIES forward_packed, so every GQA module
@@ -540,30 +529,26 @@ impl Compiler<'_> {
         let preplans = crate::wggo_prepass::run(self, stmts)?;
         self.bus.publish_wggo_preplans(preplans);
 
-        for stmt in stmts {
-            let decorators = match &stmt.kind {
+        for &stmt in stmts {
+            let decorators = match *self.arena.stmt_kind(stmt) {
                 StmtKind::Decorated { decorators, stmt } => {
-                    if matches!(&stmt.kind, StmtKind::FnDef(_)) {
+                    if matches!(self.arena.stmt_kind(stmt), StmtKind::FnDef(_)) {
                         decorators
                     } else {
                         continue;
                     }
                 }
-                // Check model layer declarations AND model methods for
-                // `@flash_attention`.  Pre-Gap-F, only `ModelMember::LayerDecl`
-                // decorators were scanned; decorators on `ModelMember::Method`
-                // were silently dropped, so `@flash_attention fn forward(...)`
-                // inside a `model` block had no effect and the SDPA call
-                // lowered through the naive transpose/matmul/softmax path.
-                // DOC-GAP F.1 fix: also descend into `ModelMember::Method`
-                // so the natural "decorate the method that does attention"
-                // idiom actually reaches `try_build_flash_context`.
-                StmtKind::ModelDef(md) => {
-                    for member in &md.members {
-                        let decorators = match member {
-                            ModelMember::LayerDecl { decorators, .. } => decorators,
-                            ModelMember::Method(_fn_def, decorators) => decorators,
-                        };
+                StmtKind::ModelDef(ref md) => {
+                    let decos_list: Vec<DecoratorSlice> = self
+                        .arena
+                        .model_members(md.members)
+                        .iter()
+                        .map(|member| match member {
+                            ModelMember::LayerDecl { decorators, .. } => *decorators,
+                            ModelMember::Method(_fn_def, decorators) => *decorators,
+                        })
+                        .collect();
+                    for decorators in decos_list {
                         if let Some(ctx) = self.try_build_flash_context(decorators)? {
                             self.kernels.flash_attention_context = Some(ctx);
                             self.maybe_synthesize_csha_training_ptx(stmts)?;
@@ -589,41 +574,22 @@ impl Compiler<'_> {
         Ok(())
     }
 
-    /// Resolve the layer's `d_model` (= input feature dim of RMSNorm) by
-    /// scanning the top-level statement list for a `model` whose method
-    /// carries `@flash_attention`, then inspecting that model's peer
-    /// `LayerDecl`s.
-    ///
-    /// Resolution order:
-    ///   1. `w_norm` (RMSNorm gamma) — the literal first/last dim of its
-    ///      shape IS d_model.
-    ///   2. `wq` (or `q_proj`) — first dim of `[d_model, d_kv_heads]`.
-    ///   3. `wk`, `wv`, `q_proj`, `k_proj`, `v_proj` — same.
-    ///
-    /// Returns `None` when no model is found, when no peer LayerDecl has
-    /// a literal-init shape, or when the init expression isn't a simple
-    /// `ones([...])` / `zeros([...])` call.  Callers should keep the
-    /// previous `d_model: 0` placeholder in that case so non-CSHA paths
-    /// stay unchanged (they don't read d_model).
-    fn resolve_csha_d_model_from_stmts(&self, stmts: &[Stmt]) -> Option<u32> {
-        // Names we'll probe in priority order.
+    fn resolve_csha_d_model_from_stmts(&self, stmts: &[StmtId]) -> Option<u32> {
         const NORM_NAMES: &[&str] = &["w_norm", "norm_weight", "gamma"];
         const PROJ_NAMES: &[&str] = &["wq", "wk", "wv", "q_proj", "k_proj", "v_proj"];
 
-        for stmt in stmts {
-            let StmtKind::ModelDef(md) = &stmt.kind else {
+        for &stmt in stmts {
+            let StmtKind::ModelDef(md) = self.arena.stmt_kind(stmt) else {
                 continue;
             };
-            // Only care about models that actually carry a
-            // `@flash_attention` method — otherwise this is an unrelated
-            // model (e.g. a quant target) and its layer dims are
-            // irrelevant to the CSHA training config.
+            let members = self.arena.model_members(md.members);
             let mut has_flash = false;
-            for member in &md.members {
+            for member in members {
                 if let ModelMember::Method(_, decos) = member
-                    && decos.iter().any(|d| {
-                        d.name.len() == 1
-                    && self.interner.resolve(d.name[0].0).unwrap_or("")
+                    && self.arena.decorators(*decos).iter().any(|d| {
+                        let syms = self.arena.symbols(d.name);
+                        syms.len() == 1
+                    && self.interner.resolve(syms[0].0).unwrap_or("")
                         == "flash_attention"
             })
                 {
@@ -635,34 +601,29 @@ impl Compiler<'_> {
                 continue;
             }
 
-            // Phase 1 — try `w_norm` (RMSNorm gamma) first. Both first
-            // and last dim equal d_model for a 1-D gamma; we use first.
-            for member in &md.members {
+            // Phase 1 — try `w_norm` (RMSNorm gamma) first.
+            for member in members {
                 if let ModelMember::LayerDecl { name, init: Some(init), .. } = member {
                     let nm = self.interner.resolve(name.0).unwrap_or("");
                     if NORM_NAMES.contains(&nm)
-                        && let Some(v) = first_dim_from_init_expr(init)
+                        && let Some(v) = first_dim_from_init_expr(&self.arena, *init)
                         && v > 0
                     {
                         return Some(v as u32);
                     }
                 }
             }
-            // Phase 2 — fall back to a Q/K/V projection.  Convention:
-            // `wq` is `[d_model, d_kv]` (input rows, output cols), so the
-            // FIRST dim is d_model.
-            for member in &md.members {
+            // Phase 2 — fall back to a Q/K/V projection.
+            for member in members {
                 if let ModelMember::LayerDecl { name, init: Some(init), .. } = member {
                     let nm = self.interner.resolve(name.0).unwrap_or("");
                     if PROJ_NAMES.contains(&nm) {
-                        if let Some(v) = first_dim_from_init_expr(init)
+                        if let Some(v) = first_dim_from_init_expr(&self.arena, *init)
                             && v > 0
                         {
                             return Some(v as u32);
                         }
-                        // Last-dim fallback in case the user wrote
-                        // `[d_kv, d_model]` (transposed convention).
-                        if let Some(v) = last_dim_from_init_expr(init)
+                        if let Some(v) = last_dim_from_init_expr(&self.arena, *init)
                             && v > 0
                         {
                             return Some(v as u32);
@@ -719,22 +680,16 @@ impl Compiler<'_> {
     /// populating it here would change dispatch, not just diagnostics. Wiring
     /// the packing decision into the plain SDPA dispatch is a later stage; see
     /// the WGGO-pretraining-orchestration design.
-    fn report_decorator_free_plan_reachability(&self, stmts: &[Stmt]) {
-        // Chatter-free unless WGGO is actually enabled (`--wggo off` arrives as
-        // Some("off"), so `mode.is_some()` is not "enabled").
+    fn report_decorator_free_plan_reachability(&self, stmts: &[StmtId]) {
         if !crate::wggo_prepass::wggo_mode_enabled(&self.compile_options) {
             return;
         }
-        // A decorator built a context => the admission fork ran normally; nothing
-        // is being dropped, so there is nothing to report.
         if self.kernels.flash_attention_context.is_some() {
             return;
         }
-        if !stmts_contain_train_block(stmts) {
+        if !stmts_contain_train_block(&self.arena, stmts) {
             return;
         }
-        // Only report when a plan was actually solved for the governing (first)
-        // train block: if extraction failed there is no plan being dropped.
         let Some(pre) = self
             .bus
             .wggo_preplans()
@@ -743,17 +698,11 @@ impl Compiler<'_> {
         else {
             return;
         };
-        // A plan is solved for ANY train block (an MLP's matmuls yield one too),
-        // but this verdict is specifically about attention-only CSHA/PCA
-        // decisions — so it must fire ONLY when the training graph actually
-        // computes attention. `contains_attention` is derived from the
-        // extracted (inlined) graph, so it holds for real GQA models whose SDPA
-        // lives in an imported stdlib layer, not just direct SDPA callers.
         if !pre.contains_attention {
             return;
         }
         let packing_detected =
-            crate::pca_activation::detect_packing_for_stmts(stmts, self.interner);
+            crate::pca_activation::detect_packing_for_stmts(&self.arena, stmts, self.interner);
         let plan_prefers_segment_id =
             crate::wggo_prepass::plan_prefers_segment_id(&pre.overrides);
         // PCA Stage C changed what this verdict must claim: the decorator-free
@@ -788,9 +737,9 @@ impl Compiler<'_> {
 
     fn maybe_synthesize_csha_training_ptx(
         &mut self,
-        stmts: &[Stmt],
+        stmts: &[StmtId],
     ) -> Result<(), CodegenError> {
-        if !stmts_contain_train_block(stmts) {
+        if !stmts_contain_train_block(&self.arena, stmts) {
             return Ok(());
         }
         let base_config = match self.kernels.flash_attention_context.as_ref() {
@@ -816,11 +765,11 @@ impl Compiler<'_> {
         // needing an error path in `&self -> ()` helpers. A non-recording
         // `would_pack` predicate entry is the real fix for the attribution
         // blur; pre-existing, out of this milestone's scope. tape=None: PCA
-        // is a ModuleScan (TapeAccess::None); no WengertList exists here.
+        // is a ModuleScan (TapeAccess::None); no WengertTape exists here.
         let sched = self.passes.scheduler();
         let segment_masked = sched
             .schedule("PCA", None, || {
-                crate::pca_activation::detect_packing_for_stmts(stmts, self.interner)
+                crate::pca_activation::detect_packing_for_stmts(&self.arena, stmts, self.interner)
             })
             .map_err(CodegenError::new)?
             .finish(&self.bus)
@@ -1074,7 +1023,7 @@ impl Compiler<'_> {
             None
         } else if per_doc_authorized {
             if let Some(packing_cfg) =
-                crate::pca_activation::resolve_packing_config_for_stmts(stmts, self.interner)
+                crate::pca_activation::resolve_packing_config_for_stmts(&self.arena, stmts, self.interner)
             {
                 let detection = crate::pca_detect::detect(
                     &packing_cfg,
@@ -1380,76 +1329,47 @@ impl Compiler<'_> {
     /// Returns `None` if `@flash_attention` is not present.
     fn try_build_flash_context(
         &mut self,
-        decorators: &[Decorator],
+        decorators: DecoratorSlice,
     ) -> Result<Option<FlashAttentionCompileContext>, CodegenError> {
-        let has_flash = decorators.iter().any(|d| {
-            d.name.len() == 1
-                && self.interner.resolve(d.name[0].0).unwrap_or("") == "flash_attention"
+        let decos = self.arena.decorators(decorators);
+        let has_flash = decos.iter().any(|d| {
+            let syms = self.arena.symbols(d.name);
+            syms.len() == 1
+                && self.interner.resolve(syms[0].0).unwrap_or("") == "flash_attention"
         });
         if !has_flash {
             return Ok(None);
         }
 
-        // Extract variant flags from sibling decorators
         let mut causal = true; // default
-        // In-kernel RoPE is never requested from here: `@rope` is refused
-        // (see its UNIMPLEMENTED_DECORATORS row) because no launch passes
-        // the kernel cos/sin tables.
         let rope_q = false;
         let rope_style = crate::flash_attention::RopeStyle::HalfSplit;
         let mut gqa_group_size: u32 = 1;
-        // Paper §4.3: attention sinks. Number of always-attended initial
-        // tokens for streaming attention with rolling KV cache. v0 API
-        // surface (Sprint 2 cycle-4): the decorator + config field are
-        // wired end-to-end, but the SMEM-layout codegen that would
-        // materialize the sink cache is DEFERRED to a future sprint.
-        // `0` is the sentinel for "sinks disabled".
-        //
-        // Sprint 2 cycle-5: the only previous assignment site was replaced
-        // with an unconditional refusal in the `attention_sink` arm below.
-        // Sprint 1b cycle-7 LIFTS that refusal for the narrow Tier A
-        // forward single-tile config — the decorator-extraction arm now
-        // assigns `num_sink_tokens = N` for any `tokens=N` literal, and
-        // each FlashAttentionConfig construction site below consults
-        // `attention_sinks_v1_eligible` to refuse non-narrow configs with
-        // an axis-specific blocking reason + future Sprint citation
-        // (cycle-5 `feedback_deferral_must_refuse` invariant).
         let mut num_sink_tokens: u32 = 0;
-        // DOC-GAP F.2: optional `head_dim` argument on `@flash_attention`.
-        // Default 64 matches historical behaviour; set explicitly via
-        // `@flash_attention(head_dim=32)` to pick a config that fits the
-        // Tier C fused-backward SMEM budget.  Validated against
-        // `ALLOWED_HEAD_DIM` before being threaded through.  `None` means
-        // "use the historical default of 64" — keeps existing code paths
-        // byte-identical when the arg is omitted.
         let mut head_dim_override: Option<i64> = None;
 
-        for deco in decorators {
-            if deco.name.len() != 1 {
+        for deco in decos {
+            let syms = self.arena.symbols(deco.name);
+            if syms.len() != 1 {
                 continue;
             }
-            let dname = self.interner.resolve(deco.name[0].0).unwrap_or("");
+            let dname = self.interner.resolve(syms[0].0).unwrap_or("");
             match dname {
                 "flash_attention" => {
-                    // Extract causal= / head_dim= args if present
-                    if let Some(ref args) = deco.args {
-                        for arg in args {
+                    if let Some(args) = deco.args {
+                        for arg in self.arena.args(args) {
                             let aname = arg
                                 .name
                                 .as_ref()
                                 .and_then(|s| self.interner.resolve(s.0))
                                 .unwrap_or("");
                             if aname == "causal" {
-                                if let ExprKind::BoolLiteral(b) = arg.value.kind {
+                                if let ExprKind::BoolLiteral(b) = *self.arena.expr_kind(arg.value) {
                                     causal = b;
                                 }
                             } else if aname == "head_dim"
-                                && let ExprKind::IntLiteral(v) = arg.value.kind
+                                && let ExprKind::IntLiteral(v) = *self.arena.expr_kind(arg.value)
                             {
-                                // Validate against the v2 emitter's
-                                // allowed set. Everything downstream
-                                // (SMEM validator, kernel-name encoder,
-                                // backward synthesizer) assumes this.
                                 if !crate::flash_attention_v2::smem_layout::ALLOWED_HEAD_DIM
                                     .contains(&v)
                                 {
@@ -1464,8 +1384,6 @@ impl Compiler<'_> {
                         }
                     }
                 }
-                // The checker refuses these first; this keeps a library caller
-                // that skips the checker from getting a kernel without them.
                 "rope" | "paged_kv" | "tree_mask" => {
                     return Err(CodegenError::new(
                         nsl_semantic::decorator_registry::unimplemented_refusal(dname)
@@ -1473,15 +1391,15 @@ impl Compiler<'_> {
                     ));
                 }
                 "gqa" => {
-                    if let Some(ref args) = deco.args {
-                        for arg in args {
+                    if let Some(args) = deco.args {
+                        for arg in self.arena.args(args) {
                             let aname = arg
                                 .name
                                 .as_ref()
                                 .and_then(|s| self.interner.resolve(s.0))
                                 .unwrap_or("");
                             if aname == "groups"
-                                && let ExprKind::IntLiteral(v) = arg.value.kind
+                                && let ExprKind::IntLiteral(v) = *self.arena.expr_kind(arg.value)
                             {
                                 gqa_group_size = v as u32;
                             }
@@ -1489,37 +1407,18 @@ impl Compiler<'_> {
                     }
                 }
                 "attention_sink" => {
-                    // Sprint 2 cycle-4 paper §4.3 API-surface landing.
-                    // Sprint 2 cycle-5 added an unconditional refusal for
-                    // `tokens>0` to close the silent-correctness gap that
-                    // v0 left open (decorator parsed, but no SMEM emission).
-                    // Sprint 1b cycle-7 (this commit) LIFTS that refusal
-                    // for the narrow Tier A forward single-tile config —
-                    // assign `num_sink_tokens = N` here and let the
-                    // per-construction-site `attention_sinks_v1_eligible`
-                    // check below refuse non-narrow configs with an axis-
-                    // specific blocking reason + future Sprint citation.
-                    //
-                    // Semantic validation (`stmt.rs`) catches negative /
-                    // zero / non-literal / unknown-arg cases up front,
-                    // so this loop only handles the happy path. tokens=0
-                    // cannot be written (semantic rejects it); users who
-                    // want sinks disabled simply OMIT the decorator
-                    // (num_sink_tokens stays at the local-default 0 and
-                    // flows through eligibility unchanged via the early
-                    // `if config.num_sink_tokens == 0` return).
-                    if let Some(ref args) = deco.args {
-                        for arg in args {
+                    if let Some(args) = deco.args {
+                        for arg in self.arena.args(args) {
                             if let Some(ref name_sym) = arg.name {
                                 let aname = self
                                     .interner
                                     .resolve(name_sym.0)
                                     .unwrap_or("");
                                 if aname == "tokens"
-                                    && let ExprKind::IntLiteral(n) = &arg.value.kind
-                                    && *n > 0
+                                    && let ExprKind::IntLiteral(n) = *self.arena.expr_kind(arg.value)
+                                    && n > 0
                                 {
-                                    num_sink_tokens = *n as u32;
+                                    num_sink_tokens = n as u32;
                                 }
                             }
                         }
@@ -1574,8 +1473,9 @@ impl Compiler<'_> {
             )))
         }
 
-        let has_autotune = decorators.iter().any(|d| {
-            d.name.len() == 1 && self.interner.resolve(d.name[0].0).unwrap_or("") == "autotune"
+        let has_autotune = decos.iter().any(|d| {
+            let syms = self.arena.symbols(d.name);
+            syms.len() == 1 && self.interner.resolve(syms[0].0).unwrap_or("") == "autotune"
         });
 
         // DOC-GAP F.2: allow `@flash_attention(head_dim=N)` to override

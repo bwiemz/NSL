@@ -1,10 +1,9 @@
 use nsl_ast::block::GradBlock;
 use nsl_ast::decl::Decorator;
-use nsl_ast::expr::{Expr, ExprKind, MatchArm};
+use nsl_ast::expr::{Arg, ExprKind, MatchArm};
 use nsl_ast::operator::AssignOp;
-use nsl_ast::pattern::Pattern;
-use nsl_ast::stmt::{Stmt, StmtKind};
-use nsl_ast::Span;
+use nsl_ast::stmt::{Provider, StmtKind};
+use nsl_ast::{DecoratorSlice, ExprId, PatternId, Span, StmtId};
 use nsl_lexer::TokenKind;
 
 use crate::expr::{parse_args, parse_expr};
@@ -17,15 +16,16 @@ use crate::{block, decl};
 /// in a `datatype` method — comes through here, so this is where statement
 /// nesting is counted; `Parser::block` counts the blocks between statements,
 /// and the two together bound every statement-level recursion.
-pub fn parse_stmt(p: &mut Parser) -> Stmt {
+pub fn parse_stmt(p: &mut Parser) -> StmtId {
     if !p.enter_nesting("statement") {
         let span = p.current_span();
-        return p.stmt(StmtKind::Expr(p.expr(ExprKind::Error, span)), span);
+        let err = p.expr(ExprKind::Error, span);
+        return p.stmt(StmtKind::Expr(err), span);
     }
     let start = p.current_span();
     let (kind, is_line) = parse_stmt_kind(p);
-    let span = match &kind {
-        StmtKind::Decorated { stmt, .. } => start.merge(stmt.span),
+    let span = match kind {
+        StmtKind::Decorated { stmt, .. } => start.merge(p.arena.stmt_span(stmt)),
         _ => p.since(start),
     };
     let stmt = p.stmt(kind, span);
@@ -44,7 +44,7 @@ fn parse_stmt_kind(p: &mut Parser) -> (StmtKind, bool) {
     match p.peek() {
         TokenKind::At => {
             let decorators = parse_decorators(p);
-            let stmt = Box::new(parse_stmt(p));
+            let stmt = parse_stmt(p);
             block(StmtKind::Decorated { decorators, stmt })
         }
         TokenKind::Let | TokenKind::Const => parse_var_decl(p),
@@ -73,7 +73,70 @@ fn parse_stmt_kind(p: &mut Parser) -> (StmtKind, bool) {
         // takes no meaning from a variable called `pass`.
         TokenKind::Ident(_) if p.word() == "pass" && p.is_last_on_line() => {
             let span = p.advance().span;
-            line(StmtKind::Expr(p.expr(ExprKind::NoneLiteral, span)))
+            let e = p.expr(ExprKind::NoneLiteral, span);
+            line(StmtKind::Expr(e))
+        }
+        TokenKind::Ident(_)
+            if p.word() == "fail"
+                && !matches!(
+                    p.peek_at(1),
+                    TokenKind::Eq
+                        | TokenKind::PlusEq
+                        | TokenKind::MinusEq
+                        | TokenKind::StarEq
+                        | TokenKind::SlashEq
+                        | TokenKind::DoubleSlashEq
+                        | TokenKind::PercentEq
+                        | TokenKind::LeftParen
+                        | TokenKind::Dot
+                        | TokenKind::LeftBracket
+                        | TokenKind::Colon
+                        | TokenKind::Newline
+                        | TokenKind::Dedent
+                        | TokenKind::Eof
+                ) =>
+        {
+            p.advance();
+            line(StmtKind::Fail(parse_expr(p)))
+        }
+        TokenKind::Ident(_)
+            if p.word() == "assert"
+                && !matches!(
+                    p.peek_at(1),
+                    TokenKind::Eq
+                        | TokenKind::PlusEq
+                        | TokenKind::MinusEq
+                        | TokenKind::StarEq
+                        | TokenKind::SlashEq
+                        | TokenKind::DoubleSlashEq
+                        | TokenKind::PercentEq
+                        | TokenKind::LeftParen
+                        | TokenKind::Dot
+                        | TokenKind::LeftBracket
+                        | TokenKind::Colon
+                        | TokenKind::Newline
+                        | TokenKind::Dedent
+                        | TokenKind::Eof
+                ) =>
+        {
+            let assert_tok = p.advance();
+            let assert_sym = match assert_tok.kind {
+                TokenKind::Ident(s) => s.into(),
+                _ => unreachable!(),
+            };
+            let assert_span = assert_tok.span;
+            let cond = parse_expr(p);
+            let cond_span = p.arena.expr_span(cond);
+            let mut args = vec![Arg { name: None, value: cond, span: cond_span }];
+            if p.eat(&TokenKind::Comma) {
+                let msg = parse_expr(p);
+                let msg_span = p.arena.expr_span(msg);
+                args.push(Arg { name: None, value: msg, span: msg_span });
+            }
+            let callee = p.expr(ExprKind::Ident(assert_sym), assert_span);
+            let args = p.arena.alloc_args(args);
+            let call = p.expr(ExprKind::Call { callee, args }, p.since(assert_span));
+            line(StmtKind::Expr(call))
         }
         TokenKind::Ident(_) => match parse_word_stmt(p) {
             Some(kind) => block(kind),
@@ -99,10 +162,32 @@ fn parse_word_stmt(p: &mut Parser) -> Option<StmtKind> {
         "train" if before_name || p.at_block_header() => block::parse_train_block,
         "distill" if before_name || p.at_block_header() => block::parse_distill_block,
         "grad" if p.at_block_header() => |p| parse_grad_block(p, p.current_span(), None),
+        "provide" if matches!(p.peek_at(1), TokenKind::LeftBrace) => parse_provide_stmt,
+        "with"
+            if matches!(p.peek_at(1), TokenKind::Ident(_))
+                && matches!(p.peek_at(2), TokenKind::Colon)
+                && matches!(
+                    match p.peek_at(1) {
+                        TokenKind::Ident(s) => p.interner.resolve(*s).unwrap_or(""),
+                        _ => "",
+                    },
+                    "grad" | "no_grad"
+                ) =>
+        {
+            parse_with_grad_stmt
+        }
         word => {
             let reason = removed_word(word)?;
             let next = p.peek_at(1);
-            if !named && next.keyword().is_none() && crate::expr::literal(next).is_none() {
+            if !named && next.keyword().is_none() && !matches!(
+                next,
+                TokenKind::IntLiteral(_)
+                    | TokenKind::FloatLiteral(_)
+                    | TokenKind::StringLiteral(_)
+                    | TokenKind::True
+                    | TokenKind::False
+                    | TokenKind::None
+            ) {
                 return None;
             }
             let word = word.to_string();
@@ -148,13 +233,16 @@ fn refuse_removed_word(p: &mut Parser, word: &str, reason: &str) -> StmtKind {
     p.advance();
     if let "pub" | "priv" | "async" = word {
         // The rest is an ordinary declaration.
-        return parse_stmt(p).kind;
+        let s = parse_stmt(p);
+        return *p.arena.stmt_kind(s);
     }
     // The header and its indented body are one refused construct. Dropping
     // both keeps every field and method in the body from reporting an error
     // of its own, and leaves the parser on the statement after the block.
     p.skip_to_next_line();
-    StmtKind::Expr(p.expr(ExprKind::Error, p.since(start)))
+    let span = p.since(start);
+    let err = p.expr(ExprKind::Error, span);
+    StmtKind::Expr(err)
 }
 
 fn parse_var_decl(p: &mut Parser) -> (StmtKind, bool) {
@@ -179,8 +267,46 @@ fn parse_var_decl(p: &mut Parser) -> (StmtKind, bool) {
     (StmtKind::VarDecl { is_const, pattern, type_ann, value }, true)
 }
 
+/// `provide { Gpu(0), Seed(42) }:` and a body.
+fn parse_provide_stmt(p: &mut Parser) -> StmtKind {
+    p.advance(); // provide
+    p.expect(&TokenKind::LeftBrace);
+    let providers = p.comma_list(&TokenKind::RightBrace, |p| {
+        let start = p.current_span();
+        let (name, _) = p.expect_ident();
+        let args = p
+            .eat(&TokenKind::LeftParen)
+            .then(|| {
+                let a = parse_args(p);
+                p.expect(&TokenKind::RightParen);
+                a
+            })
+            .unwrap_or(nsl_ast::ArgSlice::EMPTY);
+        Provider {
+            name,
+            args,
+            span: p.since(start),
+        }
+    });
+    p.expect(&TokenKind::RightBrace);
+    let body = p.colon_block();
+    StmtKind::Provide {
+        providers: p.arena.alloc_providers(providers),
+        body,
+    }
+}
+
+/// `with grad:` or `with no_grad:` and a body.
+fn parse_with_grad_stmt(p: &mut Parser) -> StmtKind {
+    p.advance(); // with
+    let enabled = p.word() == "grad";
+    p.advance(); // grad | no_grad
+    let body = p.colon_block();
+    StmtKind::WithGrad { enabled, body }
+}
+
 /// `grad(targets):` and a body, with the names `let` binds its results to.
-fn parse_grad_block(p: &mut Parser, start: Span, outputs: Option<Pattern>) -> StmtKind {
+fn parse_grad_block(p: &mut Parser, start: Span, outputs: Option<PatternId>) -> StmtKind {
     p.advance(); // grad
     p.expect(&TokenKind::LeftParen);
     let targets = parse_expr(p);
@@ -202,7 +328,12 @@ fn parse_if(p: &mut Parser) -> StmtKind {
     let else_block = p
         .eat_on_next_line(&TokenKind::Else)
         .then(|| p.colon_block());
-    StmtKind::If { condition, then_block, elif_clauses, else_block }
+    StmtKind::If {
+        condition,
+        then_block,
+        elif_clauses: p.arena.alloc_elifs(elif_clauses),
+        else_block,
+    }
 }
 
 fn parse_for(p: &mut Parser) -> StmtKind {
@@ -243,15 +374,15 @@ fn parse_match(p: &mut Parser) -> StmtKind {
         p.skip_newlines();
     }
     p.eat(&TokenKind::Dedent);
-    StmtKind::Match { subject, arms }
+    StmtKind::Match { subject, arms: p.arena.alloc_match_arms(arms) }
 }
 
 /// Check whether an expression is a valid assignment target.
-fn is_valid_assign_target(expr: &Expr) -> bool {
-    match &expr.kind {
+fn is_valid_assign_target(arena: &nsl_ast::AstArena, expr: ExprId) -> bool {
+    match *arena.expr_kind(expr) {
         ExprKind::Ident(_) | ExprKind::MemberAccess { .. } | ExprKind::Subscript { .. } => true,
         ExprKind::TupleLiteral(items) | ExprKind::ListLiteral(items) => {
-            items.iter().all(is_valid_assign_target)
+            arena.exprs(items).iter().all(|&item| is_valid_assign_target(arena, item))
         }
         _ => false,
     }
@@ -269,15 +400,16 @@ fn parse_expr_or_assign(p: &mut Parser) -> StmtKind {
         TokenKind::PercentEq => AssignOp::ModAssign,
         _ => return StmtKind::Expr(target),
     };
-    if !is_valid_assign_target(&target) {
-        p.error("invalid assignment target", target.span, "not assignable");
+    if !is_valid_assign_target(&p.arena, target) {
+        let span = p.arena.expr_span(target);
+        p.error("invalid assignment target", span, "not assignable");
     }
     p.advance();
     StmtKind::Assign { target, op, value: parse_expr(p) }
 }
 
 /// `@name(args)` lines, each on its own line above what they decorate.
-pub fn parse_decorators(p: &mut Parser) -> Vec<Decorator> {
+pub fn parse_decorators(p: &mut Parser) -> DecoratorSlice {
     let mut decorators = Vec::new();
     while p.at(&TokenKind::At) {
         let start = p.advance().span;
@@ -290,8 +422,9 @@ pub fn parse_decorators(p: &mut Parser) -> Vec<Decorator> {
             p.expect(&TokenKind::RightParen);
             args
         });
+        let name = p.arena.alloc_symbols(name);
         decorators.push(Decorator { name, args, span: p.since(start) });
         p.skip_newlines();
     }
-    decorators
+    p.arena.alloc_decorators(decorators)
 }

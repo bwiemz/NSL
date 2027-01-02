@@ -31,8 +31,9 @@
 
 use std::collections::{HashMap, HashSet};
 
+use nsl_ast::arena::{AstArena, ExprId, ModelMemberSlice};
 use nsl_ast::decl::ModelMember;
-use nsl_ast::expr::{Expr, ExprKind};
+use nsl_ast::expr::ExprKind;
 use nsl_ast::operator::{BinOp, UnaryOp};
 use nsl_ast::Module;
 use nsl_lexer::Interner;
@@ -123,8 +124,9 @@ const INIT_CALLEES: &[&str] = &["randn", "rand", "zeros", "ones", "full"];
 const CAST_CALLEES: &[&str] = &["float", "int"];
 
 struct ModelInfo<'a> {
+    arena: &'a AstArena,
     params: Vec<String>,
-    members: &'a [ModelMember],
+    members: ModelMemberSlice,
 }
 
 /// Fold constructor arguments through every model instantiation reachable
@@ -134,25 +136,24 @@ struct ModelInfo<'a> {
 pub fn fold_constructor_dims(modules: &[&Module], interner: &Interner) -> FoldedCtorDims {
     let mut defs: HashMap<String, ModelInfo> = HashMap::new();
     for module in modules {
-        for stmt in &module.stmts {
-            if let nsl_ast::stmt::StmtKind::ModelDef(md) = &stmt.kind {
+        let arena = &module.arena;
+        for &stmt in module.stmts() {
+            if let nsl_ast::stmt::StmtKind::ModelDef(md) = arena.stmt_kind(stmt) {
                 let Some(name) = interner.resolve(md.name.0) else {
                     continue;
                 };
-                let params: Vec<String> = md
-                    .params
+                let ast_params = arena.params(md.params);
+                let params: Vec<String> = ast_params
                     .iter()
                     .filter_map(|p| interner.resolve(p.name.0).map(str::to_string))
                     .collect();
-                if params.len() != md.params.len() {
+                if params.len() != ast_params.len() {
                     continue; // an unresolvable param name poisons the def
                 }
-                // A duplicate model name across modules is already an
-                // ambiguity; keep the first and let conflict detection
-                // catch any disagreement through the instantiations.
                 defs.entry(name.to_string()).or_insert(ModelInfo {
+                    arena,
                     params,
-                    members: &md.members,
+                    members: md.members,
                 });
             }
         }
@@ -194,27 +195,26 @@ fn fold_type(
     visiting: &mut Vec<String>,
 ) {
     if visiting.iter().any(|t| t == type_name) {
-        // A cycle is a broken program, not a recursion to chase — and any
-        // dims already proposed for it describe an unconstructible value.
         out.poisoned_types.insert(type_name.to_string());
         return;
     }
     let Some(info) = defs.get(type_name) else {
         return;
     };
+    let arena = info.arena;
     visiting.push(type_name.to_string());
-    for member in info.members {
-        let ModelMember::LayerDecl { name, init: Some(init), .. } = member else {
+    for member in arena.model_members(info.members) {
+        let ModelMember::LayerDecl { name, init: Some(init), .. } = *member else {
             continue;
         };
         let Some(field_name) = interner.resolve(name.0) else {
             continue;
         };
         // A tensor initializer whose dims evaluate: propose (type, field).
-        if let Some(dim_exprs) = tensor_init_dims(init, interner) {
+        if let Some(dim_exprs) = tensor_init_dims(arena, init, interner) {
             let dims: Option<Vec<i64>> = dim_exprs
                 .iter()
-                .map(|e| match eval_const(e, env, interner) {
+                .map(|&e| match eval_const(arena, e, env, interner) {
                     Some(ConstVal::I(n)) if n > 0 => Some(n),
                     _ => None,
                 })
@@ -222,39 +222,24 @@ fn fold_type(
             if let Some(dims) = dims {
                 let one_elem = dims == [1];
                 propose(out, type_name, field_name, dims);
-                // `full([1], <const>)` config fields also carry a VALUE the
-                // model reads back at runtime (`int(self._n_heads.item())`).
-                if one_elem && let Some(v) = full_scalar_value(init, env, interner) {
-                    // The runtime stores `full([1], v)` as f32 and
-                    // `item()` widens it back; fold the same round-trip
-                    // or a non-f32-representable constant would compare
-                    // unequal to what the program computes.
+                if one_elem && let Some(v) = full_scalar_value(arena, init, env, interner) {
                     propose_value(out, type_name, field_name, (v as f32) as f64);
                 }
             }
             continue;
         }
-        // A submodule instantiation: evaluate the args, recurse. A call to
-        // a KNOWN model type whose args do NOT fold poisons that type —
-        // the per-type map cannot say "these dims, except for the instance
-        // built from runtime values".
-        match instantiation(init, env, defs, interner) {
+        match instantiation(arena, init, env, defs, interner) {
             Some((child, child_env)) => {
                 fold_type(&child, &child_env, defs, interner, out, visiting);
             }
             None => {
-                if let ExprKind::Call { callee, .. } = &init.kind
-                    && let ExprKind::Ident(sym) = &callee.kind
+                if let ExprKind::Call { callee, .. } = *arena.expr_kind(init)
+                    && let ExprKind::Ident(sym) = *arena.expr_kind(callee)
                     && let Some(name) = interner.resolve(sym.0)
                     && defs.contains_key(name)
                 {
                     out.poisoned_types.insert(name.to_string());
-                } else if let Some(cv) = eval_const(init, env, interner) {
-                    // Direct scalar `int` / `float` config fields (e.g.
-                    // `_n_heads: int = n_heads`, `_dropout_p: float = dropout_p`).
-                    // Unlike 1-element `full([1], v)` tensors, scalar fields
-                    // keep full f64/i64 precision at runtime without f32
-                    // truncation.
+                } else if let Some(cv) = eval_const(arena, init, env, interner) {
                     propose_value(out, type_name, field_name, as_f64(cv));
                 }
             }
@@ -263,25 +248,23 @@ fn fold_type(
     visiting.pop();
 }
 
-/// The scalar VALUE of a direct `full([1], <expr>)` initializer, when the
-/// expression folds. Deliberately not routed through the `*`-peel: config
-/// fields are written as the bare call, and a scaled `full([1], a) * b`
-/// would need value multiplication nothing currently reads.
 fn full_scalar_value(
-    init: &Expr,
+    arena: &AstArena,
+    init: ExprId,
     env: &HashMap<String, ConstVal>,
     interner: &Interner,
 ) -> Option<f64> {
-    let ExprKind::Call { callee, args } = &init.kind else {
+    let ExprKind::Call { callee, args } = *arena.expr_kind(init) else {
         return None;
     };
-    let ExprKind::Ident(sym) = &callee.kind else {
+    let ExprKind::Ident(sym) = *arena.expr_kind(callee) else {
         return None;
     };
+    let args = arena.args(args);
     if interner.resolve(sym.0)? != "full" || args.len() < 2 || args[1].name.is_some() {
         return None;
     }
-    Some(as_f64(eval_const(&args[1].value, env, interner)?))
+    Some(as_f64(eval_const(arena, args[1].value, env, interner)?))
 }
 
 fn propose_value(out: &mut FoldedCtorDims, type_name: &str, field: &str, value: f64) {
@@ -330,54 +313,50 @@ fn propose(out: &mut FoldedCtorDims, type_name: &str, field: &str, dims: Vec<i64
 /// Match a `Type(args...)` initializer against a known model def and build
 /// the child environment. Named or non-constant args refuse the edge.
 fn instantiation(
-    init: &Expr,
+    arena: &AstArena,
+    init: ExprId,
     env: &HashMap<String, ConstVal>,
     defs: &HashMap<String, ModelInfo>,
     interner: &Interner,
 ) -> Option<(String, HashMap<String, ConstVal>)> {
-    let ExprKind::Call { callee, args } = &init.kind else {
+    let ExprKind::Call { callee, args } = *arena.expr_kind(init) else {
         return None;
     };
-    let ExprKind::Ident(sym) = &callee.kind else {
+    let ExprKind::Ident(sym) = *arena.expr_kind(callee) else {
         return None;
     };
     let name = interner.resolve(sym.0)?;
     let info = defs.get(name)?;
+    let args = arena.args(args);
     if args.len() != info.params.len() || args.iter().any(|a| a.name.is_some()) {
         return None;
     }
     let mut child_env = HashMap::new();
     for (param, arg) in info.params.iter().zip(args) {
-        child_env.insert(param.clone(), eval_const(&arg.value, env, interner)?);
+        child_env.insert(param.clone(), eval_const(arena, arg.value, env, interner)?);
     }
     Some((name.to_string(), child_env))
 }
 
-/// The dim-expression list of a tensor initializer: a `randn/rand/zeros/
-/// ones/full([d0, d1, ...], ...)` call, possibly scaled by `* <scalar>`
-/// factors (the universal init idiom). When BOTH sides of a `*` are tensor
-/// inits, the 1-element side (`full([1], ...)`) is the scalar; two real
-/// tensor sides refuse.
-fn tensor_init_dims<'a>(expr: &'a Expr, interner: &Interner) -> Option<&'a [Expr]> {
-    match &expr.kind {
-        ExprKind::Paren(inner) => tensor_init_dims(inner, interner),
+fn tensor_init_dims<'a>(
+    arena: &'a AstArena,
+    expr: ExprId,
+    interner: &Interner,
+) -> Option<&'a [ExprId]> {
+    match *arena.expr_kind(expr) {
+        ExprKind::Paren(inner) => tensor_init_dims(arena, inner, interner),
         ExprKind::BinaryOp { left, op: BinOp::Mul, right } => {
             match (
-                tensor_init_dims(left, interner),
-                tensor_init_dims(right, interner),
+                tensor_init_dims(arena, left, interner),
+                tensor_init_dims(arena, right, interner),
             ) {
-                // The unrecognized side must be a PROVABLE scalar factor
-                // (literal, foldable arithmetic, a 1-element init, a call
-                // chain over those). "Anything we don't recognize is a
-                // scalar" would claim `randn([a, b]) * bigger_tensor`'s
-                // dims as [a, b] while the runtime broadcasts larger.
-                (Some(d), None) if is_scalar_factor(right, interner) => Some(d),
-                (None, Some(d)) if is_scalar_factor(left, interner) => Some(d),
+                (Some(d), None) if is_scalar_factor(arena, right, interner) => Some(d),
+                (None, Some(d)) if is_scalar_factor(arena, left, interner) => Some(d),
                 (Some(_), None) | (None, Some(_)) => None,
                 (Some(dl), Some(dr)) => {
-                    if is_one_elem(dr) {
+                    if is_one_elem(arena, dr) {
                         Some(dl)
-                    } else if is_one_elem(dl) {
+                    } else if is_one_elem(arena, dl) {
                         Some(dr)
                     } else {
                         None
@@ -387,16 +366,16 @@ fn tensor_init_dims<'a>(expr: &'a Expr, interner: &Interner) -> Option<&'a [Expr
             }
         }
         ExprKind::Call { callee, args } => {
-            let ExprKind::Ident(sym) = &callee.kind else {
+            let ExprKind::Ident(sym) = *arena.expr_kind(callee) else {
                 return None;
             };
             let name = interner.resolve(sym.0)?;
             if !INIT_CALLEES.contains(&name) {
                 return None;
             }
-            let first = args.first()?;
-            match &first.value.kind {
-                ExprKind::ListLiteral(dims) => Some(dims),
+            let first = arena.args(args).first()?;
+            match *arena.expr_kind(first.value) {
+                ExprKind::ListLiteral(dims) => Some(arena.exprs(dims)),
                 _ => None,
             }
         }
@@ -404,36 +383,29 @@ fn tensor_init_dims<'a>(expr: &'a Expr, interner: &Interner) -> Option<&'a [Expr
     }
 }
 
-fn is_one_elem(dims: &[Expr]) -> bool {
-    dims.len() == 1 && matches!(dims[0].kind, ExprKind::IntLiteral(1))
+fn is_one_elem(arena: &AstArena, dims: &[ExprId]) -> bool {
+    dims.len() == 1 && matches!(*arena.expr_kind(dims[0]), ExprKind::IntLiteral(1))
 }
 
-/// Is `expr` provably a SCALAR multiplicand? Literals, arithmetic over
-/// scalar factors, 1-element tensor inits (`full([1], ..)` and friends),
-/// call chains over scalar factors (`sqrt(full([1], ..))`), and `.item()`
-/// reads of scalar factors. Anything else — in particular a bare
-/// identifier, which could name a tensor of any shape — is not.
-fn is_scalar_factor(expr: &Expr, interner: &Interner) -> bool {
-    match &expr.kind {
+fn is_scalar_factor(arena: &AstArena, expr: ExprId, interner: &Interner) -> bool {
+    match *arena.expr_kind(expr) {
         ExprKind::IntLiteral(_) | ExprKind::FloatLiteral(_) => true,
-        ExprKind::Paren(inner) => is_scalar_factor(inner, interner),
-        ExprKind::UnaryOp { operand, .. } => is_scalar_factor(operand, interner),
+        ExprKind::Paren(inner) => is_scalar_factor(arena, inner, interner),
+        ExprKind::UnaryOp { operand, .. } => is_scalar_factor(arena, operand, interner),
         ExprKind::BinaryOp { left, right, .. } => {
-            is_scalar_factor(left, interner) && is_scalar_factor(right, interner)
+            is_scalar_factor(arena, left, interner) && is_scalar_factor(arena, right, interner)
         }
         ExprKind::Call { callee, args } => {
-            // A 1-element tensor init is a scalar side by definition.
-            if let Some(dims) = tensor_init_dims(expr, interner) {
-                return is_one_elem(dims);
+            if let Some(dims) = tensor_init_dims(arena, expr, interner) {
+                return is_one_elem(arena, dims);
             }
-            match &callee.kind {
-                // sqrt(..)/float(..)/exp(..)/... over scalar factors.
-                ExprKind::Ident(_) => args
+            match *arena.expr_kind(callee) {
+                ExprKind::Ident(_) => arena
+                    .args(args)
                     .iter()
-                    .all(|a| a.name.is_none() && is_scalar_factor(&a.value, interner)),
-                // `<scalar factor>.item()` and similar method reads.
+                    .all(|a| a.name.is_none() && is_scalar_factor(arena, a.value, interner)),
                 ExprKind::MemberAccess { object, .. } => {
-                    is_scalar_factor(object, interner)
+                    is_scalar_factor(arena, object, interner)
                 }
                 _ => false,
             }
@@ -442,39 +414,31 @@ fn is_scalar_factor(expr: &Expr, interner: &Interner) -> bool {
     }
 }
 
-/// Evaluate a compile-time-constant scalar expression under a constructor
-/// environment (param name -> value). Integer arithmetic is exact or
-/// refused; `/` with a remainder refuses rather than guessing the
-/// language's rounding; `//` floors.
 fn eval_const(
-    expr: &Expr,
+    arena: &AstArena,
+    expr: ExprId,
     env: &HashMap<String, ConstVal>,
     interner: &Interner,
 ) -> Option<ConstVal> {
     use ConstVal::{F, I};
-    match &expr.kind {
-        ExprKind::IntLiteral(n) => Some(I(*n)),
-        ExprKind::FloatLiteral(f) => Some(F(*f)),
-        ExprKind::Paren(inner) => eval_const(inner, env, interner),
+    match *arena.expr_kind(expr) {
+        ExprKind::IntLiteral(n) => Some(I(n)),
+        ExprKind::FloatLiteral(f) => Some(F(f)),
+        ExprKind::Paren(inner) => eval_const(arena, inner, env, interner),
         ExprKind::UnaryOp { op: UnaryOp::Neg, operand } => {
-            match eval_const(operand, env, interner)? {
+            match eval_const(arena, operand, env, interner)? {
                 I(n) => Some(I(n.checked_neg()?)),
                 F(f) => Some(F(-f)),
             }
         }
         ExprKind::BinaryOp { left, op, right } => {
-            let l = eval_const(left, env, interner)?;
-            let r = eval_const(right, env, interner)?;
+            let l = eval_const(arena, left, env, interner)?;
+            let r = eval_const(arena, right, env, interner)?;
             match (l, r) {
                 (I(a), I(b)) => match op {
                     BinOp::Add => a.checked_add(b).map(I),
                     BinOp::Sub => a.checked_sub(b).map(I),
                     BinOp::Mul => a.checked_mul(b).map(I),
-                    // Division: non-negative operands only. NSL's compiled
-                    // `/` truncates (Cranelift sdiv) and `//` floors; for
-                    // negative operands those disagree with each other AND
-                    // with div_euclid, and no dim or config constant is
-                    // negative — refusing is free.
                     BinOp::Div => {
                         if a >= 0 && b > 0 && a % b == 0 {
                             Some(I(a / b))
@@ -504,14 +468,15 @@ fn eval_const(
             }
         }
         ExprKind::Call { callee, args } => {
-            let ExprKind::Ident(sym) = &callee.kind else {
+            let ExprKind::Ident(sym) = *arena.expr_kind(callee) else {
                 return None;
             };
             let name = interner.resolve(sym.0)?;
+            let args = arena.args(args);
             if !CAST_CALLEES.contains(&name) || args.len() != 1 || args[0].name.is_some() {
                 return None;
             }
-            let v = eval_const(&args[0].value, env, interner)?;
+            let v = eval_const(arena, args[0].value, env, interner)?;
             match name {
                 "float" => Some(F(as_f64(v))),
                 "int" => match v {

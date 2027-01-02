@@ -188,7 +188,7 @@ macro_rules! unary_op {
             let out = map_new([a], $ns, |[x]| f32_op(x), |[x]| f64_op(x));
             record_unary(a, out, $tape);
             $(
-                #[cfg(feature = "interop")]
+                #[cfg(feature = "interop-onnx")]
                 crate::trace::record(crate::trace::OpType::$trace, &[a], out, vec![]);
             )?
             out

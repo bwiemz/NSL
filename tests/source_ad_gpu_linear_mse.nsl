@@ -3,7 +3,7 @@
 from nsl.nn.losses import mse_loss
 
 model TinyLinear:
-    w: Tensor = randn([16, 16])
+    param w: Tensor = randn([16, 16])
 
     fn forward(self, x: Tensor) -> Tensor:
         return x @ self.w

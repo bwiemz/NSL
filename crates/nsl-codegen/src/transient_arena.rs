@@ -45,7 +45,7 @@ use std::collections::HashMap;
 use crate::memory_planner::{
     align_up, plan_slab, InterferenceGraph, SizeKind, SlabPlan, TensorAlloc, SLAB_ALIGNMENT,
 };
-use crate::wengert::{PrimalOp, VarId, WengertList, WengertType};
+use crate::wengert::{PrimalOp, VarId, WengertTape, WengertType};
 
 /// Which half of the timeline defined a transient.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -144,66 +144,47 @@ fn op_allocates(op: &PrimalOp, result_ty: WengertType) -> bool {
 
 /// The Cranelift-level type of a produced VarId, defaulting to the op's natural
 /// type when the list carries no explicit override (matches the lowerer).
-fn result_type(list: &WengertList, op: &crate::wengert::WengertOp) -> WengertType {
-    list.var_types
-        .get(&op.result)
-        .copied()
-        .unwrap_or_else(|| crate::wengert::result_type(op, &list.var_types))
+fn result_type(list: &WengertTape, op: crate::wengert::WengertOpRef<'_>) -> WengertType {
+    list.var_type(op.result)
+        .unwrap_or_else(|| crate::wengert::result_type(op.op, op.result, op.inputs, &list.var_types))
 }
 
-/// Analyze the transient-memory arena over the forward + adjoint tapes.
-///
-/// `elems_of(var)` returns a transient's element count when a static shape is
-/// known (`|_| None` yields the size-agnostic concurrency result — the common
-/// case, since most transients are runtime-shaped). `elem_bytes` is the assumed
-/// dtype width for the quantified path (4 for GPU f32 training).
-/// `tape_escaping` names values consumed AFTER the tape — param-gradient
-/// accumulators read by the optimizer emission, the loss read by callbacks.
-/// The tape itself never reads them, so pure last-use liveness would give
-/// them `death == birth` and BFD would happily time-share every gradient in
-/// one slot — an illegal aliasing that inflated the byte savings until the
-/// review caught it. Escaping values are pinned live to tape end instead.
 pub fn analyze(
-    forward: &WengertList,
-    adjoint: &WengertList,
+    forward: &WengertTape,
+    adjoint: &WengertTape,
     elems_of: &dyn Fn(VarId) -> Option<u64>,
     tape_escaping: &std::collections::HashSet<VarId>,
     elem_bytes: u64,
 ) -> ArenaPlan {
     // Concatenated timeline: forward ops first, then adjoint. A saved forward
     // value read in the backward therefore has death >= forward.len().
-    let fwd_n = forward.ops.len();
-    let tape_end = (fwd_n + adjoint.ops.len()) as u32;
+    let fwd_n = forward.len();
+    let tape_end = (fwd_n + adjoint.len()) as u32;
 
     // last_use[var] = highest concatenated index whose op reads `var`.
     let mut last_use: HashMap<VarId, u32> = HashMap::new();
-    let mut record_uses = |ops: &[crate::wengert::WengertOp], base: usize| {
-        for (i, op) in ops.iter().enumerate() {
-            let idx = (base + i) as u32;
-            for &input in &op.inputs {
+    let mut record_uses = |tape: &WengertTape, base: usize| {
+        for op in tape.iter() {
+            let idx = (base + op.idx) as u32;
+            for &input in op.inputs {
                 last_use.insert(input, idx); // monotonic -> ends at the last read
             }
         }
     };
-    record_uses(&forward.ops, 0);
-    record_uses(&adjoint.ops, fwd_n);
+    record_uses(forward, 0);
+    record_uses(adjoint, fwd_n);
 
     // Build one transient per allocating op result.
     let mut transients: Vec<Transient> = Vec::new();
-    let push_from = |ops: &[crate::wengert::WengertOp],
-                     list: &WengertList,
+    let push_from = |list: &WengertTape,
                      base: usize,
                      region: Region,
                      transients: &mut Vec<Transient>| {
-        for (i, op) in ops.iter().enumerate() {
-            if !op_allocates(&op.op, result_type(list, op)) {
+        for op in list.iter() {
+            if !op_allocates(op.op, result_type(list, op)) {
                 continue;
             }
-            let birth = (base + i) as u32;
-            // Never-used values die where they were born (allocated then
-            // freed) — unless they ESCAPE the tape, in which case they live
-            // to its end (nothing on the tape reads a value the optimizer
-            // or a callback consumes afterwards).
+            let birth = (base + op.idx) as u32;
             let mut death = last_use.get(&op.result).copied().unwrap_or(birth).max(birth);
             if tape_escaping.contains(&op.result) {
                 death = death.max(tape_end.saturating_sub(1));
@@ -218,8 +199,8 @@ pub fn analyze(
             });
         }
     };
-    push_from(&forward.ops, forward, 0, Region::Forward, &mut transients);
-    push_from(&adjoint.ops, adjoint, fwd_n, Region::Backward, &mut transients);
+    push_from(forward, 0, Region::Forward, &mut transients);
+    push_from(adjoint, fwd_n, Region::Backward, &mut transients);
 
     // Max concurrency via an endpoint sweep over half-open [birth, death)
     // intervals. This is the size-agnostic slot optimum for the temporal
@@ -330,8 +311,8 @@ pub fn analyze(
 /// Stopping is free: an unsized transient is simply refused admission and
 /// stays on the caching allocator.
 pub fn propagate_elems(
-    forward: &WengertList,
-    adjoint: &WengertList,
+    forward: &WengertTape,
+    adjoint: &WengertTape,
     seed: &dyn Fn(VarId) -> Option<u64>,
 ) -> HashMap<VarId, u64> {
     let mut known: HashMap<VarId, u64> = HashMap::new();
@@ -342,9 +323,9 @@ pub fn propagate_elems(
     };
     // Seed leaves and anything the caller already sized.
     for list in [forward, adjoint] {
-        for op in &list.ops {
+        for op in list.iter() {
             note(op.result, &mut known);
-            for &i in &op.inputs {
+            for &i in op.inputs {
                 note(i, &mut known);
             }
         }
@@ -353,11 +334,11 @@ pub fn propagate_elems(
     // topological order by construction, so a single pass reaches every
     // derivable value; iterating to a fixpoint would buy nothing.
     for list in [forward, adjoint] {
-        for op in &list.ops {
+        for op in list.iter() {
             if known.contains_key(&op.result) {
                 continue;
             }
-            let derived = match &op.op {
+            let derived = match op.op {
                 PrimalOp::Neg
                 | PrimalOp::Relu
                 | PrimalOp::Gelu
@@ -534,8 +515,8 @@ fn numpy_broadcast(a: &[i64], b: &[i64]) -> Option<Vec<i64>> {
 /// match and the bind/placement reconciliation reports the miss), so the
 /// failure direction of any rule error is loud and benign, not corruption.
 pub fn propagate_size_info(
-    forward: &WengertList,
-    adjoint: &WengertList,
+    forward: &WengertTape,
+    adjoint: &WengertTape,
     seed: &dyn Fn(VarId) -> Option<Vec<i64>>,
     scalar_seed: &dyn Fn(VarId) -> Option<f64>,
     mirror: &[(VarId, VarId)],
@@ -550,7 +531,7 @@ pub fn propagate_size_info(
     // forward vars; the tape is topological so a lookup only ever chases an
     // already-defined var).
     for list in [forward, adjoint] {
-        for op in &list.ops {
+        for op in list.iter() {
             prop.op_of.entry(op.result).or_insert(op);
             prop.ty_of
                 .entry(op.result)
@@ -558,7 +539,7 @@ pub fn propagate_size_info(
         }
     }
     for list in [forward, adjoint] {
-        for op in &list.ops {
+        for op in list.iter() {
             for v in op.inputs.iter().chain(std::iter::once(&op.result)) {
                 if !prop.known.contains_key(v)
                     && let Some(dims) = seed(*v)
@@ -588,16 +569,13 @@ pub fn propagate_size_info(
 struct SizeProp<'a> {
     known: HashMap<VarId, SizeInfo>,
     consts: HashMap<VarId, ConstEntry>,
-    op_of: HashMap<VarId, &'a crate::wengert::WengertOp>,
+    op_of: HashMap<VarId, crate::wengert::WengertOpRef<'a>>,
     ty_of: HashMap<VarId, WengertType>,
 }
 
 impl<'a> SizeProp<'a> {
-    fn sweep(&mut self, list: &'a WengertList) {
-        for op in &list.ops {
-            // Constant values first: they feed the very size rules below
-            // (a `shape` read of a sized var -> the reshape list that sizes
-            // the next var).
+    fn sweep(&mut self, list: &'a WengertTape) {
+        for op in list.iter() {
             if !self.consts.contains_key(&op.result)
                 && let Some(c) = self.derive_const(op)
             {
@@ -606,8 +584,6 @@ impl<'a> SizeProp<'a> {
             if self.known.contains_key(&op.result) {
                 continue;
             }
-            // Only tensor results occupy device memory; a List/Scalar/
-            // Integer result must never be given a byte size.
             if self.ty_of.get(&op.result) != Some(&WengertType::Tensor) {
                 continue;
             }
@@ -619,10 +595,7 @@ impl<'a> SizeProp<'a> {
         }
     }
 
-    /// The known size of an op INPUT. A Scalar/Integer-typed operand is
-    /// promoted to a 0-dim tensor by the lowerer (`promote_to_tensor` ->
-    /// `nsl_tensor_scalar`), so it participates in broadcast as rank 0.
-    fn input_info(&self, op: &crate::wengert::WengertOp, i: usize) -> Option<SizeInfo> {
+    fn input_info(&self, op: crate::wengert::WengertOpRef<'_>, i: usize) -> Option<SizeInfo> {
         let v = *op.inputs.get(i)?;
         if let Some(info) = self.known.get(&v) {
             return Some(info.clone());
@@ -656,9 +629,9 @@ impl<'a> SizeProp<'a> {
     }
 
     /// Constant-value rules. Every arm mirrors the lowering it names.
-    fn derive_const(&self, op: &crate::wengert::WengertOp) -> Option<ConstEntry> {
+    fn derive_const(&self, op: crate::wengert::WengertOpRef<'_>) -> Option<ConstEntry> {
         use ConstEntry::{Int, List, Num};
-        match &op.op {
+        match op.op {
             PrimalOp::Constant(f) => {
                 if f.is_finite() && f.fract() == 0.0 && f.abs() < 9.0e15 {
                     Some(Int(*f as i64))
@@ -879,9 +852,9 @@ impl<'a> SizeProp<'a> {
     /// its list var, Gather is device-divergent at dim 0, ScatterAdd's
     /// leading dim is `max(index)+1` — data-dependent, the conv/pool
     /// family has no transformer callers to validate against).
-    fn derive_size(&self, op: &'a crate::wengert::WengertOp) -> Option<SizeInfo> {
+    fn derive_size(&self, op: crate::wengert::WengertOpRef<'a>) -> Option<SizeInfo> {
         use SizeInfo::{Numel, Shape};
-        match &op.op {
+        match op.op {
             // Shape-preserving: unary elementwise; softmax family; the
             // norms (result is x-shaped, gamma/beta are separate inputs);
             // Dropout; RoPE/RoPEInverse (clone / same-shape rotation); the
@@ -1236,7 +1209,7 @@ impl<'a> SizeProp<'a> {
                     // A one-element list names a rank-1 result even when its
                     // value is only known at run time (`ids.reshape([b * s])`).
                     let rank_one = self.op_of.get(&op.inputs[1]).is_some_and(|list| {
-                        matches!(&list.op, PrimalOp::Passthrough(n) if n == "list")
+                        matches!(list.op, PrimalOp::Passthrough(n) if n == "list")
                             && list.inputs.len() == 1
                     });
                     match i64::try_from(n_in) {
@@ -1427,33 +1400,33 @@ fn may_alias(op: &PrimalOp) -> bool {
 /// so the report can say what coverage was lost and to which rule.
 pub fn admit(
     plan: &ArenaPlan,
-    forward: &WengertList,
-    adjoint: &WengertList,
+    forward: &WengertTape,
+    adjoint: &WengertTape,
     tape_escaping: &std::collections::HashSet<VarId>,
     sizes: &HashMap<VarId, SizeInfo>,
 ) -> (Vec<VarId>, Vec<(VarId, RefusedBecause)>) {
     // Concatenated last-use, same construction as `analyze` — the FBIP
     // in-place arm fires exactly when the mutated operand has no later
     // reader, which on the tape means its last use IS this op.
-    let fwd_n = forward.ops.len();
+    let fwd_n = forward.len();
     let mut last_use: HashMap<VarId, u32> = HashMap::new();
     for (base, list) in [(0usize, forward), (fwd_n, adjoint)] {
-        for (i, op) in list.ops.iter().enumerate() {
-            for &input in &op.inputs {
-                last_use.insert(input, (base + i) as u32);
+        for op in list.iter() {
+            for &input in op.inputs {
+                last_use.insert(input, (base + op.idx) as u32);
             }
         }
     }
     // Producers across BOTH lists, for the view check on binary operands.
-    let mut producer: HashMap<VarId, &crate::wengert::WengertOp> = HashMap::new();
+    let mut producer: HashMap<VarId, crate::wengert::WengertOpRef<'_>> = HashMap::new();
     for list in [forward, adjoint] {
-        for op in &list.ops {
+        for op in list.iter() {
             producer.entry(op.result).or_insert(op);
         }
     }
     let is_view_output = |v: VarId| -> bool {
         producer.get(&v).is_some_and(|o| {
-            crate::wengert::is_view_producing_op(&o.op)
+            crate::wengert::is_view_producing_op(o.op)
                 || matches!(o.op, PrimalOp::Transpose { .. })
         })
     };
@@ -1470,9 +1443,9 @@ pub fn admit(
         } else if tape_escaping.contains(&t.var) {
             Some(RefusedBecause::EscapesTape)
         } else {
-            match adjoint.ops.iter().find(|o| o.result == t.var) {
-                Some(op) if may_alias(&op.op) => Some(RefusedBecause::Aliasing),
-                Some(op) if !is_single_allocation_op(&op.op) => {
+            match adjoint.find_producer(t.var) {
+                Some(op) if may_alias(op.op) => Some(RefusedBecause::Aliasing),
+                Some(op) if !is_single_allocation_op(op.op) => {
                     Some(RefusedBecause::NotSingleAllocation)
                 }
                 // A transient with no producing op in the adjoint is not one
@@ -1718,13 +1691,8 @@ mod tests {
         o
     }
 
-    fn list(ops: Vec<WengertOp>) -> WengertList {
-        WengertList {
-            ops,
-            output: 0,
-            var_names: HashMap::new(),
-            var_types: HashMap::new(),
-        }
+    fn list(ops: Vec<WengertOp>) -> WengertTape {
+        WengertTape::from_ops(ops, 0)
     }
 
     fn none_elems() -> impl Fn(VarId) -> Option<u64> {
@@ -1980,7 +1948,7 @@ mod tests {
         // build their own sizes maps.
         let mut sizes: HashMap<VarId, SizeInfo> = HashMap::new();
         for l in [&forward, &adjoint] {
-            for o in &l.ops {
+            for o in l.iter() {
                 for v in o.inputs.iter().chain(std::iter::once(&o.result)) {
                     sizes.insert(*v, SizeInfo::Shape(vec![64]));
                 }
@@ -2295,18 +2263,13 @@ mod shape_prop_tests {
         }
     }
 
-    fn list(ops: Vec<WengertOp>) -> WengertList {
-        WengertList {
-            ops,
-            output: 0,
-            var_names: HashMap::new(),
-            var_types: HashMap::new(),
-        }
+    fn list(ops: Vec<WengertOp>) -> WengertTape {
+        WengertTape::from_ops(ops, 0)
     }
 
     fn run(
-        fwd: &WengertList,
-        bwd: &WengertList,
+        fwd: &WengertTape,
+        bwd: &WengertTape,
         seeds: &[(VarId, Vec<i64>)],
         mirror: &[(VarId, VarId)],
     ) -> HashMap<VarId, SizeInfo> {
@@ -2811,7 +2774,7 @@ mod shape_prop_tests {
         ]);
         // Mark the Div result Tensor-typed (the default; explicit for the
         // test's clarity).
-        fwd.var_types.insert(4, crate::wengert::WengertType::Tensor);
+        fwd.set_var_type(4, crate::wengert::WengertType::Tensor);
         let scalars: HashMap<VarId, f64> = [(1, 8.0)].into();
         let known = propagate_size_info(
             &fwd,

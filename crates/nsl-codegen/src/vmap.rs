@@ -1,5 +1,6 @@
 //! M39: Automatic batching (vmap) — compile-time AST-to-AST batch transformation.
 
+use nsl_ast::arena::AstArena;
 use nsl_ast::Symbol;
 use std::collections::{HashMap, HashSet};
 
@@ -42,31 +43,33 @@ pub struct VmapConfig {
 /// batch dimension name as a `String`.  `invariant_params` is left empty here;
 /// the compiler can populate it later when it has `&mut Interner`.
 pub fn extract_vmap_decorator<'a>(
+    arena: &AstArena,
     decorators: &[nsl_ast::decl::Decorator],
     resolve_sym: &dyn Fn(Symbol) -> &'a str,
 ) -> Option<VmapConfig> {
     use nsl_ast::expr::ExprKind;
 
     for d in decorators {
-        if d.name.len() == 1 {
-            let name = resolve_sym(d.name[0]);
+        let names = arena.symbols(d.name);
+        if names.len() == 1 {
+            let name = resolve_sym(names[0]);
             if name == "vmap" {
                 let mut batch_dim = 0usize;
                 let mut batch_dim_name = "Batch".to_string();
 
-                if let Some(ref args) = d.args {
-                    for arg in args {
+                if let Some(args) = d.args {
+                    for arg in arena.args(args) {
                         if let Some(name_sym) = arg.name {
                             let arg_name = resolve_sym(name_sym);
                             match arg_name {
                                 "batch_dim" => {
-                                    if let ExprKind::IntLiteral(n) = &arg.value.kind {
+                                    if let ExprKind::IntLiteral(n) = arena.expr_kind(arg.value) {
                                         batch_dim = *n as usize;
                                     }
                                 }
                                 "batch_name" => {
-                                    if let ExprKind::StringLiteral(ref s) = arg.value.kind {
-                                        batch_dim_name = s.clone();
+                                    if let ExprKind::StringLiteral(sid) = arena.expr_kind(arg.value) {
+                                        batch_dim_name = arena.str(*sid).to_owned();
                                     }
                                 }
                                 _ => {}
@@ -184,10 +187,12 @@ pub fn classify_matmul_rewrite(
 // ---------------------------------------------------------------------------
 
 use nsl_ast::decl::FnDef;
-use nsl_ast::expr::{Arg, Expr, ExprKind, SubscriptKind};
+use nsl_ast::expr::{Arg, ExprKind, SubscriptKind};
+use nsl_ast::ExprId;
 use nsl_ast::operator::UnaryOp;
 use nsl_ast::pattern::PatternKind;
-use nsl_ast::stmt::{Block, Stmt, StmtKind};
+use nsl_ast::stmt::{Block, StmtKind};
+use nsl_ast::StmtId;
 use nsl_ast::visitor::{walk_expr, Visitor};
 use nsl_ast::{NodeId, Span};
 use nsl_lexer::Interner;
@@ -207,6 +212,7 @@ pub struct VmapResult {
 /// Transforms a FnDef into a batched version by walking the AST and inserting
 /// batch dimensions into tensor operations.
 pub struct VmapTransformer<'a> {
+    arena: &'a mut AstArena,
     interner: &'a Interner, // immutable — matches Compiler's &'a Interner
     config: &'a VmapConfig,
     tracker: BatchTracker,
@@ -217,12 +223,13 @@ pub struct VmapTransformer<'a> {
     /// axes.
     shifted: HashSet<NodeId>,
     /// Whether an expression is a list or a tuple, where types are known.
-    pub listed: Option<&'a dyn Fn(&Expr) -> bool>,
+    pub listed: Option<&'a dyn Fn(ExprId, &AstArena) -> bool>,
 }
 
 impl<'a> VmapTransformer<'a> {
-    pub fn new(interner: &'a Interner, config: &'a VmapConfig) -> Self {
+    pub fn new(arena: &'a mut AstArena, interner: &'a Interner, config: &'a VmapConfig) -> Self {
         VmapTransformer {
+            arena,
             interner,
             config,
             tracker: BatchTracker::new(),
@@ -240,7 +247,7 @@ impl<'a> VmapTransformer<'a> {
     /// 4. Return the batched FnDef
     pub fn transform(&mut self, fn_def: &FnDef) -> Result<VmapResult, VmapError> {
         // Step 1: Classify parameters
-        for param in &fn_def.params {
+        for param in self.arena.params(fn_def.params) {
             if self.config.invariant_params.contains(&param.name) {
                 self.tracker.mark_invariant(param.name);
             } else {
@@ -249,8 +256,7 @@ impl<'a> VmapTransformer<'a> {
         }
 
         // Step 2: Clone and transform the body
-        let mut batched_body = fn_def.body.clone();
-        self.transform_block(&mut batched_body)?;
+        let batched_body = self.transform_block(fn_def.body)?;
         self.refuse_unshifted_dims(&batched_body)?;
 
         // Step 3: Build batched function name (as String — interning happens
@@ -267,8 +273,12 @@ impl<'a> VmapTransformer<'a> {
         // compiler interns batched_name later)
         let batched_fn = FnDef {
             name: fn_def.name, // placeholder — compiler interns batched_name later
-            params: fn_def.params.clone(), // params keep same names; shapes change at type level
-            return_type: fn_def.return_type.clone(),
+            params: fn_def.params, // params keep same names; shapes change at type level
+            return_type: fn_def.return_type,
+            needs: fn_def.needs,
+            fails: fn_def.fails,
+            needs_span: fn_def.needs_span,
+            fails_span: fn_def.fails_span,
             body: batched_body,
             span: fn_def.span,
         };
@@ -281,17 +291,21 @@ impl<'a> VmapTransformer<'a> {
         })
     }
 
-    /// Transform a block of statements.
-    fn transform_block(&mut self, block: &mut Block) -> Result<(), VmapError> {
-        for stmt in &mut block.stmts {
-            self.transform_stmt(stmt)?;
+    /// Transform a block of statements (returning a fresh Block slice if needed).
+    fn transform_block(&mut self, block: Block) -> Result<Block, VmapError> {
+        let stmts: Vec<StmtId> = self.arena.stmts(block.stmts).to_vec();
+        let mut new_stmts = Vec::with_capacity(stmts.len());
+        for stmt_id in stmts {
+            new_stmts.push(self.transform_stmt(stmt_id)?);
         }
-        Ok(())
+        let slice = self.arena.alloc_stmts(new_stmts);
+        Ok(Block { stmts: slice, span: block.span })
     }
 
     /// Transform a single statement.
-    fn transform_stmt(&mut self, stmt: &mut Stmt) -> Result<(), VmapError> {
-        match &mut stmt.kind {
+    fn transform_stmt(&mut self, stmt_id: StmtId) -> Result<StmtId, VmapError> {
+        let kind = self.arena.stmt_kind(stmt_id).clone();
+        match kind {
             StmtKind::VarDecl {
                 pattern,
                 value: Some(val),
@@ -302,7 +316,7 @@ impl<'a> VmapTransformer<'a> {
 
                 // Classify the binding based on the value's batch status
                 let status = self.classify_expr(val);
-                if let PatternKind::Ident(sym) = &pattern.kind {
+                if let PatternKind::Ident(sym) = self.arena.pattern_kind(pattern) {
                     match status {
                         BatchStatus::Variant => self.tracker.mark_variant(*sym),
                         BatchStatus::Invariant => self.tracker.mark_invariant(*sym),
@@ -332,37 +346,55 @@ impl<'a> VmapTransformer<'a> {
                 then_block,
                 elif_clauses,
                 else_block,
-                ..
             } => {
                 self.transform_expr(condition)?;
-                self.transform_block(then_block)?;
-                for (cond, block) in elif_clauses {
+                let then_block = self.transform_block(then_block)?;
+                let elifs: Vec<(ExprId, Block)> = self.arena.elifs(elif_clauses).to_vec();
+                let mut new_elifs = Vec::with_capacity(elifs.len());
+                for (cond, block) in elifs {
                     self.transform_expr(cond)?;
-                    self.transform_block(block)?;
+                    let b = self.transform_block(block)?;
+                    new_elifs.push((cond, b));
                 }
-                if let Some(eb) = else_block {
-                    self.transform_block(eb)?;
-                }
+                let elif_clauses = self.arena.alloc_elifs(new_elifs);
+                let else_block = match else_block {
+                    Some(eb) => Some(self.transform_block(eb)?),
+                    None => None,
+                };
+                *self.arena.stmt_kind_mut(stmt_id) = StmtKind::If {
+                    condition,
+                    then_block,
+                    elif_clauses,
+                    else_block,
+                };
             }
 
-            StmtKind::For { body, iterable, .. } => {
+            StmtKind::For { pattern, body, iterable } => {
                 self.transform_expr(iterable)?;
-                self.transform_block(body)?;
+                let body = self.transform_block(body)?;
+                *self.arena.stmt_kind_mut(stmt_id) = StmtKind::For {
+                    pattern,
+                    iterable,
+                    body,
+                };
             }
 
             StmtKind::While { condition, body } => {
                 self.transform_expr(condition)?;
-                self.transform_block(body)?;
+                let body = self.transform_block(body)?;
+                *self.arena.stmt_kind_mut(stmt_id) = StmtKind::While { condition, body };
             }
 
             _ => {} // Other statement kinds pass through unchanged
         }
-        Ok(())
+        Ok(stmt_id)
     }
 
     /// Transform an expression, rewriting calls and ops as needed.
-    fn transform_expr(&mut self, expr: &mut Expr) -> Result<(), VmapError> {
-        match &mut expr.kind {
+    fn transform_expr(&mut self, expr_id: ExprId) -> Result<(), VmapError> {
+        let kind = self.arena.expr_kind(expr_id).clone();
+        let span = self.arena.expr_span(expr_id);
+        match kind {
             ExprKind::BinaryOp { left, right, .. } => {
                 self.transform_expr(left)?;
                 self.transform_expr(right)?;
@@ -374,26 +406,27 @@ impl<'a> VmapTransformer<'a> {
 
             ExprKind::Call { callee, args } => {
                 // Transform arguments first
-                for arg in args.iter_mut() {
-                    self.transform_expr(&mut arg.value)?;
+                let arg_vec: Vec<Arg> = self.arena.args(args).to_vec();
+                for arg in &arg_vec {
+                    self.transform_expr(arg.value)?;
                 }
 
                 // Check for special function rewrites
-                if let ExprKind::Ident(func_sym) = &callee.kind {
+                if let ExprKind::Ident(func_sym) = *self.arena.expr_kind(callee) {
                     let func_name = self.interner.resolve(func_sym.0).unwrap_or("").to_string();
 
                     match func_name.as_str() {
                         "matmul" => {
-                            self.rewrite_matmul_call(expr)?;
+                            self.rewrite_matmul_call(expr_id)?;
                         }
                         "sum" | "mean" | "max" | "min" | "prod" => {
-                            self.rewrite_reduction_call(expr)?;
+                            self.rewrite_reduction_call(expr_id)?;
                         }
                         "transpose" => {
-                            self.rewrite_transpose_call(expr)?;
+                            self.rewrite_transpose_call(expr_id)?;
                         }
                         "softmax" => {
-                            self.rewrite_reduction_call(expr)?; // softmax has dim arg too
+                            self.rewrite_reduction_call(expr_id)?; // softmax has dim arg too
                         }
                         _ => {} // Elementwise ops need no rewriting
                     }
@@ -404,11 +437,11 @@ impl<'a> VmapTransformer<'a> {
                 // `x[i]` names an axis of one example, which is the next
                 // axis of the batch.
                 if self.classify_expr(object) == BatchStatus::Variant {
-                    return Err(VmapError::UnsupportedOp { op: "x[i]".into(), span: expr.span });
+                    return Err(VmapError::UnsupportedOp { op: "x[i]".into(), span });
                 }
                 self.transform_expr(object)?;
                 // index is SubscriptKind, not Expr — recurse into its variants
-                match index.as_mut() {
+                match self.arena.subscript(index).clone() {
                     SubscriptKind::Index(idx_expr) => {
                         self.transform_expr(idx_expr)?;
                     }
@@ -424,8 +457,9 @@ impl<'a> VmapTransformer<'a> {
                         }
                     }
                     SubscriptKind::MultiDim(dims) => {
-                        for dim in dims {
-                            if let SubscriptKind::Index(e) = dim {
+                        let sub_ids: Vec<_> = self.arena.subscript_slice(dims).to_vec();
+                        for sub_id in sub_ids {
+                            if let SubscriptKind::Index(e) = *self.arena.subscript(sub_id) {
                                 self.transform_expr(e)?;
                             }
                         }
@@ -447,13 +481,13 @@ impl<'a> VmapTransformer<'a> {
     }
 
     /// Classify an expression's batch status without modifying it.
-    fn classify_expr(&self, expr: &Expr) -> BatchStatus {
-        match &expr.kind {
+    fn classify_expr(&self, expr_id: ExprId) -> BatchStatus {
+        match self.arena.expr_kind(expr_id) {
             ExprKind::Ident(sym) => self.tracker.status(sym),
             ExprKind::MemberAccess { .. } => BatchStatus::Invariant, // self.weight
             ExprKind::BinaryOp { left, right, .. } => {
-                let l = self.classify_expr(left);
-                let r = self.classify_expr(right);
+                let l = self.classify_expr(*left);
+                let r = self.classify_expr(*right);
                 if l == BatchStatus::Variant || r == BatchStatus::Variant {
                     BatchStatus::Variant
                 } else if l == BatchStatus::Invariant && r == BatchStatus::Invariant {
@@ -463,9 +497,11 @@ impl<'a> VmapTransformer<'a> {
                 }
             }
             ExprKind::Call { args, .. } => {
-                if args
+                if self
+                    .arena
+                    .args(*args)
                     .iter()
-                    .any(|a| self.classify_expr(&a.value) == BatchStatus::Variant)
+                    .any(|a| self.classify_expr(a.value) == BatchStatus::Variant)
                 {
                     BatchStatus::Variant
                 } else {
@@ -489,22 +525,24 @@ impl<'a> VmapTransformer<'a> {
     /// Since we only have `&Interner` (immutable), we cannot intern the new callee
     /// name. Instead, the rewrite target is stored in `self.matmul_rewrites` and
     /// the compiler applies it when it has `&mut Interner`.
-    fn rewrite_matmul_call(&mut self, expr: &mut Expr) -> Result<(), VmapError> {
-        if let ExprKind::Call { args, .. } = &expr.kind
-            && args.len() >= 2
-        {
-            let left_status = self.classify_expr(&args[0].value);
-            let right_status = self.classify_expr(&args[1].value);
-            let rewrite = classify_matmul_rewrite(left_status, right_status);
+    fn rewrite_matmul_call(&mut self, expr_id: ExprId) -> Result<(), VmapError> {
+        let node_id = self.arena.expr_id(expr_id);
+        if let ExprKind::Call { args, .. } = *self.arena.expr_kind(expr_id) {
+            let arg_slice = self.arena.args(args);
+            if arg_slice.len() >= 2 {
+                let left_status = self.classify_expr(arg_slice[0].value);
+                let right_status = self.classify_expr(arg_slice[1].value);
+                let rewrite = classify_matmul_rewrite(left_status, right_status);
 
-            let new_name = match rewrite {
-                MatmulRewrite::LeftBatched | MatmulRewrite::BothBatched => "batched_matmul",
-                MatmulRewrite::RightBatched => "batched_matmul_right",
-                MatmulRewrite::NoRewrite => return Ok(()),
-            };
+                let new_name = match rewrite {
+                    MatmulRewrite::LeftBatched | MatmulRewrite::BothBatched => "batched_matmul",
+                    MatmulRewrite::RightBatched => "batched_matmul_right",
+                    MatmulRewrite::NoRewrite => return Ok(()),
+                };
 
-            // Record the rewrite for later application by the compiler.
-            self.matmul_rewrites.push((expr.id, new_name.to_string()));
+                // Record the rewrite for later application by the compiler.
+                self.matmul_rewrites.push((node_id, new_name.to_string()));
+            }
         }
         Ok(())
     }
@@ -512,58 +550,61 @@ impl<'a> VmapTransformer<'a> {
     /// Rewrite a reduction call by shifting its dim argument.
     ///
     /// sum(x, dim=0) -> sum(x, dim=1) when batch_dim=0 and x is variant.
-    fn rewrite_reduction_call(&mut self, expr: &mut Expr) -> Result<(), VmapError> {
-        if let ExprKind::Call { args, .. } = &mut expr.kind {
-            // Check if the tensor argument is batch-variant
-            if args.is_empty() {
-                return Ok(());
-            }
-            let tensor_status = self.classify_expr(&args[0].value);
-            if tensor_status != BatchStatus::Variant {
-                return Ok(());
-            }
+    fn rewrite_reduction_call(&mut self, expr_id: ExprId) -> Result<(), VmapError> {
+        let node_id = self.arena.expr_id(expr_id);
+        let ExprKind::Call { args, .. } = *self.arena.expr_kind(expr_id) else {
+            return Ok(());
+        };
+        let arg_vec: Vec<Arg> = self.arena.args(args).to_vec();
+        if arg_vec.is_empty() {
+            return Ok(());
+        }
+        let tensor_status = self.classify_expr(arg_vec[0].value);
+        if tensor_status != BatchStatus::Variant {
+            return Ok(());
+        }
 
-            // Find and shift the dim argument (positional arg at index 1, or keyword "dim")
-            for arg in args.iter_mut().skip(1) {
-                let is_dim_arg = arg
-                    .name
-                    .is_some_and(|n| self.interner.resolve(n.0).unwrap_or("") == "dim")
-                    || arg.name.is_none(); // positional second arg is dim
+        // Find and shift the dim argument (positional arg at index 1, or keyword "dim")
+        for arg in arg_vec.iter().skip(1) {
+            let is_dim_arg = arg
+                .name
+                .is_some_and(|n| self.interner.resolve(n.0).unwrap_or("") == "dim")
+                || arg.name.is_none(); // positional second arg is dim
 
-                if is_dim_arg {
-                    // `sum(x, (0, 1), ..)` names several of the example's dims.
-                    // Dims that are not written out cannot be moved, and are
-                    // refused below.
-                    if let ExprKind::TupleLiteral(dims) | ExprKind::ListLiteral(dims) =
-                        &mut arg.value.kind
-                    {
-                        if dims.iter().all(is_written_dim) {
-                            for dim in dims {
-                                if let ExprKind::IntLiteral(d) = &dim.kind
-                                    && *d >= 0
-                                {
-                                    let shifted = shift_dim(*d, self.config.batch_dim, 2);
-                                    dim.kind = ExprKind::IntLiteral(shifted);
-                                }
+            if is_dim_arg {
+                // `sum(x, (0, 1), ..)` names several of the example's dims.
+                // Dims that are not written out cannot be moved, and are
+                // refused below.
+                if let ExprKind::TupleLiteral(dims) | ExprKind::ListLiteral(dims) =
+                    *self.arena.expr_kind(arg.value)
+                {
+                    let dim_ids: Vec<ExprId> = self.arena.exprs(dims).to_vec();
+                    if dim_ids.iter().all(|&id| is_written_dim(self.arena, id)) {
+                        for &dim_id in &dim_ids {
+                            if let ExprKind::IntLiteral(d) = *self.arena.expr_kind(dim_id)
+                                && d >= 0
+                            {
+                                let shifted = shift_dim(d, self.config.batch_dim, 2);
+                                *self.arena.expr_kind_mut(dim_id) = ExprKind::IntLiteral(shifted);
                             }
-                            self.shifted.insert(expr.id);
                         }
-                        break;
-                    }
-                    if let ExprKind::IntLiteral(d) = &arg.value.kind {
-                        // For negative dims, we need the original tensor rank to
-                        // convert correctly. Since type info is not available at
-                        // the AST transform stage, skip shifting negative dims
-                        // entirely — they already refer to the correct axis
-                        // relative to the tensor's own rank.
-                        if *d < 0 {
-                            break; // negative dims are relative, no shift needed
-                        }
-                        let shifted = shift_dim(*d, self.config.batch_dim, 2);
-                        arg.value.kind = ExprKind::IntLiteral(shifted);
+                        self.shifted.insert(node_id);
                     }
                     break;
                 }
+                if let ExprKind::IntLiteral(d) = *self.arena.expr_kind(arg.value) {
+                    // For negative dims, we need the original tensor rank to
+                    // convert correctly. Since type info is not available at
+                    // the AST transform stage, skip shifting negative dims
+                    // entirely — they already refer to the correct axis
+                    // relative to the tensor's own rank.
+                    if d < 0 {
+                        break; // negative dims are relative, no shift needed
+                    }
+                    let shifted = shift_dim(d, self.config.batch_dim, 2);
+                    *self.arena.expr_kind_mut(arg.value) = ExprKind::IntLiteral(shifted);
+                }
+                break;
             }
         }
         Ok(())
@@ -574,7 +615,7 @@ impl<'a> VmapTransformer<'a> {
     /// a variable, or an argument not known to be mapped.
     fn refuse_unshifted_dims(&self, body: &Block) -> Result<(), VmapError> {
         let mut search = UnshiftedDims { transformer: self, found: None };
-        search.visit_block(body);
+        search.visit_block(self.arena, body);
         match search.found {
             None => Ok(()),
             Some(span) => Err(VmapError::UnsupportedOp {
@@ -587,8 +628,8 @@ impl<'a> VmapTransformer<'a> {
     }
 
     /// Whether `call`, with these parts, is such a reduction.
-    fn reduces_listed_dims(&self, callee: &Expr, args: &[Arg]) -> bool {
-        let (name, method) = match &callee.kind {
+    fn reduces_listed_dims(&self, arena: &AstArena, callee: ExprId, args: &[Arg]) -> bool {
+        let (name, method) = match arena.expr_kind(callee) {
             ExprKind::Ident(name) => (name, false),
             ExprKind::MemberAccess { member, .. } => (member, true),
             _ => return false,
@@ -604,30 +645,34 @@ impl<'a> VmapTransformer<'a> {
             .find(|a| a.name.is_some_and(|n| self.interner.resolve(n.0) == Some("dim")))
             .or_else(|| args.get(first).filter(|a| a.name.is_none()));
         dim.is_some_and(|a| {
-            matches!(a.value.kind, ExprKind::TupleLiteral(_) | ExprKind::ListLiteral(_))
-                || self.listed.is_some_and(|listed| listed(&a.value))
+            matches!(
+                arena.expr_kind(a.value),
+                ExprKind::TupleLiteral(_) | ExprKind::ListLiteral(_)
+            ) || self.listed.is_some_and(|listed| listed(a.value, arena))
         })
     }
 
     /// Rewrite a transpose call by shifting both dim arguments.
     ///
     /// transpose(x, 0, 1) -> transpose(x, 1, 2) when batch_dim=0.
-    fn rewrite_transpose_call(&mut self, expr: &mut Expr) -> Result<(), VmapError> {
-        if let ExprKind::Call { args, .. } = &mut expr.kind {
-            if args.is_empty() {
-                return Ok(());
-            }
-            let tensor_status = self.classify_expr(&args[0].value);
-            if tensor_status != BatchStatus::Variant {
-                return Ok(());
-            }
+    fn rewrite_transpose_call(&mut self, expr_id: ExprId) -> Result<(), VmapError> {
+        let ExprKind::Call { args, .. } = *self.arena.expr_kind(expr_id) else {
+            return Ok(());
+        };
+        let arg_vec: Vec<Arg> = self.arena.args(args).to_vec();
+        if arg_vec.is_empty() {
+            return Ok(());
+        }
+        let tensor_status = self.classify_expr(arg_vec[0].value);
+        if tensor_status != BatchStatus::Variant {
+            return Ok(());
+        }
 
-            // Shift dim0 (arg 1) and dim1 (arg 2)
-            for arg in args.iter_mut().skip(1) {
-                if let ExprKind::IntLiteral(d) = &arg.value.kind {
-                    let shifted = shift_dim(*d, self.config.batch_dim, 2);
-                    arg.value.kind = ExprKind::IntLiteral(shifted);
-                }
+        // Shift dim0 (arg 1) and dim1 (arg 2)
+        for arg in arg_vec.iter().skip(1) {
+            if let ExprKind::IntLiteral(d) = *self.arena.expr_kind(arg.value) {
+                let shifted = shift_dim(d, self.config.batch_dim, 2);
+                *self.arena.expr_kind_mut(arg.value) = ExprKind::IntLiteral(shifted);
             }
         }
         Ok(())
@@ -635,11 +680,11 @@ impl<'a> VmapTransformer<'a> {
 }
 
 /// `0` or `-1`, as written.
-fn is_written_dim(dim: &Expr) -> bool {
-    match &dim.kind {
+fn is_written_dim(arena: &AstArena, dim: ExprId) -> bool {
+    match arena.expr_kind(dim) {
         ExprKind::IntLiteral(_) => true,
         ExprKind::UnaryOp { op: UnaryOp::Neg, operand } => {
-            matches!(operand.kind, ExprKind::IntLiteral(_))
+            matches!(arena.expr_kind(*operand), ExprKind::IntLiteral(_))
         }
         _ => false,
     }
@@ -651,14 +696,14 @@ struct UnshiftedDims<'t, 'a> {
 }
 
 impl Visitor for UnshiftedDims<'_, '_> {
-    fn visit_expr(&mut self, expr: &Expr) {
-        if let ExprKind::Call { callee, args } = &expr.kind
-            && !self.transformer.shifted.contains(&expr.id)
-            && self.transformer.reduces_listed_dims(callee, args)
+    fn visit_expr(&mut self, arena: &AstArena, expr_id: ExprId) {
+        if let ExprKind::Call { callee, args } = arena.expr_kind(expr_id)
+            && !self.transformer.shifted.contains(&arena.expr_id(expr_id))
+            && self.transformer.reduces_listed_dims(arena, *callee, arena.args(*args))
         {
-            self.found.get_or_insert(expr.span);
+            self.found.get_or_insert(arena.expr_span(expr_id));
         }
-        walk_expr(self, expr);
+        walk_expr(self, arena, expr_id);
     }
 }
 
@@ -824,7 +869,8 @@ mod tests {
             invariant_params: invariants,
         };
 
-        let mut transformer = VmapTransformer::new(&interner, &config);
+        let mut arena = AstArena::new();
+        let mut transformer = VmapTransformer::new(&mut arena, &interner, &config);
         transformer.tracker.mark_variant(x);
         transformer.tracker.mark_invariant(w);
 

@@ -44,7 +44,7 @@ pub const ALL: &[(&str, &str)] = &[
 
 /// Parse NSL source and return the first `kernel` definition found (bare
 /// or decorated), together with the interner.
-pub fn parse_first_kernel(src: &str) -> (KernelDef, Interner) {
+pub fn parse_first_kernel(src: &str) -> (nsl_ast::AstArena, KernelDef, Interner) {
     let mut interner = Interner::new();
     let (tokens, lex_diags) = nsl_lexer::tokenize(src, nsl_errors::FileId(0), &mut interner);
     let errs: Vec<_> = lex_diags
@@ -59,12 +59,13 @@ pub fn parse_first_kernel(src: &str) -> (KernelDef, Interner) {
         .filter(|d| matches!(d.level, nsl_errors::Level::Error))
         .collect();
     assert!(errs.is_empty(), "parse errors: {errs:?}");
-    for stmt in &parsed.module.stmts {
-        match &stmt.kind {
-            StmtKind::KernelDef(k) => return (k.clone(), interner),
+    let arena = parsed.module.arena;
+    for &stmt in arena.stmts(parsed.module.stmts) {
+        match *arena.stmt_kind(stmt) {
+            StmtKind::KernelDef(k) => return (arena, k, interner),
             StmtKind::Decorated { stmt: inner, .. } => {
-                if let StmtKind::KernelDef(k) = &inner.kind {
-                    return (k.clone(), interner);
+                if let StmtKind::KernelDef(k) = *arena.stmt_kind(inner) {
+                    return (arena, k, interner);
                 }
             }
             _ => {}

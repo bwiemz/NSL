@@ -1102,8 +1102,9 @@ pub fn analyze_weight_writes(
     modules: &[&nsl_ast::Module],
     resolve: &dyn Fn(nsl_ast::Symbol) -> String,
 ) -> WeightWriteFacts {
-    use nsl_ast::expr::{Expr, ExprKind};
-    use nsl_ast::stmt::{Stmt, StmtKind};
+    use nsl_ast::arena::{AstArena, ExprId, StmtId};
+    use nsl_ast::expr::ExprKind;
+    use nsl_ast::stmt::StmtKind;
     use nsl_ast::visitor::{walk_expr, walk_stmt, Visitor};
 
     struct Scan<'a> {
@@ -1124,18 +1125,18 @@ pub fn analyze_weight_writes(
         }
         /// The field an assignment target writes: `<expr>.field`, or an
         /// element of it.
-        fn assigned_field(&self, target: &Expr) -> Option<String> {
-            match &target.kind {
-                ExprKind::MemberAccess { member, .. } => Some((self.resolve)(*member)),
-                ExprKind::Subscript { object, .. } => self.assigned_field(object),
-                ExprKind::Paren(inner) => self.assigned_field(inner),
+        fn assigned_field(&self, arena: &AstArena, target: ExprId) -> Option<String> {
+            match *arena.expr_kind(target) {
+                ExprKind::MemberAccess { member, .. } => Some((self.resolve)(member)),
+                ExprKind::Subscript { object, .. } => self.assigned_field(arena, object),
+                ExprKind::Paren(inner) => self.assigned_field(arena, inner),
                 _ => None,
             }
         }
     }
     impl Visitor for Scan<'_> {
-        fn visit_stmt(&mut self, stmt: &Stmt) {
-            match &stmt.kind {
+        fn visit_stmt(&mut self, arena: &AstArena, stmt: StmtId) {
+            match *arena.stmt_kind(stmt) {
                 StmtKind::TrainBlock(_) => self.all(3, "the program has a train block, which updates parameters"),
                 StmtKind::DistillBlock(_) => {
                     self.all(3, "the program has a distill block, which updates parameters")
@@ -1143,18 +1144,14 @@ pub fn analyze_weight_writes(
                 StmtKind::QuantBlock(_) => {
                     self.all(3, "the program has a quant block, which rewrites parameters")
                 }
-                // Not a write, but a rewrite on a parameter's values would
-                // take the operation out of the graph `grad` differentiates
-                // (a dropped `x @ W` gives W no gradient), in the block and
-                // in every function it calls.
                 StmtKind::GradBlock(_) => self.all(
                     3,
                     "the program has a grad block, which differentiates through the forward \
                      pass; a rewrite on a parameter's values would drop its gradient",
                 ),
                 StmtKind::Decorated { decorators, .. }
-                    if decorators.iter().any(|d| {
-                        d.name.last().is_some_and(|s| (self.resolve)(*s) == "quantize")
+                    if arena.decorators(decorators).iter().any(|d| {
+                        arena.symbols(d.name).last().is_some_and(|s| (self.resolve)(*s) == "quantize")
                     }) =>
                 {
                     self.all(
@@ -1163,14 +1160,12 @@ pub fn analyze_weight_writes(
                     )
                 }
                 StmtKind::Assign { target, .. } => {
-                    if let Some(field) = self.assigned_field(target) {
+                    if let Some(field) = self.assigned_field(arena, target) {
                         self.facts
                             .written_fields
                             .entry(field.clone())
                             .or_insert_with(|| format!("the program assigns to a field named '{field}'"));
-                    } else if matches!(target.kind, ExprKind::Subscript { .. }) {
-                        // `t[i] = v` stores into `t` in place, and `t` may be
-                        // a parameter under another name (`let t = m.w`).
+                    } else if matches!(arena.expr_kind(target), ExprKind::Subscript { .. }) {
                         self.all(
                             0,
                             "the program assigns to an element of a variable, which may be a \
@@ -1180,22 +1175,17 @@ pub fn analyze_weight_writes(
                 }
                 _ => {}
             }
-            walk_stmt(self, stmt);
+            walk_stmt(self, arena, stmt);
         }
 
-        fn visit_expr(&mut self, expr: &Expr) {
-            if let ExprKind::Call { callee, .. } = &expr.kind {
-                let name = match &callee.kind {
-                    ExprKind::Ident(sym) => Some((self.resolve)(*sym)),
-                    ExprKind::MemberAccess { member, .. } => Some((self.resolve)(*member)),
+        fn visit_expr(&mut self, arena: &AstArena, expr: ExprId) {
+            if let ExprKind::Call { callee, .. } = *arena.expr_kind(expr) {
+                let name = match *arena.expr_kind(callee) {
+                    ExprKind::Ident(sym) => Some((self.resolve)(sym)),
+                    ExprKind::MemberAccess { member, .. } => Some((self.resolve)(member)),
                     _ => None,
                 };
                 if let Some(name) = name {
-                    // `model_load(m, path)` and `from_hf(repo, m)` store a
-                    // checkpoint into the model's parameter slots. (The
-                    // runtime has no other entry point that writes a model's
-                    // parameters outside a train/distill/quant block: the
-                    // rest copy them unchanged, to a device or a server.)
                     if matches!(name.as_str(), "model_load" | "from_hf") {
                         self.all(2, &format!("the program calls {name}, which overwrites parameters"));
                     } else if writes_in_place(&name) {
@@ -1203,13 +1193,13 @@ pub fn analyze_weight_writes(
                     }
                 }
             }
-            walk_expr(self, expr);
+            walk_expr(self, arena, expr);
         }
     }
 
     let mut scan = Scan { resolve, facts: WeightWriteFacts::default(), rank: 0 };
     for module in modules {
-        scan.visit_module(module);
+        nsl_ast::visitor::walk_module(&mut scan, module);
     }
     scan.facts
 }

@@ -1,6 +1,6 @@
 mod collection;
 mod declaration;
-mod entry_points;
+pub(crate) mod entry_points;
 mod functions;
 pub(crate) mod kernel;
 mod main_entry;
@@ -16,9 +16,9 @@ use cranelift_module::{DataDescription, DataId, FuncId, Module};
 use cranelift_object::{ObjectBuilder, ObjectModule};
 
 use nsl_ast::decl::FnDef;
-use nsl_ast::expr::{Expr, ExprKind};
+use nsl_ast::expr::ExprKind;
 use nsl_ast::stmt::StmtKind;
-use nsl_ast::{NodeId, Symbol};
+use nsl_ast::{AstArena, ExprId, NodeId, Symbol};
 use nsl_lexer::Interner;
 use nsl_semantic::checker::TypeMap;
 use nsl_semantic::types::Type;
@@ -33,7 +33,8 @@ pub use entry_points::{
     compile_module_with_imports_returning_plan,
     compile_entry_capturing_ir, compile_entry_returning_plan, compile_returning_plan,
     compile_standalone,
-    compile_standalone_returning_plan, compile_test, compile_with_profile_captures,
+    compile_standalone_returning_plan, compile_test, compile_test_with_imports,
+    compile_with_profile_captures,
 };
 
 // §5.7 debug helper seam: exposed so lib.rs can forward it as a public
@@ -110,7 +111,7 @@ pub struct PendingLambda {
     pub func_id: FuncId,
     pub sig: cranelift_codegen::ir::Signature,
     pub params: Vec<(Symbol, cl_types::Type)>,
-    pub body: Expr,
+    pub body: ExprId,
     /// False for a lambda of type `-> void`, whose body is only run.
     pub returns_value: bool,
     /// The outer variables the body reads, in the order the function value
@@ -216,6 +217,8 @@ pub struct ModelMetadata {
     pub imported_model_names: HashSet<String>,
     /// Model method AST bodies for source AD inlining: model_type_name -> method_name -> FnDef
     pub model_method_bodies: HashMap<String, HashMap<String, nsl_ast::decl::FnDef>>,
+    /// Arena for each imported model's method bodies (`None`/absent means current module's arena).
+    pub model_arenas: HashMap<String, std::sync::Arc<nsl_ast::AstArena>>,
     /// B.2.1 Task 5.5: shape strings (`Tensor<[d0, d1], dtype>`, the two
     /// dims in declaration order) for Tensor-typed model fields whose
     /// initializer carries a literal shape (e.g. `w: Tensor = zeros([8,
@@ -264,6 +267,8 @@ pub struct ModelMetadata {
     /// fall back to structural inference (`param_roles.rs`). Populated by
     /// `collection.rs`; an unknown role string is a hard compile error.
     pub model_field_roles: HashMap<String, HashMap<String, String>>,
+    /// Fields declared with `buffer` (including `[Tensor; N]` arrays whose StructField.kind stays Nested).
+    pub model_buffer_fields: HashSet<(String, String)>,
     /// M62 Task 5: impl FuncId + signature for @export model methods.
     /// Key: (model_name, method_name). Consumed by Task 6 when compiling
     /// the impl body so it can reference the declared FuncId.
@@ -279,12 +284,14 @@ impl ModelMetadata {
             model_var_types: HashMap::new(),
             imported_model_names: HashSet::new(),
             model_method_bodies: HashMap::new(),
+            model_arenas: HashMap::new(),
             model_tensor_field_shapes: HashMap::new(),
             model_field_ranks: HashMap::new(),
             model_field_dims: HashMap::new(),
             tensor_fields_without_dims: std::collections::HashSet::new(),
             model_field_scalar_values: HashMap::new(),
             model_field_roles: HashMap::new(),
+            model_buffer_fields: HashSet::new(),
             export_method_impls: std::collections::HashMap::new(),
         }
     }
@@ -646,6 +653,7 @@ impl FeatureConfigs {
 pub struct Compiler<'a> {
     // ── Core infrastructure ──────────────────────────────────────────
     pub module: ObjectModule,
+    pub arena: std::borrow::Cow<'a, AstArena>,
     pub interner: &'a Interner,
     pub type_map: &'a TypeMap,
     pub call_conv: CallConv,
@@ -1204,6 +1212,8 @@ pub struct Compiler<'a> {
     pub fused_ia3_ptx_kernels:
         std::collections::HashMap<crate::wrga_fused_ptx::LoraKernelKey, String>,
     pub synth_call_names: std::collections::HashMap<nsl_ast::NodeId, String>,
+    /// Preserved AST expression types across post-semantic AST rewrites (e.g. WRGA).
+    pub type_overrides: HashMap<NodeId, Type>,
 
     // ── WGGO override side-channel (Task 3) ─────────────────────
     /// Per-layer WGGO decisions for consumer passes. Set per train block in
@@ -1245,6 +1255,7 @@ pub(crate) fn mangle_name(prefix: &str, name: &str) -> String {
 
 impl<'a> Compiler<'a> {
     pub fn new(
+        arena: &'a AstArena,
         interner: &'a Interner,
         type_map: &'a TypeMap,
         options: &crate::CompileOptions,
@@ -1318,6 +1329,7 @@ impl<'a> Compiler<'a> {
 
         Ok(Compiler {
             module,
+            arena: std::borrow::Cow::Borrowed(arena),
             interner,
             type_map,
             call_conv,
@@ -1419,6 +1431,7 @@ impl<'a> Compiler<'a> {
             fused_gatedlora_ptx_kernels: std::collections::HashMap::new(),
             fused_ia3_ptx_kernels: std::collections::HashMap::new(),
             synth_call_names: std::collections::HashMap::new(),
+            type_overrides: std::collections::HashMap::new(),
             weight_index_map: options.weights.index_map.clone(),
         })
     }
@@ -1530,7 +1543,10 @@ impl<'a> Compiler<'a> {
 
     /// Get the inferred type of an AST node by NodeId.
     pub fn node_type(&self, id: NodeId) -> &Type {
-        self.type_map.get(&id).unwrap_or(&Type::Unknown)
+        self.type_overrides
+            .get(&id)
+            .or_else(|| self.type_map.get(&id))
+            .unwrap_or(&Type::Unknown)
     }
 
     /// M47b: Resolve the GPU compilation target from `--target` CLI flag.
@@ -1657,10 +1673,18 @@ impl<'a> Compiler<'a> {
     // ── @fuse fn validation ─────────────────────────────────────────
 
     /// Validate that a `@fuse`-decorated function body contains only fusible
+    pub fn model_arena(&self, model_name: &str) -> &AstArena {
+        self.models
+            .model_arenas
+            .get(model_name)
+            .map(|a| a.as_ref())
+            .unwrap_or_else(|| self.arena.as_ref())
+    }
+
     /// elementwise operations, let bindings, and return statements.
     pub fn validate_fuse_body(&self, fn_def: &FnDef) -> Result<(), CodegenError> {
-        for stmt in &fn_def.body.stmts {
-            match &stmt.kind {
+        for &stmt in self.arena.stmts(fn_def.body.stmts) {
+            match *self.arena.stmt_kind(stmt) {
                 StmtKind::Return(Some(expr)) => {
                     self.validate_fusible_expr(expr)?;
                 }
@@ -1692,8 +1716,8 @@ impl<'a> Compiler<'a> {
     }
 
     /// Recursively validate that an expression tree contains only fusible ops.
-    fn validate_fusible_expr(&self, expr: &Expr) -> Result<(), CodegenError> {
-        match &expr.kind {
+    fn validate_fusible_expr(&self, expr: ExprId) -> Result<(), CodegenError> {
+        match *self.arena.expr_kind(expr) {
             ExprKind::BinaryOp { left, op, right } => {
                 if !crate::fusion::is_fusible_binop(&format!("{:?}", op)) {
                     return Err(CodegenError::new(format!(
@@ -1705,8 +1729,8 @@ impl<'a> Compiler<'a> {
                 self.validate_fusible_expr(right)?;
             }
             ExprKind::Call { callee, args } => {
-                if let ExprKind::Ident(sym) = &callee.kind {
-                    let name = self.resolve_sym(*sym);
+                if let ExprKind::Ident(sym) = *self.arena.expr_kind(callee) {
+                    let name = self.resolve_sym(sym);
                     if !crate::fusion::is_fusible_op(name) {
                         return Err(CodegenError::new(format!(
                             "@fuse: non-fusible function call '{}' (only elementwise ops allowed)",
@@ -1714,8 +1738,8 @@ impl<'a> Compiler<'a> {
                         )));
                     }
                 }
-                for arg in args {
-                    self.validate_fusible_expr(&arg.value)?;
+                for arg in self.arena.args(args) {
+                    self.validate_fusible_expr(arg.value)?;
                 }
             }
             ExprKind::Ident(_) | ExprKind::FloatLiteral(_) | ExprKind::IntLiteral(_) => {
@@ -1915,6 +1939,17 @@ impl<'a> Compiler<'a> {
         } else {
             "train block"
         }
+    }
+
+    pub(crate) fn wgrad_fusion_active(&self) -> bool {
+        self.compile_options.fusion.wgrad_accum
+            || (self.cuda_sm().is_some()
+                && self.activation_bf16
+                && !self.compile_options.diagnostics.training_reference
+                && !self.compile_options.diagnostics.grad_integrity
+                && !self.compile_options.train.optim_state_offload
+                && !self.compile_options.train.layerwise_accum
+                && std::env::var("NSL_FUSE_WGRAD_ACCUM").ok().as_deref() != Some("0"))
     }
 
     pub(crate) fn finish_wgrad_admission(&self) -> Result<(), CodegenError> {

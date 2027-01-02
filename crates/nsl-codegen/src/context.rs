@@ -416,6 +416,10 @@ pub struct FuncState {
     /// The dict read an operator asks to be lent the stored tensor, not a
     /// copy of it; see `compile_operand`. Only the read of this node takes it.
     pub(crate) lend_read: Option<nsl_ast::NodeId>,
+    /// True when compiling `main()` (top-level script body).
+    pub in_main: bool,
+    /// Depth of enclosing `catch { ... }` expressions.
+    pub catch_depth: u32,
 }
 
 impl Default for FuncState {
@@ -469,6 +473,8 @@ impl FuncState {
             owned: Default::default(),
             holds: Default::default(),
             lend_read: None,
+            in_main: false,
+            catch_depth: 0,
         }
     }
 

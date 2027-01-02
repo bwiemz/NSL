@@ -1,12 +1,13 @@
 use std::collections::HashMap;
+use std::hash::{Hash, Hasher};
 
-use nsl_ast::Symbol;
+use nsl_ast::{NodeId, Symbol};
 
 use crate::shapes;
 
 /// Resolved, canonical type representation.
 /// Distinct from `nsl_ast::types::TypeExpr` which is syntactic.
-#[derive(Debug, Clone, PartialEq)]
+#[derive(Debug, Clone, PartialEq, Eq)]
 pub enum Type {
     // Primitives
     Int,
@@ -40,14 +41,6 @@ pub enum Type {
         shape: Shape,
         dtype: DType,
         device: Device,
-    },
-    Param {
-        shape: Shape,
-        dtype: DType,
-    },
-    Buffer {
-        shape: Shape,
-        dtype: DType,
     },
 
     /// Opaque quantized tensor handle (always i64 pointer at IR level).
@@ -98,7 +91,7 @@ pub enum Type {
     },
 
     /// Fixed-size array of tensors, held inline in a model: [Tensor; 4].
-    /// `element` is the tensor type of a bare `Tensor`, `Param` or `Buffer`.
+    /// `element` is the tensor type of a `Tensor`.
     FixedTensorArray {
         element: Box<Type>,
         size: i64,
@@ -113,7 +106,7 @@ impl Type {
     /// Returns true if this type is a tensor family type.
     pub fn is_tensor(&self) -> bool {
         match self {
-            Type::Tensor { .. } | Type::Param { .. } | Type::Buffer { .. } => true,
+            Type::Tensor { .. } => true,
             Type::Borrow(inner) => inner.is_tensor(),
             _ => false,
         }
@@ -149,14 +142,11 @@ impl Type {
         }
     }
 
-    /// Normalize Param/Buffer to Tensor for type-checking operations.
     /// Returns (shape, dtype, device) if this is a tensor-family type.
     /// Sees through borrows: `&Tensor<...>` returns the inner tensor parts.
     pub fn as_tensor_parts(&self) -> Option<(&Shape, &DType, Device)> {
         match self {
             Type::Tensor { shape, dtype, device } => Some((shape, dtype, device.clone())),
-            Type::Param { shape, dtype } => Some((shape, dtype, Device::Unknown)),
-            Type::Buffer { shape, dtype } => Some((shape, dtype, Device::Unknown)),
             Type::Borrow(inner) => inner.as_tensor_parts(),
             _ => None,
         }
@@ -172,7 +162,7 @@ impl Type {
 }
 
 /// Resolved dimension in a tensor shape.
-#[derive(Debug, Clone, PartialEq)]
+#[derive(Debug, Clone, PartialEq, Eq, Hash)]
 pub enum Dim {
     /// Known concrete size.
     Concrete(i64),
@@ -187,7 +177,7 @@ pub enum Dim {
 }
 
 /// A resolved tensor shape.
-#[derive(Debug, Clone, PartialEq)]
+#[derive(Debug, Clone, PartialEq, Eq, Hash)]
 pub struct Shape {
     pub dims: Vec<Dim>,
 }
@@ -203,7 +193,7 @@ impl Shape {
 }
 
 /// Resolved data type for tensors.
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
 pub enum DType {
     F64,
     F32,
@@ -224,7 +214,7 @@ pub enum DType {
 }
 
 /// Resolved device.
-#[derive(Debug, Clone, PartialEq, Eq)]
+#[derive(Debug, Clone, PartialEq, Eq, Hash)]
 pub enum Device {
     Cpu,
     Cuda(Option<u32>),
@@ -291,12 +281,6 @@ pub fn is_assignable(source: &Type, target: &Type) -> bool {
     // NoneType -> Optional<T>
     if matches!(source, Type::NoneType) && matches!(target, Type::Optional(_)) {
         return true;
-    }
-    // Param assignable to Tensor (subtyping)
-    if let (Type::Param { shape: s1, dtype: d1 }, Type::Tensor { shape: s2, dtype: d2, .. }) =
-        (source, target)
-    {
-        return s1 == s2 && (d1 == d2 || matches!(d2, DType::Unknown));
     }
     // Tensor-to-Tensor assignability with shape checking
     if let (
@@ -472,16 +456,6 @@ pub fn display_type(ty: &Type) -> String {
             } else {
                 format!("Tensor<{}, {}, {}>", shape_str, dtype_str, dev_str)
             }
-        }
-        Type::Param { shape, dtype } => {
-            let shape_str = crate::shapes::fmt_shape(shape);
-            let dtype_str = display_dtype(dtype);
-            format!("Param<{}, {}>", shape_str, dtype_str)
-        }
-        Type::Buffer { shape, dtype } => {
-            let shape_str = crate::shapes::fmt_shape(shape);
-            let dtype_str = display_dtype(dtype);
-            format!("Buffer<{}, {}>", shape_str, dtype_str)
         }
         Type::List(inner) => format!("list<{}>", display_type(inner)),
         Type::Dict(k, v) => format!("dict<{}, {}>", display_type(k), display_type(v)),
@@ -674,5 +648,491 @@ mod tests {
         let borrow_int = Type::Borrow(Box::new(Type::Int));
         let borrow_str = Type::Borrow(Box::new(Type::Str));
         assert!(!is_assignable(&borrow_int, &borrow_str));
+    }
+
+    #[test]
+    fn shape_and_type_pool_intern_dedup() {
+        let mut pool = TypePool::new();
+        let s1 = Shape { dims: vec![Dim::Concrete(4), Dim::Concrete(8)] };
+        let s2 = Shape { dims: vec![Dim::Concrete(4), Dim::Concrete(8)] };
+        assert_eq!(pool.intern_shape(s1), pool.intern_shape(s2));
+
+        let t1 = pool.intern(Type::F32);
+        assert_eq!(t1, TypeId::F32);
+        let t_list1 = pool.intern(Type::List(Box::new(Type::F32)));
+        let t_list2 = pool.intern(Type::List(Box::new(Type::F32)));
+        assert_eq!(t_list1, t_list2);
+        assert_eq!(pool.get(t_list1), &Type::List(Box::new(Type::F32)));
+    }
+
+    #[test]
+    fn type_map_dense_storage_roundtrip() {
+        let mut map = TypeMap::new();
+        let n0 = NodeId(0);
+        let n5 = NodeId(5);
+        assert_eq!(map.insert(n0, Type::Int), None);
+        assert_eq!(map.insert(n5, Type::F32), None);
+        assert_eq!(map.get(&n0), Some(&Type::Int));
+        assert_eq!(map.get(&n5), Some(&Type::F32));
+        assert_eq!(map.get_id(n0), Some(TypeId::INT));
+        assert_eq!(map.get_id(n5), Some(TypeId::F32));
+        assert_eq!(map.len(), 2);
+        assert_eq!(map.insert(n0, Type::Bool), Some(Type::Int));
+        assert_eq!(map.get(&n0), Some(&Type::Bool));
+        assert_eq!(map.len(), 2);
+    }
+}
+
+/// Interned handle into [`ShapePool`].
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, PartialOrd, Ord)]
+pub struct ShapeId(pub u32);
+
+impl ShapeId {
+    pub const UNKNOWN: Self = Self(0);
+}
+
+/// Flat deduplicating pool of tensor [`Shape`]s.
+#[derive(Debug, Clone)]
+pub struct ShapePool {
+    shapes: Vec<Shape>,
+    intern_map: HashMap<Shape, ShapeId>,
+}
+
+impl Default for ShapePool {
+    fn default() -> Self {
+        Self::new()
+    }
+}
+
+impl ShapePool {
+    pub fn new() -> Self {
+        let mut pool = Self {
+            shapes: Vec::with_capacity(64),
+            intern_map: HashMap::with_capacity(64),
+        };
+        let id = pool.intern(Shape::unknown());
+        debug_assert_eq!(id, ShapeId::UNKNOWN);
+        pool
+    }
+
+    pub fn intern(&mut self, shape: Shape) -> ShapeId {
+        if let Some(&id) = self.intern_map.get(&shape) {
+            return id;
+        }
+        let id = ShapeId(self.shapes.len() as u32);
+        self.intern_map.insert(shape.clone(), id);
+        self.shapes.push(shape);
+        id
+    }
+
+    pub fn get(&self, id: ShapeId) -> &Shape {
+        &self.shapes[id.0 as usize]
+    }
+
+    pub fn len(&self) -> usize {
+        self.shapes.len()
+    }
+
+    pub fn is_empty(&self) -> bool {
+        self.shapes.is_empty()
+    }
+}
+
+/// Interned handle into [`TypePool`].
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, PartialOrd, Ord)]
+pub struct TypeId(pub u32);
+
+impl TypeId {
+    pub const NONE: Self = Self(u32::MAX);
+    pub const UNKNOWN: Self = Self(0);
+    pub const ERROR: Self = Self(1);
+    pub const NONE_TYPE: Self = Self(2);
+    pub const INT: Self = Self(3);
+    pub const FLOAT: Self = Self(4);
+    pub const BOOL: Self = Self(5);
+    pub const STR: Self = Self(6);
+    pub const VOID: Self = Self(7);
+    pub const F32: Self = Self(8);
+    pub const F64: Self = Self(9);
+    pub const FP16: Self = Self(10);
+    pub const BF16: Self = Self(11);
+}
+
+fn hash_type_structural(ty: &Type, h: &mut std::collections::hash_map::DefaultHasher) {
+    std::mem::discriminant(ty).hash(h);
+    match ty {
+        Type::Int
+        | Type::Float
+        | Type::Bool
+        | Type::Str
+        | Type::Void
+        | Type::F32
+        | Type::F64
+        | Type::Fp16
+        | Type::Bf16
+        | Type::Fp8E4m3
+        | Type::Fp8E5m2
+        | Type::Int8
+        | Type::Int16
+        | Type::Int32
+        | Type::Int64
+        | Type::Int4
+        | Type::Uint8
+        | Type::QuantizedTensor
+        | Type::Unknown
+        | Type::Error
+        | Type::NoneType => {}
+        Type::List(t) | Type::Optional(t) | Type::Borrow(t) => hash_type_structural(t, h),
+        Type::Dict(k, v) => {
+            hash_type_structural(k, h);
+            hash_type_structural(v, h);
+        }
+        Type::Tuple(items) => {
+            items.len().hash(h);
+            for t in items {
+                hash_type_structural(t, h);
+            }
+        }
+        Type::Tensor { shape, dtype, device } => {
+            shape.hash(h);
+            dtype.hash(h);
+            device.hash(h);
+        }
+        Type::Function { params, ret } => {
+            params.len().hash(h);
+            for p in params {
+                hash_type_structural(p, h);
+            }
+            hash_type_structural(ret, h);
+        }
+        Type::Struct { name, fields } => {
+            name.0.hash(h);
+            fields.len().hash(h);
+            for (f, t) in fields {
+                f.0.hash(h);
+                hash_type_structural(t, h);
+            }
+        }
+        Type::Enum { name, variants } => {
+            name.0.hash(h);
+            variants.len().hash(h);
+            for (v, ts) in variants {
+                v.0.hash(h);
+                ts.len().hash(h);
+                for t in ts {
+                    hash_type_structural(t, h);
+                }
+            }
+        }
+        Type::Model { name, fields, methods } => {
+            name.0.hash(h);
+            fields.len().hash(h);
+            for (f, t) in fields {
+                f.0.hash(h);
+                hash_type_structural(t, h);
+            }
+            methods.len().hash(h);
+            for (m, t) in methods {
+                m.0.hash(h);
+                hash_type_structural(t, h);
+            }
+        }
+        Type::Module { exports } => {
+            exports.len().hash(h);
+            let mut acc = 0u64;
+            for (k, v) in exports {
+                let mut kh = std::collections::hash_map::DefaultHasher::new();
+                k.0.hash(&mut kh);
+                hash_type_structural(v, &mut kh);
+                acc ^= kh.finish();
+            }
+            acc.hash(h);
+        }
+        Type::FixedModelArray { element_model, size } => {
+            element_model.0.hash(h);
+            size.hash(h);
+        }
+        Type::FixedTensorArray { element, size } => {
+            hash_type_structural(element, h);
+            size.hash(h);
+        }
+    }
+}
+
+/// Flat interning pool of resolved semantic [`Type`]s and [`Shape`]s.
+#[derive(Debug, Clone)]
+pub struct TypePool {
+    types: Vec<Type>,
+    shapes: ShapePool,
+    buckets: HashMap<u64, Vec<TypeId>>,
+}
+
+impl Default for TypePool {
+    fn default() -> Self {
+        Self::new()
+    }
+}
+
+impl TypePool {
+    pub fn new() -> Self {
+        let mut pool = Self {
+            types: Vec::with_capacity(64),
+            shapes: ShapePool::new(),
+            buckets: HashMap::with_capacity(64),
+        };
+        let pre = [
+            (Type::Unknown, TypeId::UNKNOWN),
+            (Type::Error, TypeId::ERROR),
+            (Type::NoneType, TypeId::NONE_TYPE),
+            (Type::Int, TypeId::INT),
+            (Type::Float, TypeId::FLOAT),
+            (Type::Bool, TypeId::BOOL),
+            (Type::Str, TypeId::STR),
+            (Type::Void, TypeId::VOID),
+            (Type::F32, TypeId::F32),
+            (Type::F64, TypeId::F64),
+            (Type::Fp16, TypeId::FP16),
+            (Type::Bf16, TypeId::BF16),
+        ];
+        for (ty, expected) in pre {
+            let id = pool.intern(ty);
+            debug_assert_eq!(id, expected);
+        }
+        pool
+    }
+
+    pub fn intern(&mut self, ty: Type) -> TypeId {
+        if let Type::Tensor { ref shape, .. } = ty {
+            self.shapes.intern(shape.clone());
+        }
+        let mut h = std::collections::hash_map::DefaultHasher::new();
+        hash_type_structural(&ty, &mut h);
+        let key = h.finish();
+        if let Some(bucket) = self.buckets.get(&key) {
+            for &id in bucket {
+                if self.types[id.0 as usize] == ty {
+                    return id;
+                }
+            }
+        }
+        let id = TypeId(self.types.len() as u32);
+        self.types.push(ty);
+        self.buckets.entry(key).or_default().push(id);
+        id
+    }
+
+    pub fn get(&self, id: TypeId) -> &Type {
+        &self.types[id.0 as usize]
+    }
+
+    pub fn intern_shape(&mut self, shape: Shape) -> ShapeId {
+        self.shapes.intern(shape)
+    }
+
+    pub fn get_shape(&self, id: ShapeId) -> &Shape {
+        self.shapes.get(id)
+    }
+
+    pub fn shapes(&self) -> &ShapePool {
+        &self.shapes
+    }
+
+    pub fn len(&self) -> usize {
+        self.types.len()
+    }
+
+    pub fn is_empty(&self) -> bool {
+        self.types.is_empty()
+    }
+}
+
+/// Dense `NodeId`-indexed map backed by [`TypePool`] (`Vec<TypeId>` instead of `HashMap<NodeId, Type>`).
+#[derive(Debug, Clone)]
+pub struct TypeMap {
+    pool: TypePool,
+    dense_base: Option<u32>,
+    dense: Vec<TypeId>,
+    sparse: HashMap<u32, TypeId>,
+    count: usize,
+}
+
+impl Default for TypeMap {
+    fn default() -> Self {
+        Self::new()
+    }
+}
+
+impl TypeMap {
+    const DENSE_MAX_SPAN: u32 = 1 << 20;
+
+    pub fn new() -> Self {
+        Self {
+            pool: TypePool::new(),
+            dense_base: None,
+            dense: Vec::new(),
+            sparse: HashMap::new(),
+            count: 0,
+        }
+    }
+
+    pub fn with_capacity(cap: usize) -> Self {
+        Self {
+            pool: TypePool::new(),
+            dense_base: None,
+            dense: Vec::with_capacity(cap),
+            sparse: HashMap::new(),
+            count: 0,
+        }
+    }
+
+    pub fn pool(&self) -> &TypePool {
+        &self.pool
+    }
+
+    pub fn pool_mut(&mut self) -> &mut TypePool {
+        &mut self.pool
+    }
+
+    pub fn type_of(&self, id: TypeId) -> &Type {
+        self.pool.get(id)
+    }
+
+    pub fn get_id(&self, id: NodeId) -> Option<TypeId> {
+        if let Some(base) = self.dense_base
+            && id.0 >= base
+        {
+            let idx = (id.0 - base) as usize;
+            if let Some(&tid) = self.dense.get(idx)
+                && tid != TypeId::NONE
+            {
+                return Some(tid);
+            }
+        }
+        self.sparse.get(&id.0).copied()
+    }
+
+    pub fn insert_id(&mut self, id: NodeId, tid: TypeId) -> Option<TypeId> {
+        if tid == TypeId::NONE {
+            return None;
+        }
+        let base = *self.dense_base.get_or_insert(id.0);
+        if id.0 >= base && id.0 - base < Self::DENSE_MAX_SPAN {
+            let idx = (id.0 - base) as usize;
+            if idx >= self.dense.len() {
+                self.dense.resize(idx + 1, TypeId::NONE);
+            }
+            let prev = self.dense[idx];
+            self.dense[idx] = tid;
+            if prev == TypeId::NONE {
+                self.count += 1;
+                None
+            } else {
+                Some(prev)
+            }
+        } else {
+            let prev = self.sparse.insert(id.0, tid);
+            if prev.is_none() {
+                self.count += 1;
+            }
+            prev
+        }
+    }
+
+    pub fn insert(&mut self, id: NodeId, ty: Type) -> Option<Type> {
+        let tid = self.pool.intern(ty);
+        self.insert_id(id, tid).map(|prev| self.pool.get(prev).clone())
+    }
+
+    pub fn get(&self, id: &NodeId) -> Option<&Type> {
+        self.get_id(*id).map(|tid| self.pool.get(tid))
+    }
+
+    pub fn contains_key(&self, id: &NodeId) -> bool {
+        self.get_id(*id).is_some()
+    }
+
+    pub fn remove(&mut self, id: &NodeId) -> Option<Type> {
+        if let Some(base) = self.dense_base
+            && id.0 >= base
+        {
+            let idx = (id.0 - base) as usize;
+            if idx < self.dense.len() && self.dense[idx] != TypeId::NONE {
+                let prev = self.dense[idx];
+                self.dense[idx] = TypeId::NONE;
+                self.count -= 1;
+                return Some(self.pool.get(prev).clone());
+            }
+        }
+        self.sparse.remove(&id.0).map(|prev| {
+            self.count -= 1;
+            self.pool.get(prev).clone()
+        })
+    }
+
+    pub fn clear(&mut self) {
+        self.dense_base = None;
+        self.dense.clear();
+        self.sparse.clear();
+        self.count = 0;
+    }
+
+    pub fn len(&self) -> usize {
+        self.count
+    }
+
+    pub fn is_empty(&self) -> bool {
+        self.count == 0
+    }
+
+    pub fn iter(&self) -> impl Iterator<Item = (NodeId, &Type)> + '_ {
+        let base = self.dense_base.unwrap_or(0);
+        let dense_iter = self
+            .dense
+            .iter()
+            .enumerate()
+            .filter(|(_, tid)| **tid != TypeId::NONE)
+            .map(move |(i, tid)| (NodeId(base + i as u32), self.pool.get(*tid)));
+        let sparse_iter = self
+            .sparse
+            .iter()
+            .map(move |(&k, &tid)| (NodeId(k), self.pool.get(tid)));
+        dense_iter.chain(sparse_iter)
+    }
+
+    pub fn keys(&self) -> impl Iterator<Item = NodeId> + '_ {
+        let base = self.dense_base.unwrap_or(0);
+        let dense_iter = self
+            .dense
+            .iter()
+            .enumerate()
+            .filter(|(_, tid)| **tid != TypeId::NONE)
+            .map(move |(i, _)| NodeId(base + i as u32));
+        let sparse_iter = self.sparse.keys().map(|&k| NodeId(k));
+        dense_iter.chain(sparse_iter)
+    }
+
+    pub fn values(&self) -> impl Iterator<Item = &Type> + '_ {
+        self.iter().map(|(_, ty)| ty)
+    }
+
+    pub fn extend<I: IntoIterator<Item = (NodeId, Type)>>(&mut self, iter: I) {
+        for (id, ty) in iter {
+            self.insert(id, ty);
+        }
+    }
+}
+
+impl FromIterator<(NodeId, Type)> for TypeMap {
+    fn from_iter<T: IntoIterator<Item = (NodeId, Type)>>(iter: T) -> Self {
+        let mut map = Self::new();
+        map.extend(iter);
+        map
+    }
+}
+
+impl std::ops::Index<&NodeId> for TypeMap {
+    type Output = Type;
+    fn index(&self, id: &NodeId) -> &Self::Output {
+        self.get(id).expect("NodeId not found in TypeMap")
     }
 }

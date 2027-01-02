@@ -1,26 +1,27 @@
 use nsl_ast::decl::Decorator;
 use nsl_ast::expr::ExprKind;
-use nsl_ast::Symbol;
+use nsl_ast::{AstArena, Symbol};
 
 use nsl_errors::Diagnostic;
 
 /// Validate @context_parallel decorator arguments.
 /// Returns ring_size or None on error.
 pub fn validate_context_parallel_decorator(
+    arena: &AstArena,
     deco: &Decorator,
     resolve_sym: &dyn Fn(Symbol) -> String,
     diagnostics: &mut Vec<Diagnostic>,
 ) -> Option<usize> {
     let mut ring_size: Option<usize> = None;
 
-    if let Some(ref args) = deco.args {
-        for arg in args {
-            if let Some(ref name_sym) = arg.name {
-                let aname = resolve_sym(*name_sym);
+    if let Some(args) = deco.args {
+        for arg in arena.args(args) {
+            if let Some(name_sym) = arg.name {
+                let aname = resolve_sym(name_sym);
                 match aname.as_str() {
                     "ring_size" => {
-                        if let ExprKind::IntLiteral(n) = &arg.value.kind {
-                            if *n < 1 {
+                        if let ExprKind::IntLiteral(n) = *arena.expr_kind(arg.value) {
+                            if n < 1 {
                                 // M34 v1: allow ring_size=1 (semantic identity —
                                 // useful for tooling that programmatically emits
                                 // ring_size = num_gpus which can legitimately be 1).
@@ -32,7 +33,7 @@ pub fn validate_context_parallel_decorator(
                                     .with_label(arg.span, "must be >= 1"),
                                 );
                             } else {
-                                ring_size = Some(*n as usize);
+                                ring_size = Some(n as usize);
                             }
                         } else {
                             diagnostics.push(

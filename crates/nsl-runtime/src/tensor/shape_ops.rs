@@ -366,6 +366,51 @@ pub extern "C" fn nsl_tensor_unsqueeze(tensor_ptr: i64, dim: i64) -> i64 {
     out_ptr
 }
 
+/// Remove size-1 dimensions (or specific `dim` when `dim != i64::MIN`).
+#[unsafe(no_mangle)]
+pub extern "C" fn nsl_tensor_squeeze(tensor_ptr: i64, dim: i64) -> i64 {
+    let tensor = NslTensor::from_ptr(tensor_ptr);
+    let ndim = tensor.ndim as usize;
+    let target_axis = if dim == i64::MIN {
+        None
+    } else {
+        let d = if dim < 0 { dim + ndim as i64 } else { dim };
+        assert!(d >= 0 && (d as usize) < ndim, "squeeze dim {} out of range for ndim {}", dim, ndim);
+        Some(d as usize)
+    };
+
+    let mut new_shape = Vec::with_capacity(ndim);
+    let mut new_strides = Vec::with_capacity(ndim);
+    for i in 0..ndim {
+        let sz = unsafe { *tensor.shape.add(i) };
+        let st = unsafe { *tensor.strides.add(i) };
+        let drop = match target_axis {
+            Some(ax) => i == ax && sz == 1,
+            None => sz == 1,
+        };
+        if !drop {
+            new_shape.push(sz);
+            new_strides.push(st);
+        }
+    }
+    let out_ptr = NslTensor::new_view_i64(
+        tensor_ptr,
+        &new_shape,
+        &new_strides,
+        new_shape.len() as i64,
+        tensor.len,
+    );
+    if crate::autodiff::is_recording() {
+        let input_shape = autodiff::tape_shape(tensor);
+        autodiff::maybe_record(autodiff::TapeOp::Unsqueeze {
+            input: tensor_ptr,
+            out: out_ptr,
+            input_shape,
+        });
+    }
+    out_ptr
+}
+
 /// The hyperplane at `index` along `dim`, without that dimension: `t[i]` is
 /// `select(0, i)`. A negative index counts from the end.
 #[unsafe(no_mangle)]

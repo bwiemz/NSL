@@ -12,17 +12,17 @@
 from nsl.nn.losses import fused_kl_ce
 
 model Teacher:
-    enc: Tensor = randn([64, 32])
-    head_w: Tensor = randn([256, 64])
-    head_b: Tensor = zeros([256])
+    param enc: Tensor = randn([64, 32])
+    param head_w: Tensor = randn([256, 64])
+    param head_b: Tensor = zeros([256])
 
     fn encode(self, x: Tensor) -> Tensor:
         return x @ self.enc.transpose(0, 1)
 
 model Student:
-    enc: Tensor = randn([32, 32])
-    head_w: Tensor = randn([256, 32])
-    head_b: Tensor = zeros([256])
+    param enc: Tensor = randn([32, 32])
+    param head_w: Tensor = randn([256, 32])
+    param head_b: Tensor = zeros([256])
 
     fn encode(self, x: Tensor) -> Tensor:
         return x @ self.enc.transpose(0, 1)

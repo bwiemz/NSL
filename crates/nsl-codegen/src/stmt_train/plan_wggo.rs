@@ -74,21 +74,22 @@ impl Compiler<'_> {
         // PCA packing_mode, per-layer optimizer precision, and CFIE
         // inference decisions).
         //
+        #[allow(unused_mut)]
         let mut wggo_applied: Option<crate::wggo_apply::AppliedPlan> = None;
-        // Whether a pre-plan existed for this block (=> the wrapper
-        // already offered it to CPDT before the moment consult) and
-        // whether the fingerprint check rejected it. Hoisted out of
-        // the WGGO block for the CPDT planning site below, which
-        // must not re-plan what the wrapper planned, and must refuse
-        // when the consult consumed dtype lists a rejection made
-        // stale.
+        #[allow(unused_mut)]
         let mut wggo_preplan_offered = false;
+        #[allow(unused_mut)]
         let mut wggo_preplan_was_rejected = false;
         // Owned, not `ref`: the scheduled closure below captures
         // `self` mutably (bus publish), so a `ref` pattern holding a
         // shared borrow of `self.compile_options` across it would not
         // borrow-check.
         let wggo_mode = self.compile_options.wggo.mode.clone();
+        #[cfg(not(feature = "experimental-wggo"))]
+        {
+            let _ = (extractor, mode_table_emitted, train, train_block_stmt_id, &wggo_mode);
+        }
+        #[cfg(feature = "experimental-wggo")]
         if let Some(mode_str) = wggo_mode
             && mode_str != "off" && mode_str != "disable" && mode_str != "disabled"
         {
@@ -189,6 +190,7 @@ impl Compiler<'_> {
                 )
                 .map_err(|e| {
                     e.with_span_if_unset(crate::wggo_prepass::model_arg_span(
+                        &self.arena,
                         train,
                         self.interner,
                     ))

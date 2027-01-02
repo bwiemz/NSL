@@ -1065,6 +1065,9 @@ train(model = m, epochs = 1):
 // -----------------------------------------------------------------------
 // WRGA decorator collection tests
 // -----------------------------------------------------------------------
+#[cfg(feature = "experimental-wrga")]
+mod wrga_tests {
+use super::*;
 
 #[test]
 fn wrga_decorator_is_captured() {
@@ -1517,6 +1520,7 @@ let x: int = 42
         "expected @adapter target error, got: {:?}",
         res.diagnostics
     );
+}
 }
 
 // -----------------------------------------------------------------------
@@ -2800,7 +2804,7 @@ fn a_constructor_call_with_the_wrong_argument_count_is_refused() {
 /// dtype, so `Tensor<[2], flaot>` switched the dtype checks off.
 #[test]
 fn a_tensor_annotation_with_an_unknown_dtype_is_refused() {
-    for ty in ["Tensor<[2], flaot>", "Param<[2], float32>", "Buffer<[2], fp8>"] {
+    for ty in ["Tensor<[2], flaot>", "Tensor<[2], float32>", "Tensor<[2], fp8>"] {
         let diags = check_source(&format!("fn f(x: {ty}) -> int:\n    return 1\n"));
         let hits: Vec<_> = diags.iter().filter(|d| d.message.starts_with("unknown dtype `")).collect();
         assert_eq!(hits.len(), 1, "{ty}: {diags:?}");

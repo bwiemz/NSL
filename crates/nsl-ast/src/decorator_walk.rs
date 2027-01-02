@@ -1,200 +1,217 @@
-//! Milestone A: one walk that finds EVERY decorator in a module, with the
-//! construct it attaches to.
-//!
-//! The tree previously had no such walk: each consumer scanned for its own
-//! decorator at its own position (`find_cpdt_on_train` matches module-level
-//! `Decorated{TrainBlock}` only, the checker branches on stmt-level names,
-//! WRGA reads model members), so "which decorators does this program use" had
-//! no single answer — which is how `@totally_not_a_real_feature` compiled
-//! silently. The namespace gate (nsl-semantic) and the activation reconciler
-//! (nsl-cli) both need that answer, so the walk lives here, below both.
-//!
-//! The generic [`crate::visitor`] walk deliberately skips the member-level
-//! decorator vectors (`ModelMember::Method(_, decos)`,
-//! `LayerDecl.decorators`, `KernelDef.decorators`) — it visits bodies, not
-//! annotations. This visitor overrides `visit_stmt` to pick those up and then
-//! delegates to the generic walk for recursion, so any host reachable by the
-//! generic walk is reachable here (train-section bodies, fn bodies, nested
-//! blocks).
+//! Single-pass collector of every [`Decorator`] in a [`Module`].
 
+use crate::arena::{AstArena, StmtId};
+use crate::block::TrainSection;
 use crate::decl::{Decorator, ModelMember};
-use crate::stmt::{Stmt, StmtKind};
-use crate::Module;
+use crate::stmt::{Block, StmtKind};
+use crate::{Module, Span};
 
-/// What a decorator is attached to. The variant set mirrors the AST's actual
-/// carrier positions, not a wished-for taxonomy: every variant here has a
-/// concrete `Vec<Decorator>` in some node.
-#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
+/// What construct a decorator sits on.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum DecoratorHost {
-    /// `@x` above a top-level or nested `fn`.
-    Function,
-    /// `@x` above a `model` declaration.
+    Fn,
     Model,
-    /// `@x` above a `train(...)` block.
-    TrainBlock,
-    /// `@x` above a `distill(...)` block.
-    DistillBlock,
-    /// `@x` above a `kernel` definition (the `KernelDef.decorators` field —
-    /// distinct from a `Decorated` stmt wrapping the kernel).
-    Kernel,
-    /// `@x` on a `layer`/field declaration inside a `model`.
     ModelLayer,
-    /// `@x` on a method inside a `model`.
     ModelMethod,
-    /// `@x` above any other statement (a `let`, an expression, a `grad`
-    /// block, ...). The checker's per-name position contracts decide which of
-    /// these are legal; the walk only reports where the decorator sat.
-    OtherStmt,
+    Struct,
+    Enum,
+    Kernel,
+    VarDecl,
+    Train,
+    Distill,
+    Quant,
+    Dataset,
+    Datatype,
+    Serve,
+    Other,
 }
 
 impl DecoratorHost {
-    /// Human-readable position name for diagnostics ("a train block", ...).
-    pub fn describe(&self) -> &'static str {
+    /// Human-readable construct name for error messages.
+    pub fn describe(self) -> &'static str {
         match self {
-            DecoratorHost::Function => "a function",
-            DecoratorHost::Model => "a model",
-            DecoratorHost::TrainBlock => "a train block",
-            DecoratorHost::DistillBlock => "a distill block",
-            DecoratorHost::Kernel => "a kernel",
-            DecoratorHost::ModelLayer => "a model layer/field",
-            DecoratorHost::ModelMethod => "a model method",
-            DecoratorHost::OtherStmt => "a statement",
+            DecoratorHost::Fn => "fn",
+            DecoratorHost::Model => "model",
+            DecoratorHost::ModelLayer => "model layer",
+            DecoratorHost::ModelMethod => "model method",
+            DecoratorHost::Struct => "struct",
+            DecoratorHost::Enum => "enum",
+            DecoratorHost::Kernel => "kernel",
+            DecoratorHost::VarDecl => "binding",
+            DecoratorHost::Train => "train block",
+            DecoratorHost::Distill => "distill block",
+            DecoratorHost::Quant => "quant block",
+            DecoratorHost::Dataset => "dataset",
+            DecoratorHost::Datatype => "datatype",
+            DecoratorHost::Serve => "serve block",
+            DecoratorHost::Other => "statement",
+        }
+    }
+
+    fn from_stmt(arena: &AstArena, stmt: StmtId) -> Self {
+        match *arena.stmt_kind(stmt) {
+            StmtKind::Decorated { stmt, .. } => Self::from_stmt(arena, stmt),
+            StmtKind::FnDef(_) => DecoratorHost::Fn,
+            StmtKind::ModelDef(_) => DecoratorHost::Model,
+            StmtKind::StructDef(_) => DecoratorHost::Struct,
+            StmtKind::EnumDef(_) => DecoratorHost::Enum,
+            StmtKind::KernelDef(_) => DecoratorHost::Kernel,
+            StmtKind::VarDecl { .. } => DecoratorHost::VarDecl,
+            StmtKind::TrainBlock(_) => DecoratorHost::Train,
+            StmtKind::DistillBlock(_) => DecoratorHost::Distill,
+            StmtKind::QuantBlock(_) => DecoratorHost::Quant,
+            StmtKind::DatasetDef(_) => DecoratorHost::Dataset,
+            StmtKind::DatatypeDef(_) => DecoratorHost::Datatype,
+            StmtKind::ServeBlock(_) => DecoratorHost::Serve,
+            _ => DecoratorHost::Other,
         }
     }
 }
 
-/// One decorator occurrence: the node and what it attaches to.
+/// One decorator occurrence together with the construct it decorates.
 #[derive(Debug, Clone, Copy)]
 pub struct DecoratorUse<'a> {
     pub deco: &'a Decorator,
     pub host: DecoratorHost,
+    pub span: Span,
 }
 
-struct Collector<'a> {
-    out: Vec<DecoratorUse<'a>>,
-}
-
-/// `Decorated { decorators, stmt }` — classify by the wrapped statement.
-fn host_of_inner(inner: &Stmt) -> DecoratorHost {
-    match &inner.kind {
-        StmtKind::FnDef(_) => DecoratorHost::Function,
-        StmtKind::ModelDef(_) => DecoratorHost::Model,
-        StmtKind::TrainBlock(_) => DecoratorHost::TrainBlock,
-        StmtKind::DistillBlock(_) => DecoratorHost::DistillBlock,
-        StmtKind::KernelDef(_) => DecoratorHost::Kernel,
-        // A doubly-decorated statement: `@a\n@b\nfn ...` parses as nested
-        // Decorated in some forms — classify by the innermost non-decorated
-        // statement so `@a` and `@b` report the same host.
-        StmtKind::Decorated { stmt, .. } => host_of_inner(stmt),
-        _ => DecoratorHost::OtherStmt,
-    }
-}
-
-// Hand recursion rather than the `Visitor` trait: the trait's methods take
-// `&Stmt` under an anonymous lifetime, so an implementation cannot store
-// `&'a Decorator` borrowed from the module. The recursion mirrors
-// `visitor::walk_stmt`'s reach (bodies, sections, nested blocks) and adds the
-// member-level decorator vectors the generic walk skips.
-impl<'a> Collector<'a> {
-    fn collect_stmt(&mut self, stmt: &'a Stmt) {
-        match &stmt.kind {
-            StmtKind::Decorated { decorators, stmt: inner } => {
-                let host = host_of_inner(inner);
-                for d in decorators {
-                    self.out.push(DecoratorUse { deco: d, host });
-                }
-                self.collect_stmt(inner);
-            }
-            StmtKind::ModelDef(m) => {
-                for member in &m.members {
-                    match member {
-                        ModelMember::Method(f, decos) => {
-                            for d in decos {
-                                self.out.push(DecoratorUse { deco: d, host: DecoratorHost::ModelMethod });
-                            }
-                            self.collect_block(&f.body);
-                        }
-                        ModelMember::LayerDecl { decorators, .. } => {
-                            for d in decorators {
-                                self.out.push(DecoratorUse { deco: d, host: DecoratorHost::ModelLayer });
-                            }
-                        }
-                    }
-                }
-            }
-            StmtKind::KernelDef(k) => {
-                for d in &k.decorators {
-                    self.out.push(DecoratorUse { deco: d, host: DecoratorHost::Kernel });
-                }
-                self.collect_block(&k.body);
-            }
-            StmtKind::FnDef(f) => self.collect_block(&f.body),
-            StmtKind::TrainBlock(t) => self.collect_sections(&t.sections),
-            StmtKind::DistillBlock(d) => self.collect_sections(&d.sections),
-            StmtKind::GradBlock(g) => self.collect_block(&g.body),
-            StmtKind::If { then_block, elif_clauses, else_block, .. } => {
-                self.collect_block(then_block);
-                for (_, b) in elif_clauses {
-                    self.collect_block(b);
-                }
-                if let Some(b) = else_block {
-                    self.collect_block(b);
-                }
-            }
-            StmtKind::For { body, .. }
-            | StmtKind::While { body, .. }
-            | StmtKind::WhileLet { body, .. } => self.collect_block(body),
-            StmtKind::Match { arms, .. } => {
-                for arm in arms {
-                    self.collect_block(&arm.body);
-                }
-            }
-            StmtKind::ServeBlock(s) => {
-                for ep in &s.endpoints {
-                    self.collect_block(&ep.body);
-                }
-            }
-            _ => {}
-        }
-    }
-
-    fn collect_block(&mut self, block: &'a crate::stmt::Block) {
-        for s in &block.stmts {
-            self.collect_stmt(s);
-        }
-    }
-
-    fn collect_sections(&mut self, sections: &'a [crate::block::TrainSection]) {
-        use crate::block::TrainSection;
-        for section in sections {
-            match section {
-                TrainSection::Data(stmts) => {
-                    for s in stmts {
-                        self.collect_stmt(s);
-                    }
-                }
-                TrainSection::Step { body, .. } | TrainSection::Eval { body, .. } => {
-                    self.collect_block(body);
-                }
-                TrainSection::Callbacks(cbs) => {
-                    for cb in cbs {
-                        self.collect_block(&cb.body);
-                    }
-                }
-                TrainSection::Stmt(s) => self.collect_stmt(s),
-                TrainSection::Optimizer(_)
-                | TrainSection::Scheduler(_)
-                | TrainSection::Distribute(_) => {}
-            }
-        }
-    }
-}
-
-/// Every decorator in the module, in source order, with its host.
+/// Collect every [`Decorator`] anywhere in `module`, in source order.
 pub fn collect_decorators(module: &Module) -> Vec<DecoratorUse<'_>> {
-    let mut c = Collector { out: Vec::new() };
-    for stmt in &module.stmts {
-        c.collect_stmt(stmt);
+    let mut out = Vec::new();
+    for &s in module.stmts() {
+        visit_stmt(&module.arena, s, &mut out);
     }
-    c.out
+    out
+}
+
+fn visit_block<'a>(arena: &'a AstArena, block: &Block, out: &mut Vec<DecoratorUse<'a>>) {
+    for &s in arena.stmts(block.stmts) {
+        visit_stmt(arena, s, out);
+    }
+}
+
+fn visit_stmt<'a>(arena: &'a AstArena, stmt: StmtId, out: &mut Vec<DecoratorUse<'a>>) {
+    match *arena.stmt_kind(stmt) {
+        StmtKind::Decorated { decorators, stmt } => {
+            let host = DecoratorHost::from_stmt(arena, stmt);
+            let span = arena.stmt_span(stmt);
+            for deco in arena.decorators(decorators) {
+                out.push(DecoratorUse { deco, host, span });
+            }
+            visit_stmt(arena, stmt, out);
+        }
+        StmtKind::FnDef(f) => visit_block(arena, &f.body, out),
+        StmtKind::ModelDef(m) => {
+            for member in arena.model_members(m.members) {
+                match member {
+                    ModelMember::LayerDecl {
+                        decorators, span, ..
+                    } => {
+                        for deco in arena.decorators(*decorators) {
+                            out.push(DecoratorUse {
+                                deco,
+                                host: DecoratorHost::ModelLayer,
+                                span: *span,
+                            });
+                        }
+                    }
+                    ModelMember::Method(f, decorators) => {
+                        for deco in arena.decorators(*decorators) {
+                            out.push(DecoratorUse {
+                                deco,
+                                host: DecoratorHost::ModelMethod,
+                                span: f.span,
+                            });
+                        }
+                        visit_block(arena, &f.body, out);
+                    }
+                }
+            }
+        }
+        StmtKind::KernelDef(k) => {
+            for deco in arena.decorators(k.decorators) {
+                out.push(DecoratorUse {
+                    deco,
+                    host: DecoratorHost::Kernel,
+                    span: k.span,
+                });
+            }
+            visit_block(arena, &k.body, out);
+        }
+        StmtKind::TrainBlock(t) => {
+            for sec in arena.train_sections(t.sections) {
+                visit_train_section(arena, sec, out);
+            }
+        }
+        StmtKind::DistillBlock(d) => {
+            for sec in arena.train_sections(d.sections) {
+                visit_train_section(arena, sec, out);
+            }
+        }
+        StmtKind::DatatypeDef(dt) => {
+            for m in arena.datatype_methods(dt.methods) {
+                for &s in arena.stmts(m.body) {
+                    visit_stmt(arena, s, out);
+                }
+            }
+        }
+        StmtKind::ServeBlock(sb) => {
+            for ep in arena.endpoints(sb.endpoints) {
+                visit_block(arena, &ep.body, out);
+            }
+        }
+        StmtKind::GradBlock(g) => visit_block(arena, &g.body, out),
+        StmtKind::If {
+            then_block,
+            elif_clauses,
+            else_block,
+            ..
+        } => {
+            visit_block(arena, &then_block, out);
+            for (_, b) in arena.elifs(elif_clauses) {
+                visit_block(arena, b, out);
+            }
+            if let Some(b) = else_block {
+                visit_block(arena, &b, out);
+            }
+        }
+        StmtKind::For { body, .. }
+        | StmtKind::While { body, .. }
+        | StmtKind::WhileLet { body, .. }
+        | StmtKind::Provide { body, .. }
+        | StmtKind::WithGrad { body, .. } => visit_block(arena, &body, out),
+        StmtKind::Match { arms, .. } => {
+            for arm in arena.match_arms(arms) {
+                visit_block(arena, &arm.body, out);
+            }
+        }
+        _ => {}
+    }
+}
+
+fn visit_train_section<'a>(
+    arena: &'a AstArena,
+    sec: &TrainSection,
+    out: &mut Vec<DecoratorUse<'a>>,
+) {
+    match sec {
+        TrainSection::Data(stmts) => {
+            for &s in arena.stmts(*stmts) {
+                visit_stmt(arena, s, out);
+            }
+        }
+        TrainSection::Callbacks(cbs) => {
+            for cb in arena.callbacks(*cbs) {
+                visit_block(arena, &cb.body, out);
+            }
+        }
+        TrainSection::Step { body, .. } | TrainSection::Eval { body, .. } => {
+            visit_block(arena, body, out);
+        }
+        TrainSection::Stmt(s) => visit_stmt(arena, *s, out),
+        TrainSection::Optimizer(_)
+        | TrainSection::Scheduler(_)
+        | TrainSection::Distribute(_) => {}
+    }
 }

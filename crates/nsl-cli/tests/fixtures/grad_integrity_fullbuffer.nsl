@@ -3,8 +3,8 @@
 # 2-block residual MLP with a gelu FFN = 4 trainable tensor params, all of
 # which must receive a finite, nonzero gradient every step.
 model Blk:
-    w_up: Tensor = randn([4, 8]) * 0.1
-    w_down: Tensor = randn([8, 4]) * 0.1
+    param w_up: Tensor = randn([4, 8]) * 0.1
+    param w_down: Tensor = randn([8, 4]) * 0.1
 
     fn forward(self, h: Tensor) -> Tensor:
         let pre = h @ self.w_up
@@ -13,7 +13,7 @@ model Blk:
         return h + out
 
 model Net:
-    blocks: [Blk; 2] = Blk()
+    param blocks: [Blk; 2] = Blk()
 
     fn forward(self, x: Tensor) -> Tensor:
         let h = x

@@ -36,38 +36,13 @@ impl Compiler<'_> {
         extractor: &crate::source_ad::WengertExtractor<'_>,
         model_type_name: &str,
     ) -> Result<(), CodegenError> {
-        // CSHA: Compiler-Synthesized Holistic Attention planner.
-        // Runs the boundary-fusion scan, SMEM feasibility model,
-        // and weight-informed specialization.  Emits either the
-        // full paper-§6.3 report or a compact one-line summary
-        // gated by the `--csha` / `--csha-report` flags.  The
-        // planner is pure data-in/data-out; wiring the kernel
-        // decisions back into codegen is a follow-up step.
-        //
-        // Pass order: Calibration → WGGO → CSHA.
-        // CSHA receives WGGO's AppliedPlan (if any) as WggoOverrides
-        // (via bus.wggo_overrides) so that per-layer fusion-level
-        // decisions from WGGO are honoured (or rejected with a
-        // diagnostic) by CSHA.
-        //
-        // Milestone C: SCHEDULED — the body (hoisted to
-        // `invoke_csha_if_enabled`, mirroring WRGA's bridge) contains
-        // the planner run AND all three bus publishes, so finish()'s
-        // applied⇒published check on `csha_bridge` (Enforced) judges
-        // a settled state. tape=None deliberately: NO
-        // assert_tape_unchanged_since exists for CSHA anywhere
-        // (`pass_scheduler_coverage.rs` records the exemption) —
-        // its positional chain fields are converted to OpIds AT the
-        // scan boundary inside this window (`collect_claimed_ops` /
-        // the dispatch-map build), OpIds are stable across the
-        // deletions `wggo_prune` makes right after this, and an
-        // assert against the post-prune list would refuse every
-        // prune+CSHA composition for a mutation that invalidates
-        // nothing the pass retained. A digest nobody can ever read
-        // is a full-tape hash per train block buying only a trace
-        // token, so none is captured.
-        // The model's attention shape, read off the tape CSHA plans on
-        // (only when CSHA was asked for: the derivation walks the tape).
+        #[cfg(not(feature = "experimental-csha"))]
+        {
+            let _ = (extractor, model_type_name);
+            return Ok(());
+        }
+        #[cfg(feature = "experimental-csha")]
+        {
         let attention = if self.compile_options.csha.mode.is_some() {
             // No parameter list is needed for the attention shape.
             self.wggo_model_geometry(extractor, None)
@@ -90,6 +65,7 @@ impl Compiler<'_> {
             .finish(&self.bus)
             .map_err(CodegenError::new)?;
         Ok(())
+        }
     }
 
     /// The spec §4 WGGO prune over the extracted list (see the module
@@ -117,6 +93,9 @@ impl Compiler<'_> {
         // whole plan is rejected (spec §5.3 dry-run-then-commit contract) and
         // compilation fails with a CodegenError. On success each rewritten layer
         // gets a stderr marker that Task 15 will upgrade to format_refusal output.
+        #[cfg(not(feature = "experimental-wggo"))]
+        let _ = (extractor, wggo_applied);
+        #[cfg(feature = "experimental-wggo")]
         if let Some(applied_plan) = wggo_applied {
             // Milestone C: THE positional consumption fork — the
             // plan's indices are applied to the tape here, and they

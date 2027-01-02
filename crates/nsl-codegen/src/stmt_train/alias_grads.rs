@@ -16,12 +16,12 @@ use cranelift_frontend::FunctionBuilder;
 use crate::compiler::Compiler;
 use crate::context::FuncState;
 use crate::error::CodegenError;
-use crate::wengert::{PrimalOp, VarId, WengertList};
+use crate::wengert::{PrimalOp, VarId, WengertTape};
 
 /// What [`Compiler::emit_alias_gradients`] reads.
 pub(crate) struct AliasGradInputs<'a> {
     /// The primal tape the forward was lowered from.
-    pub(crate) primal: &'a WengertList,
+    pub(crate) primal: &'a WengertTape,
     /// The second adjoint's first VarId, above every one already in use.
     pub(crate) first_var: VarId,
     /// The lowered primal: every value an adjoint may read is still live.
@@ -82,12 +82,12 @@ impl Compiler<'_> {
             return Ok(());
         }
         let needed: std::collections::HashSet<VarId> = wanted.iter().map(|&(_, adj, _)| adj).collect();
-        adjoint.ops = crate::source_ad::eliminate_dead_gradients(&adjoint.ops, &needed);
+        crate::source_ad::eliminate_dead_gradients(&mut adjoint, &needed);
         // A fused loss's backward takes what its forward saved, so it lowers
         // once: the plain adjoint has done that already.
         let lowers_once = adjoint.ops.iter().any(|op| {
             matches!(
-                op.op,
+                op,
                 PrimalOp::FusedLinearCeBackwardExtract { .. }
                     | PrimalOp::FusedKlCeBackwardExtract { .. }
             )

@@ -30,7 +30,7 @@
 
 use nsl_ast::decl::Decorator;
 use nsl_ast::expr::ExprKind;
-use nsl_ast::{Span, Symbol};
+use nsl_ast::{AstArena, ExprId, Span, Symbol};
 use nsl_errors::Diagnostic;
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -100,15 +100,16 @@ pub struct CfieConfig {
 
 /// Validate an optional `@cfie(...)` decorator on the serve block.
 pub fn validate_cfie_decorator(
+    arena: &AstArena,
     deco: &Decorator,
     resolve_sym: &dyn Fn(Symbol) -> String,
     diagnostics: &mut Vec<Diagnostic>,
 ) -> Option<CfieConfig> {
     let mut mode = CfieMode::Full;
     let mut target: Option<Symbol> = None;
-    if let Some(ref args) = deco.args {
-        for arg in args {
-            let Some(ref name_sym) = arg.name else {
+    if let Some(args) = deco.args {
+        for arg in arena.args(args) {
+            let Some(name_sym) = arg.name else {
                 diagnostics.push(
                     Diagnostic::error(
                         "@cfie: positional arguments are not allowed".to_string(),
@@ -117,12 +118,12 @@ pub fn validate_cfie_decorator(
                 );
                 continue;
             };
-            let aname = resolve_sym(*name_sym);
+            let aname = resolve_sym(name_sym);
             match aname.as_str() {
                 "mode" => {
-                    let parsed = match &arg.value.kind {
-                        ExprKind::Ident(sym) => CfieMode::parse(&resolve_sym(*sym)),
-                        ExprKind::StringLiteral(s) => CfieMode::parse(s),
+                    let parsed = match *arena.expr_kind(arg.value) {
+                        ExprKind::Ident(sym) => CfieMode::parse(&resolve_sym(sym)),
+                        ExprKind::StringLiteral(s) => CfieMode::parse(arena.str(s)),
                         _ => None,
                     };
                     match parsed {
@@ -135,9 +136,9 @@ pub fn validate_cfie_decorator(
                         ),
                     }
                 }
-                "target" => match &arg.value.kind {
-                    ExprKind::Ident(sym) => target = Some(*sym),
-                    ExprKind::StringLiteral(_) => target = Some(*name_sym),
+                "target" => match *arena.expr_kind(arg.value) {
+                    ExprKind::Ident(sym) => target = Some(sym),
+                    ExprKind::StringLiteral(_) => target = Some(name_sym),
                     _ => diagnostics.push(
                         Diagnostic::error(
                             "@cfie: target must be an identifier (e.g. h100)".to_string(),
@@ -175,34 +176,35 @@ const MAX_TOP_K: i64 = 64;
 const MAX_SHAPE_VALUE: i64 = 1 << 24;
 
 fn expr_as_name(
-    value: &nsl_ast::expr::Expr,
+    arena: &AstArena,
+    value: ExprId,
     resolve_sym: &dyn Fn(Symbol) -> String,
 ) -> Option<String> {
-    match &value.kind {
-        ExprKind::StringLiteral(s) => Some(s.clone()),
-        ExprKind::Ident(sym) => Some(resolve_sym(*sym)),
+    match *arena.expr_kind(value) {
+        ExprKind::StringLiteral(s) => Some(arena.str(s).to_owned()),
+        ExprKind::Ident(sym) => Some(resolve_sym(sym)),
         _ => None,
     }
 }
 
-fn expr_as_f64(value: &nsl_ast::expr::Expr) -> Option<f64> {
-    match &value.kind {
-        ExprKind::FloatLiteral(f) => Some(*f),
-        ExprKind::IntLiteral(n) => Some(*n as f64),
+fn expr_as_f64(arena: &AstArena, value: ExprId) -> Option<f64> {
+    match *arena.expr_kind(value) {
+        ExprKind::FloatLiteral(f) => Some(f),
+        ExprKind::IntLiteral(n) => Some(n as f64),
         _ => None,
     }
 }
 
-fn expr_as_i64(value: &nsl_ast::expr::Expr) -> Option<i64> {
-    match &value.kind {
-        ExprKind::IntLiteral(n) => Some(*n),
+fn expr_as_i64(arena: &AstArena, value: ExprId) -> Option<i64> {
+    match *arena.expr_kind(value) {
+        ExprKind::IntLiteral(n) => Some(n),
         _ => None,
     }
 }
 
-fn expr_as_bool(value: &nsl_ast::expr::Expr) -> Option<bool> {
-    match &value.kind {
-        ExprKind::BoolLiteral(b) => Some(*b),
+fn expr_as_bool(arena: &AstArena, value: ExprId) -> Option<bool> {
+    match *arena.expr_kind(value) {
+        ExprKind::BoolLiteral(b) => Some(b),
         _ => None,
     }
 }
@@ -216,27 +218,29 @@ fn expr_as_bool(value: &nsl_ast::expr::Expr) -> Option<bool> {
 /// section that silently does nothing is exactly the failure mode the
 /// CFIE audit flagged.
 pub fn validate_serve_config(
+    arena: &AstArena,
     serve: &nsl_ast::block::ServeBlock,
     resolve_sym: &dyn Fn(Symbol) -> String,
     diagnostics: &mut Vec<Diagnostic>,
 ) {
-    for entry in &serve.config {
+    for entry in arena.serve_configs(serve.config) {
         let key = resolve_sym(entry.key);
+        let val_span = arena.expr_span(entry.value);
         match key.as_str() {
             "kv_layout" => {
-                let parsed = expr_as_name(&entry.value, resolve_sym)
+                let parsed = expr_as_name(arena, entry.value, resolve_sym)
                     .and_then(|s| KvLayoutChoice::parse(&s));
                 if parsed.is_none() {
                     diagnostics.push(
                         Diagnostic::error(
                             "kv_layout must be \"static\", \"paged\", or \"auto\"".to_string(),
                         )
-                        .with_label(entry.value.span, "invalid kv_layout"),
+                        .with_label(val_span, "invalid kv_layout"),
                     );
                 }
             }
             "kv_quant" => {
-                let parsed = expr_as_name(&entry.value, resolve_sym)
+                let parsed = expr_as_name(arena, entry.value, resolve_sym)
                     .and_then(|s| KvQuantChoice::parse(&s));
                 if parsed.is_none() {
                     diagnostics.push(
@@ -244,17 +248,17 @@ pub fn validate_serve_config(
                             "kv_quant must be \"auto\", \"uniform_fp16\", \"fp8_e4m3\", \"uniform_int8\", \"int8\", or \"off\""
                                 .to_string(),
                         )
-                        .with_label(entry.value.span, "invalid kv_quant"),
+                        .with_label(val_span, "invalid kv_quant"),
                     );
                 }
             }
             // Guard-collapsed (clippy::collapsible_match): a valid value falls
             // through to the `_ => {}` no-op arm, identical to the prior
             // arm-body `if`. Behavior-preserving.
-            "max_seq" if !matches!(expr_as_i64(&entry.value), Some(v) if v >= 1) => {
+            "max_seq" if !matches!(expr_as_i64(arena, entry.value), Some(v) if v >= 1) => {
                 diagnostics.push(
                     Diagnostic::error("max_seq must be a positive integer".to_string())
-                        .with_label(entry.value.span, "invalid max_seq"),
+                        .with_label(val_span, "invalid max_seq"),
                 );
             }
             // The model-shape keys size kernels and pools: a positive
@@ -264,43 +268,43 @@ pub fn validate_serve_config(
             // truncated to 32 bits.
             "n_layers" | "n_kv_heads" | "kv_heads" | "n_heads" | "head_dim" | "d_model"
             | "d_ff" | "vocab_size" | "max_new_tokens"
-                if !matches!(expr_as_i64(&entry.value), Some(v) if (1..=MAX_SHAPE_VALUE).contains(&v)) =>
+                if !matches!(expr_as_i64(arena, entry.value), Some(v) if (1..=MAX_SHAPE_VALUE).contains(&v)) =>
             {
                 diagnostics.push(
                     Diagnostic::error(format!(
                         "{key} must be an integer in [1, {MAX_SHAPE_VALUE}]"
                     ))
-                    .with_label(entry.value.span, "invalid value"),
+                    .with_label(val_span, "invalid value"),
                 );
             }
             // Baked into the kernels: a RoPE base of 0 puts NaN in every
             // rotation, and a norm epsilon of 0 divides by zero on an
             // all-zero row.
             "rope_theta" | "norm_eps"
-                if !matches!(expr_as_f64(&entry.value), Some(v) if v > 0.0 && v.is_finite()) =>
+                if !matches!(expr_as_f64(arena, entry.value), Some(v) if v > 0.0 && v.is_finite()) =>
             {
                 diagnostics.push(
                     Diagnostic::error(format!("{key} must be a positive number"))
-                        .with_label(entry.value.span, "invalid value"),
+                        .with_label(val_span, "invalid value"),
                 );
             }
-            "target_gpu" if expr_as_name(&entry.value, resolve_sym).is_none() => {
+            "target_gpu" if expr_as_name(arena, entry.value, resolve_sym).is_none() => {
                 diagnostics.push(
                     Diagnostic::error(
                         "target_gpu must be a GPU name string (e.g. \"h100\")".to_string(),
                     )
-                    .with_label(entry.value.span, "invalid target_gpu"),
+                    .with_label(val_span, "invalid target_gpu"),
                 );
             }
             _ => {}
         }
     }
 
-    for sub in &serve.sub_blocks {
+    for sub in arena.serve_sub_blocks(serve.sub_blocks) {
         let section = resolve_sym(sub.key);
         match section.as_str() {
-            "sampling" => validate_sampling_section(sub, resolve_sym, diagnostics),
-            "speculative" => validate_speculative_section(sub, resolve_sym, diagnostics),
+            "sampling" => validate_sampling_section(arena, sub, resolve_sym, diagnostics),
+            "speculative" => validate_speculative_section(arena, sub, resolve_sym, diagnostics),
             "grammar" => {
                 // Refused, not ignored: the build used to bake the
                 // grammar's token masks into the sampler and then apply
@@ -330,23 +334,25 @@ pub fn validate_serve_config(
 }
 
 fn validate_sampling_section(
+    arena: &AstArena,
     sub: &nsl_ast::block::ServeSubBlock,
     resolve_sym: &dyn Fn(Symbol) -> String,
     diagnostics: &mut Vec<Diagnostic>,
 ) {
     let mut temperature: Option<f64> = None;
     let mut has_top_k = false;
-    for entry in &sub.entries {
+    for entry in arena.serve_configs(sub.entries) {
         let key = resolve_sym(entry.key);
+        let val_span = arena.expr_span(entry.value);
         match key.as_str() {
             "temperature" => {
-                temperature = expr_as_f64(&entry.value);
-                if !matches!(expr_as_f64(&entry.value), Some(t) if (0.0..=10.0).contains(&t)) {
+                temperature = expr_as_f64(arena, entry.value);
+                if !matches!(expr_as_f64(arena, entry.value), Some(t) if (0.0..=10.0).contains(&t)) {
                     diagnostics.push(
                         Diagnostic::error(
                             "sampling temperature must be a number in [0, 10]".to_string(),
                         )
-                        .with_label(entry.value.span, "invalid temperature"),
+                        .with_label(val_span, "invalid temperature"),
                     );
                 }
             }
@@ -355,39 +361,39 @@ fn validate_sampling_section(
                 // 64 is the fused sampler's candidate-list capacity. A
                 // larger top_k used to be accepted here and then skip the
                 // sampler kernel with only a note in the build report.
-                if !matches!(expr_as_i64(&entry.value), Some(k) if (1..=MAX_TOP_K).contains(&k)) {
+                if !matches!(expr_as_i64(arena, entry.value), Some(k) if (1..=MAX_TOP_K).contains(&k)) {
                     diagnostics.push(
                         Diagnostic::error(format!(
                             "sampling top_k must be an integer in [1, {MAX_TOP_K}] (the fused \
                              sampler keeps at most {MAX_TOP_K} candidates)"
                         ))
-                        .with_label(entry.value.span, "invalid top_k"),
+                        .with_label(val_span, "invalid top_k"),
                     );
                 }
             }
             "top_p" => {
-                if !matches!(expr_as_f64(&entry.value), Some(p) if p > 0.0 && p <= 1.0) {
+                if !matches!(expr_as_f64(arena, entry.value), Some(p) if p > 0.0 && p <= 1.0) {
                     diagnostics.push(
                         Diagnostic::error("sampling top_p must be a number in (0, 1]".to_string())
-                            .with_label(entry.value.span, "invalid top_p"),
+                            .with_label(val_span, "invalid top_p"),
                     );
                 }
             }
             "fused" => {
-                if expr_as_bool(&entry.value).is_none() {
+                if expr_as_bool(arena, entry.value).is_none() {
                     diagnostics.push(
                         Diagnostic::error("sampling fused must be true or false".to_string())
-                            .with_label(entry.value.span, "invalid fused"),
+                            .with_label(val_span, "invalid fused"),
                     );
                 }
             }
             "seed" => {
-                if !matches!(expr_as_i64(&entry.value), Some(s) if s >= 0) {
+                if !matches!(expr_as_i64(arena, entry.value), Some(s) if s >= 0) {
                     diagnostics.push(
                         Diagnostic::error(
                             "sampling seed must be a non-negative integer".to_string(),
                         )
-                        .with_label(entry.value.span, "invalid seed"),
+                        .with_label(val_span, "invalid seed"),
                     );
                 }
             }
@@ -417,6 +423,7 @@ fn validate_sampling_section(
 }
 
 fn validate_speculative_section(
+    arena: &AstArena,
     sub: &nsl_ast::block::ServeSubBlock,
     resolve_sym: &dyn Fn(Symbol) -> String,
     diagnostics: &mut Vec<Diagnostic>,
@@ -429,8 +436,9 @@ fn validate_speculative_section(
         diagnostics.push(Diagnostic::error(what).with_label(span, "not supported"));
     };
     let mut has_draft_weights = false;
-    for entry in &sub.entries {
+    for entry in arena.serve_configs(sub.entries) {
         let key = resolve_sym(entry.key);
+        let val_span = arena.expr_span(entry.value);
         match key.as_str() {
             "draft" => unsupported(
                 diagnostics,
@@ -441,22 +449,22 @@ fn validate_speculative_section(
                     .to_string(),
             ),
             "tokens" => {
-                if !matches!(expr_as_i64(&entry.value), Some(k) if (1..=32).contains(&k)) {
+                if !matches!(expr_as_i64(arena, entry.value), Some(k) if (1..=32).contains(&k)) {
                     diagnostics.push(
                         Diagnostic::error(
                             "speculative tokens must be an integer in [1, 32]".to_string(),
                         )
-                        .with_label(entry.value.span, "invalid tokens"),
+                        .with_label(val_span, "invalid tokens"),
                     );
                 }
             }
             "method" => {
-                let parsed = expr_as_name(&entry.value, resolve_sym);
+                let parsed = expr_as_name(arena, entry.value, resolve_sym);
                 match parsed.as_deref() {
                     Some("standard") => {}
                     Some(m @ ("tree" | "medusa" | "lookahead")) => unsupported(
                         diagnostics,
-                        entry.value.span,
+                        val_span,
                         format!(
                             "speculative method \"{m}\" is not supported: the driver drafts a \
                              linear chain of tokens (\"standard\"); tree, medusa and lookahead \
@@ -467,7 +475,7 @@ fn validate_speculative_section(
                         Diagnostic::error(
                             "speculative method must be \"standard\"".to_string(),
                         )
-                        .with_label(entry.value.span, "invalid method"),
+                        .with_label(val_span, "invalid method"),
                     ),
                 }
             }
@@ -478,10 +486,10 @@ fn validate_speculative_section(
             ),
             "temperature" => {
                 // 0 says what the draft does anyway.
-                if !matches!(expr_as_f64(&entry.value), Some(t) if t == 0.0) {
+                if !matches!(expr_as_f64(arena, entry.value), Some(t) if t == 0.0) {
                     unsupported(
                         diagnostics,
-                        entry.value.span,
+                        val_span,
                         "speculative temperature is not supported: the draft model is greedy. \
                          (The target's sampling is set in the sampling: section, and the \
                          output follows it.)"
@@ -494,24 +502,24 @@ fn validate_speculative_section(
             // top-level architecture keys (vocab is the target's).
             "draft_weights" => {
                 has_draft_weights = true;
-                if !matches!(&entry.value.kind, ExprKind::StringLiteral(_)) {
+                if !matches!(*arena.expr_kind(entry.value), ExprKind::StringLiteral(_)) {
                     diagnostics.push(
                         Diagnostic::error(
                             "speculative draft_weights must be a .safetensors path string"
                                 .to_string(),
                         )
-                        .with_label(entry.value.span, "invalid draft_weights"),
+                        .with_label(val_span, "invalid draft_weights"),
                     );
                 }
             }
             "draft_n_layers" | "draft_d_model" | "draft_n_heads" | "draft_n_kv_heads"
             | "draft_head_dim" | "draft_d_ff" => {
-                if !matches!(expr_as_i64(&entry.value), Some(v) if (1..=MAX_SHAPE_VALUE).contains(&v)) {
+                if !matches!(expr_as_i64(arena, entry.value), Some(v) if (1..=MAX_SHAPE_VALUE).contains(&v)) {
                     diagnostics.push(
                         Diagnostic::error(format!(
                             "speculative {key} must be a positive integer (at most {MAX_SHAPE_VALUE})"
                         ))
-                        .with_label(entry.value.span, "invalid draft shape key"),
+                        .with_label(val_span, "invalid draft shape key"),
                     );
                 }
             }

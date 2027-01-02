@@ -1421,7 +1421,6 @@ dependencies = [
 name = "nsl-runtime"
 version = "0.10.0"
 dependencies = [
- "ahash",
  "assert_cmd",
  "criterion",
  "cudarc",
@@ -1461,6 +1460,8 @@ dependencies = [
  "nsl-errors",
  "nsl-lexer",
  "nsl-parser",
+ "serde",
+ "sha2",
  "string-interner",
 ]
 

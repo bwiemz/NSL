@@ -1,0 +1,10 @@
+from helper_mod import ScaleBlock
+from nsl.math import clamp
+
+let blk = ScaleBlock(4, 2.5)
+let x = full([2, 4], 3.0)
+let y = blk.forward(x)
+let c = clamp(5.0, 0.0, 3.0)
+assert(abs(c - 3.0) < 0.0001, "clamp mismatch")
+assert_close(y, full([2, 4], 2.5), 0.001, 0.001)
+print("TASK08_PASS")

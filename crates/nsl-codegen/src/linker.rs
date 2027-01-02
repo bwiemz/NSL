@@ -454,19 +454,25 @@ fn link_gcc_multi(
     // link step sees none of that — an archive referencing cublasLt symbols
     // without `-lcublasLt` here fails EVERY `nsl build`/`nsl run` with
     // "DSO missing from command line".
-    if let Ok(cuda_path) = std::env::var("CUDA_PATH") {
+    // Link CUDA driver library if available (Linux: lib64/, Windows: lib/x64/)
+    // Only when this compiler/toolchain was built with CUDA support: linking
+    // -lcuda/-lcublas/-lcublasLt into CPU-only programs maps CUDA/cuBLAS
+    // virtual address space on startup and breaks `ulimit -v` tests.
+    if wants_cuda_runtime()
+        && let Ok(cuda_path) = std::env::var("CUDA_PATH")
+    {
         let cuda_lib = PathBuf::from(&cuda_path).join("lib64");
         let cuda_lib_win = PathBuf::from(&cuda_path).join("lib").join("x64");
         if cuda_lib.is_dir() {
             cmd.arg(format!("-L{}", cuda_lib.display()));
-            cmd.arg("-lcuda");
-            cmd.arg("-lcublas");
-            cmd.arg("-lcublasLt");
+            if cfg!(target_os = "linux") {
+                cmd.args(["-Wl,--as-needed", "-lcuda", "-lcublas", "-lcublasLt", "-Wl,--no-as-needed"]);
+            } else {
+                cmd.args(["-lcuda", "-lcublas", "-lcublasLt"]);
+            }
         } else if cuda_lib_win.is_dir() {
             cmd.arg(format!("-L{}", cuda_lib_win.display()));
-            cmd.arg("-lcuda");
-            cmd.arg("-lcublas");
-            cmd.arg("-lcublasLt");
+            cmd.args(["-lcuda", "-lcublas", "-lcublasLt"]);
         }
     }
     add_nccl_link_args(&mut cmd);
@@ -501,10 +507,14 @@ fn link_msvc_multi(
     let msvc = find_msvc()?;
 
     // CUDA libs are resolved once (env + dir probe) and reused across retries.
-    let cuda_lib_dir = std::env::var("CUDA_PATH")
-        .ok()
-        .map(|p| PathBuf::from(p).join("lib").join("x64"))
-        .filter(|d| d.is_dir());
+    let cuda_lib_dir = if wants_cuda_runtime() {
+        std::env::var("CUDA_PATH")
+            .ok()
+            .map(|p| PathBuf::from(p).join("lib").join("x64"))
+            .filter(|d| d.is_dir())
+    } else {
+        None
+    };
 
     // Build a fresh Command each attempt (Command is not reusable after run).
     let build_cmd = || -> Command {
@@ -1303,17 +1313,21 @@ fn link_shared_gcc(
 
     // Link CUDA driver + cuBLAS libraries if available (Linux: lib64/, Windows: lib/x64/).
     // cublas added 2026-04-21 for the nsl_matmul_f32 cublasSgemm swap.
-    if let Ok(cuda_path) = std::env::var("CUDA_PATH") {
+    if wants_cuda_runtime()
+        && let Ok(cuda_path) = std::env::var("CUDA_PATH")
+    {
         let cuda_lib = PathBuf::from(&cuda_path).join("lib64");
         let cuda_lib_win = PathBuf::from(&cuda_path).join("lib").join("x64");
         if cuda_lib.is_dir() {
             cmd.arg(format!("-L{}", cuda_lib.display()));
-            cmd.arg("-lcuda");
-            cmd.arg("-lcublas");
+            if cfg!(target_os = "linux") {
+                cmd.args(["-Wl,--as-needed", "-lcuda", "-lcublas", "-Wl,--no-as-needed"]);
+            } else {
+                cmd.args(["-lcuda", "-lcublas"]);
+            }
         } else if cuda_lib_win.is_dir() {
             cmd.arg(format!("-L{}", cuda_lib_win.display()));
-            cmd.arg("-lcuda");
-            cmd.arg("-lcublas");
+            cmd.args(["-lcuda", "-lcublas"]);
         }
     }
     add_nccl_link_args(&mut cmd);
@@ -1400,7 +1414,9 @@ fn link_shared_msvc(
 
     // Link CUDA driver + cuBLAS libraries if available.  cublas.lib added
     // 2026-04-21 for the nsl_matmul_f32 cublasSgemm swap.
-    if let Ok(cuda_path) = std::env::var("CUDA_PATH") {
+    if wants_cuda_runtime()
+        && let Ok(cuda_path) = std::env::var("CUDA_PATH")
+    {
         let cuda_lib = PathBuf::from(&cuda_path).join("lib").join("x64");
         if cuda_lib.is_dir() {
             cmd.arg(format!("/LIBPATH:{}", cuda_lib.display()));

@@ -3,7 +3,7 @@
 # This tests that the global tape transparently records through model.forward()
 
 model Linear():
-    weight: Tensor = ones([3, 4])
+    param weight: Tensor = ones([3, 4])
 
     fn forward(self, x: Tensor) -> Tensor:
         return x @ self.weight

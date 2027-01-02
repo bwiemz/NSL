@@ -54,15 +54,21 @@ fn run_profile_pre_pass(
         class_values: Default::default(),
         scopes: nsl_semantic::scope::ScopeMap::new(),
         ownership_info: std::collections::HashMap::new(),
+        #[cfg(feature = "experimental-wrga")]
         wrga_configs: Vec::new(),
+        #[cfg(feature = "experimental-wrga")]
         freeze_configs: Vec::new(),
+        #[cfg(feature = "experimental-wrga")]
         adapter_configs: Vec::new(),
+        #[cfg(feature = "experimental-csha")]
         csha_configs: Vec::new(),
         weight_index_map: std::collections::HashMap::new(),
         checkpoint_policies: std::collections::HashMap::new(),
         fused_ce_configs: Vec::new(),
+        #[cfg(feature = "experimental-cpkd")]
         fused_kl_ce_configs: Vec::new(),
         pca_configs: Vec::new(),
+        fn_effects: Default::default(),
     };
 
     // Task 6 + Phase 2.5 Task 4: populate source text/name so
@@ -121,7 +127,7 @@ fn run_profile_pre_pass(
 /// go in together rather than as two calls a ninth entry point could get half
 /// right. `entry_point_facts_drift` pins that every `Compiler::new` in this
 /// file is followed by this call.
-fn install_per_compile_program_facts(
+pub(crate) fn install_per_compile_program_facts(
     compiler: &mut Compiler<'_>,
     ast: &nsl_ast::Module,
     interner: &Interner,
@@ -207,7 +213,7 @@ fn write_manifest_if_needed(compiler: &mut Compiler<'_>, options: &crate::Compil
 /// `compile_entry_returning_plan` must call this helper before compiling any
 /// user-function body — otherwise CPDT silently no-ops on every real program
 /// that uses `from X import Y` or a `train(...)` block.
-fn load_and_register_weights_if_needed(
+pub(crate) fn load_and_register_weights_if_needed(
     compiler: &mut Compiler<'_>,
     options: &crate::CompileOptions,
 ) -> Result<(), CodegenError> {
@@ -240,6 +246,8 @@ fn load_and_register_weights_if_needed(
     // Users with non-HF safetensors (NSL-packed or other MoE
     // conventions) see no behavior change. Users with HF Mixtral
     // safetensors get the pack for free.
+    #[cfg(feature = "experimental-cpdt")]
+    {
     let auto_pack = crate::moe_hf_pack::pack_all_detected_hf_mixtral_blocks(&mut wmap);
     if !auto_pack.packed.is_empty() {
         nsl_log::nsl_log!(INFO, "nsl", 
@@ -254,10 +262,6 @@ fn load_and_register_weights_if_needed(
             );
         }
     }
-    // CPDT Part III v2.15 — bias auto-pack telemetry. Blocks that
-    // shipped per-expert HF `.w{1,2,3}.bias` keys get their biases
-    // packed into NSL convention alongside the weights. Blocks
-    // without biases produce no entry here (Ok(None) no-op).
     if !auto_pack.bias_packed.is_empty() {
         nsl_log::nsl_log!(INFO, "nsl", 
             "[nsl] CPDT v2.15: auto-packed v4 biases for {} HF Mixtral MoE block{}",
@@ -271,24 +275,6 @@ fn load_and_register_weights_if_needed(
             );
         }
     }
-    // v2.7 adversarial-review F2 fix: hard-refuse on any auto-pack
-    // failure. Previously the wrapper only printed failures to stderr
-    // and let the build continue, which created a silent-corruption
-    // hazard for the mixed HF+already-packed case: detection finds
-    // the HF block, packer trips `TargetAlreadyExists` on the stale
-    // pre-existing packed entry, the failure is logged-but-ignored,
-    // and `derive_v4_dims` then succeeds against the STALE shadow
-    // data while the freshly-loaded HF per-expert tensors become
-    // orphans. Per the "deferral must refuse" / "no silent fallback"
-    // invariant carried from v2.3..v2.6, any HF block detected MUST
-    // either pack successfully or surface as a build error.
-    //
-    // v2.15 extends the same refuse-loudly contract to bias-pack
-    // failures: a partial bias bundle would silently drop biases at
-    // the v4 lowering's `detect_v4_biases` (no `.experts.gate.bias`
-    // resolves because the HF `.w1.bias` keys remain unpacked), so
-    // the 5-arg no-bias path runs and produces wrong numerics. Same
-    // surface treatment as weight-pack failures.
     if !auto_pack.failed.is_empty() || !auto_pack.bias_failed.is_empty() {
         let mut msg = String::from(
             "CPDT v2.7/v2.15/v2.16: HF Mixtral auto-pack failed for one or more detected blocks:\n",
@@ -298,9 +284,6 @@ fn load_and_register_weights_if_needed(
             let _ = writeln!(msg, "  - {} (weights): {}", block.hf_prefix, err);
         }
         for (block, err) in &auto_pack.bias_failed {
-            // v2.16-B: BiasesWithoutWeights uses a synthetic block
-            // with num_experts=0. Surface a clearer label so users
-            // know the failure isn't tied to a fully-detected block.
             let kind = if matches!(err, crate::moe_hf_pack::PackError::BiasesWithoutWeights { .. }) {
                 "biases-without-weights"
             } else {
@@ -317,6 +300,7 @@ fn load_and_register_weights_if_needed(
             );
         }
         return Err(crate::error::CodegenError::new(msg));
+    }
     }
 
     // Sparsity analysis for sparse codegen / dead-weight elimination.
@@ -398,6 +382,63 @@ fn load_and_register_weights_if_needed(
     Ok(())
 }
 
+/// Whole-program static-shape tensor slab allocation (shared by `compile` and
+/// split-object harness codegen so `MemoryPlanner` has one canonical site).
+pub(crate) fn plan_program_memory_slab(
+    compiler: &mut Compiler<'_>,
+    ast: &nsl_ast::Module,
+    stmts: &[nsl_ast::StmtId],
+    type_map: &TypeMap,
+    interner: &Interner,
+    options: &crate::CompileOptions,
+) -> Result<(), CodegenError> {
+    use crate::memory_planner::*;
+    let allocs = analyze_ast_liveness(&ast.arena, stmts, type_map, interner);
+    if !allocs.is_empty() {
+        let plannable: Vec<_> = allocs.iter().filter(|a| a.is_plannable()).cloned().collect();
+        if !plannable.is_empty() {
+            let _phase = crate::pass_trace::enter_phase(
+                crate::pass_registry::CompilePhase::Lowering,
+            );
+            let graph = InterferenceGraph::build(&plannable);
+            let sched = compiler.passes.scheduler();
+            let plan = sched
+                .schedule("MemoryPlanner", None, || plan_slab(&allocs, &graph))
+                .map_err(crate::error::CodegenError::new)?
+                .finish(&compiler.bus)
+                .map_err(crate::error::CodegenError::new)?;
+
+            if options.memory.report || plan.total_bytes > 0 {
+                let report = format_memory_report(&allocs, &plan);
+                nsl_log::nsl_log!(INFO, "nsl", "[nsl] {}", report);
+            }
+
+            if let Some(budget) = options.memory.vram_budget
+                && let Some(err_msg) = check_vram_budget(&plan, budget)
+            {
+                return Err(crate::error::CodegenError::new(err_msg));
+            }
+
+            for alloc in &plannable {
+                if let Some(&(_slot_id, offset)) = plan.assignments.get(&alloc.id) {
+                    compiler
+                        .memory
+                        .slab_name_offsets
+                        .insert(alloc.name.clone(), offset);
+                }
+            }
+            compiler.memory.slab_plan = Some(plan);
+        }
+    } else if options.memory.report {
+        nsl_log::nsl_log!(
+            INFO,
+            "nsl",
+            "[nsl] Memory plan: no static-shape tensor allocations found"
+        );
+    }
+    Ok(())
+}
+
 /// Main entry point (single-file, backward compatible).
 pub fn compile(
     ast: &nsl_ast::Module,
@@ -424,7 +465,7 @@ pub fn compile_returning_plan(
 }
 
 /// Dev-tools paper completion: run the full pipeline while capturing real
-/// train-block artifacts (WengertList, per-var size hints, fusion plan) for
+/// train-block artifacts (WengertTape, per-var size hints, fusion plan) for
 /// `nsl profile`'s real path.
 ///
 /// Returns the captures ALONGSIDE the compile result rather than inside it:
@@ -458,7 +499,7 @@ fn compile_returning_plan_impl(
     options: &crate::CompileOptions,
     capture_slot: Option<crate::profiling::captures::ProfileCaptureSlot>,
 ) -> Result<(Vec<u8>, Option<crate::wrga::WrgaPlan>), CodegenError> {
-    let mut compiler = Compiler::new(interner, type_map, options)?;
+    let mut compiler = Compiler::new(&ast.arena, interner, type_map, options)?;
     compiler.profile_capture_slot = capture_slot;
     install_per_compile_program_facts(&mut compiler, ast, interner)?;
 
@@ -479,117 +520,54 @@ fn compile_returning_plan_impl(
     }
 
     compiler.intern_string("")?;
-    compiler.collect_strings(&ast.stmts)?;
-    compiler.collect_enums(&ast.stmts)?;
-    compiler.collect_module_consts(&ast.stmts)?;
-    compiler.collect_structs(&ast.stmts)?;
-    compiler.collect_models(&ast.stmts)?;
+    let stmts = ast.stmts();
+    compiler.collect_strings(stmts)?;
+    compiler.collect_enums(stmts)?;
+    compiler.collect_module_consts(stmts)?;
+    compiler.collect_structs(stmts)?;
+    compiler.collect_models(stmts)?;
     // CPDT Part III: non-WGGO MoE dead-expert prune. Runs here (not under the
     // WGGO-gated invoke_cpdt_if_enabled) so it's reachable with --cpdt --weights
     // alone. No-op unless cpdt Full + a @moe config + a loaded WeightMap.
     // CPDT §6.1 — `@cpdt(...)` train-block decorator (must precede the
     // mode/cluster-reading passes below so the decorator's source-level
     // configuration is authoritative when present).
-    let cpdt_decor_outcome = crate::cpdt_decorator::apply_cpdt_decorator_from_ast(
-        ast, interner, &mut compiler,
-    );
-    crate::cpdt_decorator::report_outcome(&cpdt_decor_outcome);
-    let moe_pruned = crate::cpdt_expert_prune::run_moe_prune_pass(&mut compiler);
-    // CPDT §4.1 — roofline-derived capacity-factor override. Runs after the
-    // prune pass (so n_live is settled in moe_configs) and before any body
-    // codegen (the moe_dispatch lowering reads MoeInfo.capacity_factor).
-    // Same non-WGGO blocker-sidestep posture as the prune pass.
-    let moe_raised = crate::cpdt_moe_capacity::run_moe_capacity_pass(&mut compiler);
-    crate::cpdt_moe_capacity::record_moe_disposition(&compiler, moe_pruned + moe_raised);
+    #[cfg(feature = "experimental-cpdt")]
+    {
+        let cpdt_decor_outcome = crate::cpdt_decorator::apply_cpdt_decorator_from_ast(
+            ast, interner, &mut compiler,
+        );
+        crate::cpdt_decorator::report_outcome(&cpdt_decor_outcome);
+        let moe_pruned = crate::cpdt_expert_prune::run_moe_prune_pass(&mut compiler);
+        let moe_raised = crate::cpdt_moe_capacity::run_moe_capacity_pass(&mut compiler);
+        crate::cpdt_moe_capacity::record_moe_disposition(&compiler, moe_pruned + moe_raised);
+    }
     compiler.declare_runtime_functions()?;
-    compiler.declare_user_functions(&ast.stmts)?;
+    compiler.declare_user_functions(stmts)?;
     // M39b: Apply vmap AST transforms and register batched function variants
     let vmap_results = compiler.apply_vmap_transforms(ast)?;
     compiler.register_batched_functions(&vmap_results);
-    compiler.compile_datatype_defs(&ast.stmts)?;
-    compiler.compile_kernels(&ast.stmts)?;
+    compiler.compile_datatype_defs(stmts)?;
+    compiler.compile_kernels(stmts)?;
     // B.2.1 Task 5.5: pre-populate adapter_sites + bus.wrga_plan from the
     // user-facing @adapter decorators BEFORE model methods (e.g. `forward`)
     // are compiled. Without this, the Task 3 LoRA AST rewrite never fires
     // because adapter_sites is empty at that point (train-block WRGA
     // invocation happens later, inside compile_main).
-    crate::wrga_prescan::prescan_adapter_sites_from_decorators(&mut compiler)?;
-    // B.3.2 Option 3 phase 3e: re-apply the adapter rewrite to
-    // `model_method_bodies` (the source-AD-walked copy) so the fused FFI
-    // call is visible in the code path source-AD traverses during train
-    // blocks. Mirrors the rewrite inside `compile_user_functions`.
-    crate::wrga_prescan::rewrite_model_method_bodies_with_adapter_sites(&mut compiler);
-    compiler.compile_flash_attention_kernels(&ast.stmts)?;
-    compiler.compile_user_functions(&ast.stmts)?;
+    #[cfg(feature = "experimental-wrga")]
+    {
+        crate::wrga_prescan::prescan_adapter_sites_from_decorators(&mut compiler)?;
+        crate::wrga_prescan::rewrite_model_method_bodies_with_adapter_sites(&mut compiler);
+    }
+    compiler.compile_flash_attention_kernels(stmts)?;
+    compiler.compile_user_functions(stmts)?;
     // M39c: Compile batched function bodies (after user functions, before main)
     compiler.compile_batched_functions(&vmap_results)?;
     // M36: Memory planner — compile-time slab allocation for GPU tensors.
     // Run BEFORE compile_main so the slab plan is available during codegen.
-    {
-        use crate::memory_planner::*;
-        let allocs = analyze_ast_liveness(&ast.stmts, type_map, interner);
-        if !allocs.is_empty() {
-            let plannable: Vec<_> = allocs
-                .iter()
-                .filter(|a| a.is_plannable())
-                .cloned()
-                .collect();
-            if !plannable.is_empty() {
-                // Item 2 step 2: the whole-program memory plan runs BETWEEN the
-                // two compile phases, so without this scope MemoryPlanner is
-                // recorded unattributed here (and TrainBlock via the arena).
-                let _phase = crate::pass_trace::enter_phase(
-                    crate::pass_registry::CompilePhase::Lowering,
-                );
-                let graph = InterferenceGraph::build(&plannable);
-                // Milestone C: SCHEDULED. The scope install above must stay
-                // BEFORE this call — schedule() reads the ambient phase.
-                // tape=None: this driver walks AST liveness; no WengertList
-                // exists on this path and the plan's keys are statement
-                // indices and names. The closure captures only locals, and
-                // the vram-budget refusal below stays OUTSIDE the body so a
-                // budget error is never misattributed as a scheduler refusal.
-                //
-                // Pass the FULL (unfiltered) `allocs`, not `plannable`: plan_slab
-                // filters internally and records everything it declines in
-                // `SlabPlan::unplanned`, which `prove_no_heap` relies on to catch
-                // dynamic-sized tensors that still heap-allocate at runtime. Pre-
-                // filtering here would silently hide them from that proof.
-                let sched = compiler.passes.scheduler();
-                let plan = sched
-                    .schedule("MemoryPlanner", None, || plan_slab(&allocs, &graph))
-                    .map_err(crate::error::CodegenError::new)?
-                    .finish(&compiler.bus)
-                    .map_err(crate::error::CodegenError::new)?;
+    plan_program_memory_slab(&mut compiler, ast, stmts, type_map, interner, options)?;
 
-                if options.memory.report || plan.total_bytes > 0 {
-                    let report = format_memory_report(&allocs, &plan);
-                    nsl_log::nsl_log!(INFO, "nsl", "[nsl] {}", report);
-                }
-
-                if let Some(budget) = options.memory.vram_budget
-                    && let Some(err_msg) = check_vram_budget(&plan, budget)
-                {
-                    return Err(crate::error::CodegenError::new(err_msg));
-                }
-
-                // Build name → offset map for codegen
-                for alloc in &plannable {
-                    if let Some(&(_slot_id, offset)) = plan.assignments.get(&alloc.id) {
-                        compiler
-                            .memory
-                            .slab_name_offsets
-                            .insert(alloc.name.clone(), offset);
-                    }
-                }
-                compiler.memory.slab_plan = Some(plan);
-            }
-        } else if options.memory.report {
-            nsl_log::nsl_log!(INFO, "nsl", "[nsl] Memory plan: no static-shape tensor allocations found");
-        }
-    }
-
-    compiler.compile_main(&ast.stmts)?;
+    compiler.compile_main(stmts)?;
     compiler.compile_pending_lambdas()?;
 
     // Milestone A (path-divergence fix): the fusion report was printed ONLY
@@ -653,7 +631,7 @@ fn compile_standalone_best_effort_plan(
     dump_ir: bool,
     options: &crate::CompileOptions,
 ) -> (Result<Vec<u8>, CodegenError>, Option<crate::wrga::WrgaPlan>) {
-    let mut compiler = match Compiler::new(interner, type_map, options) {
+    let mut compiler = match Compiler::new(&ast.arena, interner, type_map, options) {
         Ok(c) => c,
         Err(e) => return (Err(e), None),
     };
@@ -673,25 +651,27 @@ fn compile_standalone_best_effort_plan(
 
     let pre_finalize = (|| -> Result<(), CodegenError> {
         compiler.intern_string("")?;
-        compiler.collect_strings(&ast.stmts)?;
-        compiler.collect_enums(&ast.stmts)?;
-        compiler.collect_module_consts(&ast.stmts)?;
-        compiler.collect_structs(&ast.stmts)?;
-        compiler.collect_models(&ast.stmts)?;
+        let stmts = ast.stmts();
+        compiler.collect_strings(stmts)?;
+        compiler.collect_enums(stmts)?;
+        compiler.collect_module_consts(stmts)?;
+        compiler.collect_structs(stmts)?;
+        compiler.collect_models(stmts)?;
         compiler.declare_runtime_functions()?;
-        compiler.declare_user_functions(&ast.stmts)?;
+        compiler.declare_user_functions(stmts)?;
         let vmap_results = compiler.apply_vmap_transforms(ast)?;
         compiler.register_batched_functions(&vmap_results);
-        compiler.compile_datatype_defs(&ast.stmts)?;
-        compiler.compile_kernels(&ast.stmts)?;
-        crate::wrga_prescan::prescan_adapter_sites_from_decorators(&mut compiler)?;
-        // B.3.2 Option 3 phase 3e: re-apply rewrite to model_method_bodies
-        // so source-AD's inline expansion sees the fused FFI call.
-        crate::wrga_prescan::rewrite_model_method_bodies_with_adapter_sites(&mut compiler);
-        compiler.compile_flash_attention_kernels(&ast.stmts)?;
-        compiler.compile_user_functions(&ast.stmts)?;
+        compiler.compile_datatype_defs(stmts)?;
+        compiler.compile_kernels(stmts)?;
+        #[cfg(feature = "experimental-wrga")]
+        {
+            crate::wrga_prescan::prescan_adapter_sites_from_decorators(&mut compiler)?;
+            crate::wrga_prescan::rewrite_model_method_bodies_with_adapter_sites(&mut compiler);
+        }
+        compiler.compile_flash_attention_kernels(stmts)?;
+        compiler.compile_user_functions(stmts)?;
         compiler.compile_batched_functions(&vmap_results)?;
-        compiler.compile_standalone_main(&ast.stmts)?;
+        compiler.compile_standalone_main(stmts)?;
         compiler.compile_pending_lambdas()?;
         // M62: Emit C-ABI wrapper bodies for @export functions before finalize.
         compiler.emit_export_wrappers()?;
@@ -715,24 +695,25 @@ pub fn compile_test(
     dump_ir: bool,
     options: &crate::CompileOptions,
 ) -> Result<(Vec<u8>, Vec<String>), CodegenError> {
-    let mut compiler = Compiler::new(interner, type_map, options)?;
+    let mut compiler = Compiler::new(&ast.arena, interner, type_map, options)?;
     install_per_compile_program_facts(&mut compiler, ast, interner)?;
     compiler.dump_ir = dump_ir;
     compiler.intern_string("")?;
-    compiler.collect_strings(&ast.stmts)?;
-    compiler.collect_enums(&ast.stmts)?;
-    compiler.collect_module_consts(&ast.stmts)?;
-    compiler.collect_structs(&ast.stmts)?;
-    compiler.collect_models(&ast.stmts)?;
+    let stmts = ast.stmts();
+    compiler.collect_strings(stmts)?;
+    compiler.collect_enums(stmts)?;
+    compiler.collect_module_consts(stmts)?;
+    compiler.collect_structs(stmts)?;
+    compiler.collect_models(stmts)?;
     compiler.declare_runtime_functions()?;
-    compiler.declare_user_functions(&ast.stmts)?;
+    compiler.declare_user_functions(stmts)?;
     // M39b: Apply vmap AST transforms and register batched function variants
     let vmap_results = compiler.apply_vmap_transforms(ast)?;
     compiler.register_batched_functions(&vmap_results);
-    compiler.compile_datatype_defs(&ast.stmts)?;
-    compiler.compile_kernels(&ast.stmts)?;
-    compiler.compile_flash_attention_kernels(&ast.stmts)?;
-    compiler.compile_user_functions(&ast.stmts)?;
+    compiler.compile_datatype_defs(stmts)?;
+    compiler.compile_kernels(stmts)?;
+    compiler.compile_flash_attention_kernels(stmts)?;
+    compiler.compile_user_functions(stmts)?;
     // M39c: Compile batched function bodies
     compiler.compile_batched_functions(&vmap_results)?;
     compiler.compile_pending_lambdas()?;
@@ -906,7 +887,7 @@ pub fn compile_module_with_imports_best_effort_plans(
     Option<crate::wrga::WrgaPlan>,
     Option<crate::cfie::CfiePlan>,
 ) {
-    let mut compiler = match Compiler::new(interner, type_map, options) {
+    let mut compiler = match Compiler::new(&ast.arena, interner, type_map, options) {
         Ok(c) => c,
         Err(e) => return (Err(e), None, None),
     };
@@ -924,6 +905,23 @@ pub fn compile_module_with_imports_best_effort_plans(
         compiler.models.imported_model_names.insert(name);
     }
     for (model, methods) in imported_model_method_bodies {
+        if let Some(arc) = options
+            .imported_model
+            .functions
+            .model_arenas
+            .get(&model)
+            .cloned()
+            .or_else(|| {
+                options
+                    .imported_model
+                    .functions
+                    .model_modules
+                    .get(&model)
+                    .and_then(|m| options.imported_model.functions.module_arenas.get(m).cloned())
+            })
+        {
+            compiler.models.model_arenas.entry(model.clone()).or_insert(arc);
+        }
         compiler
             .models
             .model_method_bodies
@@ -943,27 +941,29 @@ pub fn compile_module_with_imports_best_effort_plans(
     // `bus.wrga_plan` even on an error path before consuming the compiler.
     let pre_finalize = (|| -> Result<(), CodegenError> {
         compiler.intern_string("")?;
-        compiler.collect_strings(&ast.stmts)?;
-        compiler.collect_enums(&ast.stmts)?;
-        compiler.collect_module_consts(&ast.stmts)?;
-        compiler.collect_structs(&ast.stmts)?;
-        compiler.collect_models(&ast.stmts)?;
+        let stmts = ast.stmts();
+        compiler.collect_strings(stmts)?;
+        compiler.collect_enums(stmts)?;
+        compiler.collect_module_consts(stmts)?;
+        compiler.collect_structs(stmts)?;
+        compiler.collect_models(stmts)?;
         compiler.declare_runtime_functions()?;
         compiler.declare_imported_functions(imported_fns)?;
-        compiler.declare_user_functions_with_linkage(&ast.stmts, Linkage::Export)?;
+        compiler.declare_user_functions_with_linkage(stmts, Linkage::Export)?;
         let vmap_results = compiler.apply_vmap_transforms(ast)?;
         compiler.register_batched_functions(&vmap_results);
-        compiler.compile_datatype_defs(&ast.stmts)?;
-        compiler.compile_kernels(&ast.stmts)?;
-        crate::wrga_prescan::prescan_adapter_sites_from_decorators(&mut compiler)?;
-        // B.3.2 Option 3 phase 3e: re-apply rewrite to model_method_bodies
-        // so source-AD's inline expansion sees the fused FFI call.
-        crate::wrga_prescan::rewrite_model_method_bodies_with_adapter_sites(&mut compiler);
-        compiler.compile_flash_attention_kernels(&ast.stmts)?;
+        compiler.compile_datatype_defs(stmts)?;
+        compiler.compile_kernels(stmts)?;
+        #[cfg(feature = "experimental-wrga")]
+        {
+            crate::wrga_prescan::prescan_adapter_sites_from_decorators(&mut compiler)?;
+            crate::wrga_prescan::rewrite_model_method_bodies_with_adapter_sites(&mut compiler);
+        }
+        compiler.compile_flash_attention_kernels(stmts)?;
         // Library modules only: a step copied into the program itself is
         // compiled as written.
-        compiler.native_step = compiler.native_step_kernel(&ast.stmts);
-        compiler.compile_user_functions(&ast.stmts)?;
+        compiler.native_step = compiler.native_step_kernel(stmts);
+        compiler.compile_user_functions(stmts)?;
         compiler.compile_batched_functions(&vmap_results)?;
         compiler.compile_pending_lambdas()?;
         // M62: Emit C-ABI wrapper bodies for @export functions before finalize.
@@ -976,7 +976,7 @@ pub fn compile_module_with_imports_best_effort_plans(
     if pre_finalize.is_ok() {
         write_manifest_if_needed(&mut compiler, options);
         if let Some(slot) = &options.imported_model.facts_out {
-            let proved = compiler.ownership_facts(&ast.stmts);
+            let proved = compiler.ownership_facts(ast.stmts());
             slot.lock().unwrap_or_else(|e| e.into_inner()).merge(proved);
         }
     }
@@ -1050,7 +1050,46 @@ pub fn compile_entry_returning_plan(
         dump_ir,
         options,
         None,
+        false,
+        None,
     )
+}
+
+/// Multi-file counterpart to [`compile_test`] for `@test` files with imports or train blocks.
+#[allow(clippy::too_many_arguments)]
+pub fn compile_test_with_imports(
+    ast: &nsl_ast::Module,
+    interner: &Interner,
+    type_map: &TypeMap,
+    imported_fns: &[(String, String, Signature)],
+    imported_struct_layouts: HashMap<String, crate::context::StructLayout>,
+    imported_model_names: HashSet<String>,
+    imported_enum_variants: HashMap<String, i64>,
+    imported_enum_defs: HashMap<String, Vec<(String, i64)>>,
+    imported_model_method_bodies: HashMap<String, HashMap<String, nsl_ast::decl::FnDef>>,
+    imported_model_field_types: HashMap<String, HashMap<String, String>>,
+    dump_ir: bool,
+    options: &crate::CompileOptions,
+) -> Result<(Vec<u8>, Vec<String>), CodegenError> {
+    let mut test_fns = Vec::new();
+    let (bytes, _) = compile_entry_impl(
+        ast,
+        interner,
+        type_map,
+        imported_fns,
+        imported_struct_layouts,
+        imported_model_names,
+        imported_enum_variants,
+        imported_enum_defs,
+        imported_model_method_bodies,
+        imported_model_field_types,
+        dump_ir,
+        options,
+        None,
+        true,
+        Some(&mut test_fns),
+    )?;
+    Ok((bytes, test_fns))
 }
 
 /// [`compile_entry_returning_plan`] with every function's final CLIF — what
@@ -1093,6 +1132,8 @@ pub fn compile_entry_capturing_ir(
         false,
         options,
         Some(slot.clone()),
+        false,
+        None,
     );
     let dumps = std::mem::take(&mut *slot.borrow_mut());
     (dumps, result)
@@ -1113,8 +1154,10 @@ fn compile_entry_impl(
     dump_ir: bool,
     options: &crate::CompileOptions,
     ir_capture: Option<crate::ir_capture::IrCaptureSlot>,
+    test_mode: bool,
+    test_fns_out: Option<&mut Vec<String>>,
 ) -> Result<(Vec<u8>, Option<crate::wrga::WrgaPlan>), CodegenError> {
-    let mut compiler = Compiler::new(interner, type_map, options)?;
+    let mut compiler = Compiler::new(&ast.arena, interner, type_map, options)?;
     install_per_compile_program_facts(&mut compiler, ast, interner)?;
     compiler.dump_ir = dump_ir;
     compiler.ir_capture = ir_capture;
@@ -1171,17 +1214,36 @@ fn compile_entry_impl(
     }
 
     compiler.intern_string("")?;
-    compiler.collect_strings(&ast.stmts)?;
-    compiler.collect_enums(&ast.stmts)?;
-    compiler.collect_module_consts(&ast.stmts)?;
-    compiler.collect_structs(&ast.stmts)?;
-    compiler.collect_models(&ast.stmts)?;
+    let stmts = ast.stmts();
+    compiler.collect_strings(stmts)?;
+    compiler.collect_enums(stmts)?;
+    compiler.collect_module_consts(stmts)?;
+    compiler.collect_structs(stmts)?;
+    compiler.collect_models(stmts)?;
 
     // Merge imported model method bodies and field types from dependency modules.
     // This enables source AD to inline method calls on imported model types
     // (e.g., RMSNorm.forward, GroupedQueryAttention.forward from stdlib).
     // Local models (from collect_models above) take precedence over imports.
     for (model_name, methods) in imported_model_method_bodies {
+        if !compiler.models.model_method_bodies.contains_key(&model_name)
+            && let Some(arc) = options
+                .imported_model
+                .functions
+                .model_arenas
+                .get(&model_name)
+                .cloned()
+                .or_else(|| {
+                    options
+                        .imported_model
+                        .functions
+                        .model_modules
+                        .get(&model_name)
+                        .and_then(|m| options.imported_model.functions.module_arenas.get(m).cloned())
+                })
+        {
+            compiler.models.model_arenas.insert(model_name.clone(), arc);
+        }
         compiler
             .models
             .model_method_bodies
@@ -1250,32 +1312,47 @@ fn compile_entry_impl(
     // decorator first (source config is authoritative), then the two
     // CPDT MoE passes that read `compiler.cpdt_mode` — also absent here,
     // which made `--cpdt` + `@moe` silently prune-free on multi-file builds.
-    let cpdt_decor_outcome = crate::cpdt_decorator::apply_cpdt_decorator_from_ast(
-        ast, interner, &mut compiler,
-    );
-    crate::cpdt_decorator::report_outcome(&cpdt_decor_outcome);
-    let moe_pruned = crate::cpdt_expert_prune::run_moe_prune_pass(&mut compiler);
-    let moe_raised = crate::cpdt_moe_capacity::run_moe_capacity_pass(&mut compiler);
-    crate::cpdt_moe_capacity::record_moe_disposition(&compiler, moe_pruned + moe_raised);
+    #[cfg(feature = "experimental-cpdt")]
+    {
+        let cpdt_decor_outcome = crate::cpdt_decorator::apply_cpdt_decorator_from_ast(
+            ast, interner, &mut compiler,
+        );
+        crate::cpdt_decorator::report_outcome(&cpdt_decor_outcome);
+        let moe_pruned = crate::cpdt_expert_prune::run_moe_prune_pass(&mut compiler);
+        let moe_raised = crate::cpdt_moe_capacity::run_moe_capacity_pass(&mut compiler);
+        crate::cpdt_moe_capacity::record_moe_disposition(&compiler, moe_pruned + moe_raised);
+    }
     compiler.declare_runtime_functions()?;
     compiler.declare_imported_functions(imported_fns)?;
     // Local: nothing imports the entry module, and an exported `write` or
     // `malloc` of the program's own would replace the C library's.
-    compiler.declare_user_functions(&ast.stmts)?;
+    compiler.declare_user_functions(stmts)?;
     // M39b: Apply vmap AST transforms and register batched function variants
     let vmap_results = compiler.apply_vmap_transforms(ast)?;
     compiler.register_batched_functions(&vmap_results);
-    compiler.compile_datatype_defs(&ast.stmts)?;
-    compiler.compile_kernels(&ast.stmts)?;
-    crate::wrga_prescan::prescan_adapter_sites_from_decorators(&mut compiler)?;
-    // B.3.2 Option 3 phase 3e: re-apply rewrite to model_method_bodies
-    // so source-AD's inline expansion sees the fused FFI call.
-    crate::wrga_prescan::rewrite_model_method_bodies_with_adapter_sites(&mut compiler);
-    compiler.compile_flash_attention_kernels(&ast.stmts)?;
-    compiler.compile_user_functions(&ast.stmts)?;
+    compiler.compile_datatype_defs(stmts)?;
+    compiler.compile_kernels(stmts)?;
+    #[cfg(feature = "experimental-wrga")]
+    {
+        crate::wrga_prescan::prescan_adapter_sites_from_decorators(&mut compiler)?;
+        crate::wrga_prescan::rewrite_model_method_bodies_with_adapter_sites(&mut compiler);
+    }
+    compiler.compile_flash_attention_kernels(stmts)?;
+    compiler.compile_user_functions(stmts)?;
     // M39c: Compile batched function bodies
     compiler.compile_batched_functions(&vmap_results)?;
-    compiler.compile_main(&ast.stmts)?;
+    if test_mode {
+        let test_fns = compiler.registry.test_fns.clone();
+        if test_fns.is_empty() {
+            return Err(CodegenError::new("no @test functions found".to_string()));
+        }
+        if let Some(out) = test_fns_out {
+            *out = test_fns;
+        }
+        compiler.compile_test_main()?;
+    } else {
+        compiler.compile_main(stmts)?;
+    }
     compiler.compile_pending_lambdas()?;
     // M31: Print fusion report if enabled
     if compiler.fusion.report_enabled {

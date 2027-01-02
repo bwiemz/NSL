@@ -86,7 +86,7 @@ pub struct ProfileReport {
     pub fusion: Option<FusionPlan>,
     pub memory_timeline: Option<Vec<MemoryTimelineEntry>>,
     /// `Some(true)` when the timeline was synthesized from a fixed-lifetime
-    /// heuristic rather than a real activation-liveness (WengertList) plan.
+    /// heuristic rather than a real activation-liveness (WengertTape) plan.
     /// Consumers must not treat the peak as a real memory bound when set.
     #[serde(default)]
     pub memory_timeline_approximate: Option<bool>,

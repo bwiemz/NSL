@@ -30,10 +30,15 @@ use std::collections::{HashMap, HashSet};
 
 use cranelift_codegen::ir::{types as cl_types, InstBuilder, Value};
 use cranelift_frontend::{FunctionBuilder, Variable};
-use nsl_ast::expr::{Expr, ExprKind, SubscriptKind};
-use nsl_ast::pattern::{Pattern, PatternKind};
-use nsl_ast::stmt::{Block, Stmt, StmtKind};
-use nsl_ast::types::{TypeExpr, TypeExprKind};
+use nsl_ast::arena::AstArena;
+use nsl_ast::expr::{ExprKind, SubscriptKind};
+use nsl_ast::ExprId;
+use nsl_ast::pattern::PatternKind;
+use nsl_ast::PatternId;
+use nsl_ast::stmt::{Block, StmtKind};
+use nsl_ast::StmtId;
+use nsl_ast::types::TypeExprKind;
+use nsl_ast::TypeExprId;
 use nsl_ast::visitor::{walk_stmt, Visitor};
 use nsl_ast::{NodeId, Symbol};
 use nsl_semantic::types::{DType, Device, Shape, Type};
@@ -77,28 +82,29 @@ fn settled_tuple(ty: &Type) -> bool {
 }
 
 /// Whether a function declared to return `declared` returns a tuple.
-pub(crate) fn declares_tuple(declared: Option<&TypeExpr>) -> bool {
-    declared.is_some_and(|ty| match &ty.kind {
+pub(crate) fn declares_tuple(arena: &AstArena, declared: Option<TypeExprId>) -> bool {
+    declared.is_some_and(|ty| match *arena.type_kind(ty) {
         TypeExprKind::Tuple(_) => true,
-        TypeExprKind::Borrow(inner) => declares_tuple(Some(inner)),
+        TypeExprKind::Borrow(inner) => declares_tuple(arena, Some(inner)),
         _ => false,
     })
 }
 
 /// The expression inside any parentheses.
-pub(crate) fn unparen(expr: &Expr) -> &Expr {
-    match &expr.kind {
-        ExprKind::Paren(inner) => unparen(inner),
-        _ => expr,
+pub(crate) fn unparen(arena: &AstArena, mut expr: ExprId) -> ExprId {
+    while let ExprKind::Paren(inner) = *arena.expr_kind(expr) {
+        expr = inner;
     }
+    expr
 }
 
 /// Whether `expr` names a value that lives somewhere else: a variable, a
 /// field or an element.
-pub(crate) fn is_place(expr: &Expr) -> bool {
-    match &unparen(expr).kind {
+pub(crate) fn is_place(arena: &AstArena, expr: ExprId) -> bool {
+    let u = unparen(arena, expr);
+    match *arena.expr_kind(u) {
         ExprKind::Ident(_) | ExprKind::MemberAccess { .. } => true,
-        ExprKind::Subscript { index, .. } => matches!(**index, SubscriptKind::Index(_)),
+        ExprKind::Subscript { index, .. } => matches!(arena.subscript(index), SubscriptKind::Index(_)),
         _ => false,
     }
 }
@@ -107,21 +113,33 @@ pub(crate) fn is_place(expr: &Expr) -> bool {
 /// node and its type. A `*rest` name comes with the type of what it takes.
 pub(crate) fn pattern_leaves(
     compiler: &Compiler<'_>,
-    patterns: &[Pattern],
+    patterns: &[PatternId],
     ty: Option<&Type>,
     out: &mut Vec<(Symbol, NodeId, Option<Type>)>,
 ) {
-    let rest = patterns.iter().position(|p| matches!(p.kind, PatternKind::Rest(_)));
-    for (i, pattern) in patterns.iter().enumerate() {
+    pattern_leaves_in(&compiler.arena, compiler, patterns, ty, out);
+}
+
+pub(crate) fn pattern_leaves_in(
+    arena: &AstArena,
+    compiler: &Compiler<'_>,
+    patterns: &[PatternId],
+    ty: Option<&Type>,
+    out: &mut Vec<(Symbol, NodeId, Option<Type>)>,
+) {
+    let rest = patterns
+        .iter()
+        .position(|&p| matches!(arena.pattern_kind(p), PatternKind::Rest(_)));
+    for (i, &pattern) in patterns.iter().enumerate() {
         let item = compiler.destructure_element_type(ty, i, rest, patterns.len());
-        match &pattern.kind {
-            PatternKind::Ident(sym) => out.push((*sym, pattern.id, item)),
+        match *arena.pattern_kind(pattern) {
+            PatternKind::Ident(sym) => out.push((sym, arena.pattern_id(pattern), item)),
             PatternKind::Tuple(nested) | PatternKind::List(nested) => {
-                pattern_leaves(compiler, nested, item.as_ref(), out);
+                pattern_leaves_in(arena, compiler, arena.patterns(nested), item.as_ref(), out);
             }
             PatternKind::Rest(Some(sym)) => {
                 let part = compiler.destructure_rest_type(ty, i, patterns.len());
-                out.push((*sym, pattern.id, part));
+                out.push((sym, arena.pattern_id(pattern), part));
             }
             _ => {}
         }
@@ -135,64 +153,69 @@ struct Sites<'a, 'c> {
 }
 
 impl Visitor for Sites<'_, '_> {
-    fn visit_stmt(&mut self, stmt: &Stmt) {
-        match &stmt.kind {
+    fn visit_stmt(&mut self, arena: &AstArena, stmt: StmtId) {
+        match *arena.stmt_kind(stmt) {
             // Compiled as a function of its own.
             StmtKind::FnDef(_) => return,
-            StmtKind::VarDecl { pattern, value: Some(value), .. } => match &pattern.kind {
-                PatternKind::Ident(_) => {
-                    let declared = match self.compiler.node_type(pattern.id) {
-                        Type::Unknown | Type::Error => self.compiler.node_type(value.id),
-                        ty => ty,
-                    };
-                    if settled_tuple(declared) || self.compiler.holds_only_loans(value) {
-                        self.found.push(pattern.id);
+            StmtKind::VarDecl { pattern, value: Some(value), .. } => {
+                match *arena.pattern_kind(pattern) {
+                    PatternKind::Ident(_) => {
+                        let pid = arena.pattern_id(pattern);
+                        let declared = match self.compiler.node_type(pid) {
+                            Type::Unknown | Type::Error => {
+                                self.compiler.node_type(arena.expr_id(value))
+                            }
+                            ty => ty,
+                        };
+                        if settled_tuple(declared) || self.compiler.holds_only_loans(value) {
+                            self.found.push(pid);
+                        }
                     }
+                    PatternKind::Tuple(patterns) | PatternKind::List(patterns) => {
+                        let mut leaves = Vec::new();
+                        let ty = self.compiler.node_type(arena.expr_id(value));
+                        pattern_leaves_in(
+                            arena,
+                            self.compiler,
+                            arena.patterns(patterns),
+                            Some(ty),
+                            &mut leaves,
+                        );
+                        self.found.extend(
+                            leaves
+                                .into_iter()
+                                .filter(|(.., ty)| ty.as_ref().is_some_and(settled_tuple))
+                                .map(|(_, id, _)| id),
+                        );
+                    }
+                    _ => {}
                 }
-                PatternKind::Tuple(patterns) | PatternKind::List(patterns) => {
-                    let mut leaves = Vec::new();
-                    let ty = self.compiler.node_type(value.id);
-                    pattern_leaves(self.compiler, patterns, Some(ty), &mut leaves);
-                    self.found.extend(
-                        leaves
-                            .into_iter()
-                            .filter(|(.., ty)| ty.as_ref().is_some_and(settled_tuple))
-                            .map(|(_, id, _)| id),
-                    );
-                }
-                _ => {}
-            },
+            }
             StmtKind::Assign { target, value, .. }
-                if matches!(target.kind, ExprKind::Ident(_))
-                    && (settled_tuple(self.compiler.node_type(target.id))
+                if matches!(arena.expr_kind(target), ExprKind::Ident(_))
+                    && (settled_tuple(self.compiler.node_type(arena.expr_id(target)))
                         || self.compiler.holds_only_loans(value)) =>
             {
-                self.found.push(target.id);
+                self.found.push(arena.expr_id(target));
             }
             _ => {}
         }
-        walk_stmt(self, stmt);
+        walk_stmt(self, arena, stmt);
     }
 }
 
 impl Compiler<'_> {
-    /// Whether `expr` is a tuple literal, or an `if` choosing between such,
-    /// whose references are all ones it takes to what it is lent
-    /// ([`Self::takes_lent_value`]). Giving such a tuple up undoes those and
-    /// can free nothing else, so the name it is bound to does that whatever
-    /// the types say.
-    fn holds_only_loans(&self, expr: &Expr) -> bool {
+    fn holds_only_loans(&self, expr: ExprId) -> bool {
         self.loans_in(expr) == Some(true)
     }
 
-    /// `None` if `expr` may hold a reference of another sort, else whether it
-    /// takes any to what it is lent.
-    fn loans_in(&self, expr: &Expr) -> Option<bool> {
-        match &unparen(expr).kind {
+    fn loans_in(&self, expr: ExprId) -> Option<bool> {
+        let u = unparen(&self.arena, expr);
+        match *self.arena.expr_kind(u) {
             ExprKind::TupleLiteral(items) => {
                 let mut lends = false;
-                for item in items {
-                    let ty = self.node_type(item.id);
+                for &item in self.arena.exprs(items) {
+                    let ty = self.node_type(self.arena.expr_id(item));
                     if self.may_be_lent(item) {
                         lends = true;
                     } else if ty.is_tensor() || self.is_tuple(item) {
@@ -208,83 +231,74 @@ impl Compiler<'_> {
         }
     }
 
-    pub(crate) fn is_tuple(&self, expr: &Expr) -> bool {
-        matches!(self.node_type(expr.id).strip_borrow(), Type::Tuple(_))
+    pub(crate) fn is_tuple(&self, expr: ExprId) -> bool {
+        matches!(self.node_type(self.arena.expr_id(expr)).strip_borrow(), Type::Tuple(_))
     }
 
     /// `t[0]`, where `t` is a tuple and what it holds there a tensor.
-    pub(crate) fn reads_tuple_tensor(&self, expr: &Expr) -> bool {
-        let ExprKind::Subscript { object, index } = &expr.kind else {
+    pub(crate) fn reads_tuple_tensor(&self, arena: &AstArena, expr: ExprId) -> bool {
+        let ExprKind::Subscript { object, index } = *arena.expr_kind(expr) else {
             return false;
         };
-        self.is_tuple(object)
-            && matches!(**index, SubscriptKind::Index(_))
-            && self.node_type(expr.id).is_tensor()
+        matches!(self.node_type(arena.expr_id(object)).strip_borrow(), Type::Tuple(_))
+            && matches!(arena.subscript(index), SubscriptKind::Index(_))
+            && self.node_type(arena.expr_id(expr)).is_tensor()
     }
 
     /// The value of `expr` is only read: no reference is taken for it.
-    pub(crate) fn read_tuple(state: &mut FuncState, mut expr: &Expr) {
-        state.tuples.reads.insert(expr.id);
-        while let ExprKind::Paren(inner) = &expr.kind {
+    pub(crate) fn read_tuple(arena: &AstArena, state: &mut FuncState, mut expr: ExprId) {
+        state.tuples.reads.insert(arena.expr_id(expr));
+        while let ExprKind::Paren(inner) = *arena.expr_kind(expr) {
             expr = inner;
-            state.tuples.reads.insert(expr.id);
+            state.tuples.reads.insert(arena.expr_id(expr));
         }
     }
 
-    /// Whether calling `callee` runs a function of the program. Such a
-    /// function takes its own reference to whatever it keeps of its
-    /// arguments, and hands the caller one with the tuple it returns.
-    pub(crate) fn calls_program_function(&self, state: &FuncState, callee: &Expr) -> bool {
-        // A call through a function value, wherever it was found: a struct's
-        // field, say. (Noted once the call is compiled.)
-        if self.registry.indirect_callees.contains(&callee.id) {
+    pub(crate) fn calls_program_function(&self, state: &FuncState, callee: ExprId) -> bool {
+        if self.registry.indirect_callees.contains(&self.arena.expr_id(callee)) {
             return true;
         }
-        match &unparen(callee).kind {
+        let uc = unparen(&self.arena, callee);
+        match *self.arena.expr_kind(uc) {
             ExprKind::Ident(sym) => {
-                if state.variables.contains_key(sym) {
+                if state.variables.contains_key(&sym) {
                     return true;
                 }
-                let name = self.resolve_sym(*sym);
+                let name = self.resolve_sym(sym);
                 self.registry.functions.contains_key(name)
                     && !self.types.struct_layouts.contains_key(name)
             }
             ExprKind::MemberAccess { object, .. } => matches!(
-                self.node_type(object.id).strip_borrow(),
+                self.node_type(self.arena.expr_id(object)).strip_borrow(),
                 Type::Model { .. } | Type::Module { .. }
             ),
             _ => true,
         }
     }
 
-    /// Whether compiling `expr` hands the caller a reference to a tuple: only
-    /// where it is tuple-typed. A function takes one for a value it returns
-    /// that it knows to be a tuple. One of unknown type, such as a lambda
-    /// gives when it reads a list typed after it was made, comes back with
-    /// none, so whoever keeps it takes its own.
-    pub(crate) fn hands_tuple_reference(&self, expr: &Expr) -> bool {
+    pub(crate) fn hands_tuple_reference(&self, expr: ExprId) -> bool {
         self.is_tuple(expr)
     }
 
-    /// Run on every compiled expression.
     pub(crate) fn take_tuple_reference(
         &mut self,
         builder: &mut FunctionBuilder,
         state: &mut FuncState,
-        expr: &Expr,
+        expr: ExprId,
         value: Value,
     ) -> Result<(), CodegenError> {
-        if let Some(passed) = state.tuples.passed.get_mut(&expr.id) {
+        let eid = self.arena.expr_id(expr);
+        if let Some(passed) = state.tuples.passed.get_mut(&eid) {
             *passed = Some(value);
         }
-        // A literal, a slice or a concatenation is a tuple of its own, and an
-        // `if` or a block hands on what its arms gave it.
-        let takes = match &expr.kind {
+        let takes = match *self.arena.expr_kind(expr) {
             ExprKind::Ident(_) | ExprKind::MemberAccess { .. } => true,
-            ExprKind::Subscript { index, .. } => matches!(**index, SubscriptKind::Index(_)),
+            ExprKind::Subscript { index, .. } => {
+                matches!(self.arena.subscript(index), SubscriptKind::Index(_))
+            }
             ExprKind::Call { callee, .. } => !self.calls_program_function(state, callee),
             ExprKind::Pipe { right, .. } => {
-                let callee = match &right.kind {
+                let callee = match *self.arena.expr_kind(right) {
                     ExprKind::Call { callee, .. } => callee,
                     _ => right,
                 };
@@ -292,47 +306,45 @@ impl Compiler<'_> {
             }
             _ => false,
         };
-        if takes && self.is_tuple(expr) && !state.tuples.reads.contains(&expr.id) {
+        if takes && self.is_tuple(expr) && !state.tuples.reads.contains(&eid) {
             self.compile_call_by_name(builder, "nsl_tuple_retain", &[value])?;
         }
         Ok(())
     }
 
     /// Whether a function declared to return `declared` returns a tensor.
-    pub(crate) fn declares_tensor(&self, declared: Option<&TypeExpr>) -> bool {
-        declared.is_some_and(|ty| match &ty.kind {
+    pub(crate) fn declares_tensor(&self, arena: &AstArena, declared: Option<TypeExprId>) -> bool {
+        declared.is_some_and(|ty| match *arena.type_kind(ty) {
             TypeExprKind::Tensor { .. } => true,
-            TypeExprKind::Named(name) => self.resolve_sym(*name) == "Tensor",
+            TypeExprKind::Named(name) => self.resolve_sym(name) == "Tensor",
             _ => false,
         })
     }
 
-    /// The declared parameter types of the function or model method that a
-    /// call of `callee` runs, where that is known here.
-    fn parameters(&self, state: &FuncState, callee: &Expr) -> Option<&[Type]> {
-        let callee = unparen(callee);
-        let found = if let Type::Model { methods, .. } = self.node_type(callee.id).strip_borrow() {
-            // `m(x)` runs the model's `forward`.
+    fn parameters(&self, state: &FuncState, callee: ExprId) -> Option<&[Type]> {
+        let callee = unparen(&self.arena, callee);
+        let cid = self.arena.expr_id(callee);
+        let found = if let Type::Model { methods, .. } = self.node_type(cid).strip_borrow() {
             &methods.iter().find(|(m, _)| self.resolve_sym(*m) == "forward")?.1
         } else {
-            match &callee.kind {
+            match *self.arena.expr_kind(callee) {
                 ExprKind::Ident(sym) => {
-                    let name = self.resolve_sym(*sym);
-                    // A function value may be any function.
-                    if state.variables.contains_key(sym)
+                    let name = self.resolve_sym(sym);
+                    if state.variables.contains_key(&sym)
                         || !self.registry.functions.contains_key(name)
                         || self.types.struct_layouts.contains_key(name)
                     {
                         return None;
                     }
-                    self.node_type(callee.id)
+                    self.node_type(cid)
                 }
                 ExprKind::MemberAccess { object, member } => {
-                    let Type::Model { methods, .. } = self.node_type(object.id).strip_borrow()
+                    let Type::Model { methods, .. } =
+                        self.node_type(self.arena.expr_id(object)).strip_borrow()
                     else {
                         return None;
                     };
-                    &methods.iter().find(|(m, _)| m == member)?.1
+                    &methods.iter().find(|(m, _)| *m == member)?.1
                 }
                 _ => return None,
             }
@@ -343,37 +355,30 @@ impl Compiler<'_> {
         }
     }
 
-    /// Whether `expr` may hand back a tensor its callee was only lent. A
-    /// function that does not know what a parameter holds may return it
-    /// without taking a reference (the `return` lowering goes by the type), so
-    /// a tuple must not take such a result for a reference of its own.
-    pub(crate) fn may_return_a_loan(&self, state: &FuncState, expr: &Expr) -> bool {
-        match &unparen(expr).kind {
+    pub(crate) fn may_return_a_loan(&self, state: &FuncState, expr: ExprId) -> bool {
+        let u = unparen(&self.arena, expr);
+        match *self.arena.expr_kind(u) {
             ExprKind::Call { callee, .. } => {
                 let model = |ty: &Type| match ty.strip_borrow() {
                     Type::Model { name, .. } => Some(self.resolve_sym(*name).to_string()),
                     _ => None,
                 };
-                // The function or method the call runs, if it is one of the
-                // program's.
-                let function = if let Some(name) = model(self.node_type(callee.id)) {
+                let function = if let Some(name) = model(self.node_type(self.arena.expr_id(callee))) {
                     crate::escape::method_key(&name, "forward")
                 } else {
-                    match &unparen(callee).kind {
-                        // A call written `(f)(x)` of a variable calls what it
-                        // holds. A bare `f(x)` runs the function, whatever an
-                        // earlier block bound to that name.
+                    let uc = unparen(&self.arena, callee);
+                    match *self.arena.expr_kind(uc) {
                         ExprKind::Ident(sym)
-                            if Self::called_variable(state, callee).is_none()
-                                && self.registry.functions.contains_key(self.resolve_sym(*sym)) =>
+                            if Self::called_variable(&self.arena, state, callee).is_none()
+                                && self.registry.functions.contains_key(self.resolve_sym(sym)) =>
                         {
-                            self.resolve_sym(*sym).to_string()
+                            self.resolve_sym(sym).to_string()
                         }
                         ExprKind::MemberAccess { object, member } => {
-                            let Some(name) = model(self.node_type(object.id)) else {
+                            let Some(name) = model(self.node_type(self.arena.expr_id(object))) else {
                                 return false;
                             };
-                            crate::escape::method_key(&name, self.resolve_sym(*member))
+                            crate::escape::method_key(&name, self.resolve_sym(member))
                         }
                         _ => return false,
                     }
@@ -391,41 +396,39 @@ impl Compiler<'_> {
         }
     }
 
-    /// Before a call: a tuple given to `print`, `len`, `str`, or to a parameter
-    /// declared to be that tuple, is kept there only with a reference taken
-    /// there. One that lives somewhere else is then only read, and one made for
-    /// the call is released after it, by [`Self::release_passed_tuples`]. Any
-    /// other parameter may keep it with no reference of its own, so the one
-    /// taken here stays.
-    pub(crate) fn pass_tuples<'e>(
+    pub(crate) fn pass_tuples(
         &self,
         state: &mut FuncState,
-        callee: &Expr,
-        args: impl Iterator<Item = &'e Expr>,
+        callee: ExprId,
+        args: impl Iterator<Item = ExprId>,
     ) -> Vec<NodeId> {
-        let reads = matches!(&callee.kind, ExprKind::Ident(sym)
-            if matches!(self.resolve_sym(*sym), "print" | "len" | "str")
-                && !state.variables.contains_key(sym)
-                && !self.registry.functions.contains_key(self.resolve_sym(*sym)));
-        let args: Vec<&Expr> = args.collect();
-        let given: Vec<&Expr> = {
+        let reads = matches!(*self.arena.expr_kind(callee), ExprKind::Ident(sym)
+            if matches!(self.resolve_sym(sym), "print" | "len" | "str")
+                && !state.variables.contains_key(&sym)
+                && !self.registry.functions.contains_key(self.resolve_sym(sym)));
+        let args: Vec<ExprId> = args.collect();
+        let given: Vec<ExprId> = {
             let params = self.parameters(state, callee);
             let takes = |i: usize| {
                 reads || params.and_then(|p| p.get(i)).is_some_and(settled_tuple)
             };
             args.iter()
+                .copied()
                 .enumerate()
-                .filter(|(i, arg)| settled_tuple(self.node_type(arg.id)) && takes(*i))
-                .map(|(_, arg)| *arg)
+                .filter(|&(i, arg)| {
+                    settled_tuple(self.node_type(self.arena.expr_id(arg))) && takes(i)
+                })
+                .map(|(_, arg)| arg)
                 .collect()
         };
         let mut made = Vec::new();
         for arg in given {
-            if is_place(arg) {
-                Self::read_tuple(state, arg);
+            if is_place(&self.arena, arg) {
+                Self::read_tuple(&self.arena, state, arg);
             } else {
-                state.tuples.passed.insert(arg.id, None);
-                made.push(arg.id);
+                let id = self.arena.expr_id(arg);
+                state.tuples.passed.insert(id, None);
+                made.push(id);
             }
         }
         made
@@ -451,11 +454,11 @@ impl Compiler<'_> {
         &mut self,
         builder: &mut FunctionBuilder,
         state: &mut FuncState,
-        body: &[Stmt],
+        body: &[StmtId],
     ) {
         let mut sites = Sites { compiler: self, found: Vec::new() };
-        for stmt in body {
-            sites.visit_stmt(stmt);
+        for &stmt in body {
+            sites.visit_stmt(&self.arena, stmt);
         }
         for site in sites.found {
             let var = builder.declare_var(cl_types::I64);
@@ -466,8 +469,6 @@ impl Compiler<'_> {
         }
     }
 
-    /// The binding at `site` now holds the reference to `value`; give up the
-    /// one it took the last time.
     fn hold_tuple(
         &mut self,
         builder: &mut FunctionBuilder,
@@ -488,18 +489,18 @@ impl Compiler<'_> {
         &mut self,
         builder: &mut FunctionBuilder,
         state: &mut FuncState,
-        stmt: &Stmt,
+        stmt: StmtId,
     ) -> Result<(), CodegenError> {
-        let (site, sym, value) = match &stmt.kind {
+        let (site, sym, value) = match *self.arena.stmt_kind(stmt) {
             StmtKind::VarDecl { pattern, value: Some(value), .. }
-                if let PatternKind::Ident(sym) = pattern.kind =>
+                if let PatternKind::Ident(sym) = *self.arena.pattern_kind(pattern) =>
             {
-                (pattern.id, sym, value)
+                (self.arena.pattern_id(pattern), sym, value)
             }
             StmtKind::Assign { target, value, .. }
-                if let ExprKind::Ident(sym) = target.kind =>
+                if let ExprKind::Ident(sym) = *self.arena.expr_kind(target) =>
             {
-                (target.id, sym, value)
+                (self.arena.expr_id(target), sym, value)
             }
             _ => return Ok(()),
         };
@@ -537,10 +538,10 @@ impl Compiler<'_> {
         &mut self,
         builder: &mut FunctionBuilder,
         state: &mut FuncState,
-        item: &Expr,
+        item: ExprId,
         value: Value,
     ) -> Result<(), CodegenError> {
-        if self.node_type(item.id).is_tensor()
+        if self.node_type(self.arena.expr_id(item)).is_tensor()
             && builder.func.dfg.value_type(value) == cl_types::I64
             && self.may_return_a_loan(state, item)
         {
@@ -553,13 +554,12 @@ impl Compiler<'_> {
 
     /// Which of a literal's elements it holds a reference to: the tensors
     /// [`Self::hand_to_tuple`] took one for, and the tuples.
-    fn tuple_masks(&self, builder: &FunctionBuilder, items: &[(&Expr, Value)]) -> (i64, i64) {
+    fn tuple_masks(&self, builder: &FunctionBuilder, items: &[(ExprId, Value)]) -> (i64, i64) {
         let (mut tensors, mut tuples) = (0i64, 0i64);
-        for (i, (item, value)) in items.iter().enumerate().take(64) {
-            // A value of unknown type is released only if it is a tensor.
-            if (self.node_type(item.id).is_tensor()
-                && builder.func.dfg.value_type(*value) == cl_types::I64)
-                || self.takes_lent_value(builder, item, *value)
+        for (i, &(item, value)) in items.iter().enumerate().take(64) {
+            if (self.node_type(self.arena.expr_id(item)).is_tensor()
+                && builder.func.dfg.value_type(value) == cl_types::I64)
+                || self.takes_lent_value(builder, item, value)
             {
                 tensors |= 1 << i;
             } else if self.is_tuple(item) {
@@ -590,7 +590,7 @@ impl Compiler<'_> {
         &mut self,
         builder: &mut FunctionBuilder,
         tuple: Value,
-        items: &[(&Expr, Value)],
+        items: &[(ExprId, Value)],
     ) -> Result<(), CodegenError> {
         let (tensors, tuples) = self.tuple_masks(builder, items);
         self.emit_tuple_mark(builder, tuple, tensors, tuples)
@@ -602,7 +602,7 @@ impl Compiler<'_> {
         &mut self,
         builder: &mut FunctionBuilder,
         tuple: Value,
-        items: &[(&Expr, Value)],
+        items: &[(ExprId, Value)],
         lists: i64,
     ) -> Result<(), CodegenError> {
         let (tensors, tuples) = self.tuple_masks(builder, items);
@@ -615,17 +615,17 @@ impl Compiler<'_> {
         &mut self,
         builder: &mut FunctionBuilder,
         state: &mut FuncState,
-        patterns: &[Pattern],
-        value: &Expr,
+        patterns: &[PatternId],
+        value: ExprId,
     ) -> Result<Value, CodegenError> {
-        let ty = self.node_type(value.id).clone();
+        let ty = self.node_type(self.arena.expr_id(value)).clone();
         let literal = matches!(
-            unparen(value).kind,
+            self.arena.expr_kind(unparen(&self.arena, value)),
             ExprKind::TupleLiteral(_) | ExprKind::ListLiteral(_)
         );
-        let place = is_place(value);
+        let place = is_place(&self.arena, value);
         if place {
-            Self::read_tuple(state, value);
+            Self::read_tuple(&self.arena, state, value);
         }
         let tuple = if literal {
             self.compile_fresh_literal(builder, state, value)?
@@ -633,30 +633,24 @@ impl Compiler<'_> {
             self.compile_expr(builder, state, value)?
         };
         self.compile_destructure_patterns(builder, state, patterns, tuple, Some(&ty), true)?;
-        // A tuple made for this statement goes with it: the names have
-        // references of their own, unless some of them have an unknown type.
         if settled(&ty) && (literal || (!place && self.is_tuple(value))) {
             self.compile_call_by_name(builder, "nsl_tuple_release", &[tuple])?;
         }
         Ok(tuple)
     }
 
-    /// `let (x, y) = batch`: the inputs and targets of a data loader's batch,
-    /// the fields `x` and `y` of a `TensorLoader`'s and `input_ids` and
-    /// `labels` of a `DataLoader`'s, each read as `batch.x` is. Returns the
-    /// batch.
     pub(crate) fn compile_batch_unpack(
         &mut self,
         builder: &mut FunctionBuilder,
         state: &mut FuncState,
-        patterns: &[Pattern],
-        value: &Expr,
+        patterns: &[PatternId],
+        value: ExprId,
     ) -> Result<Value, CodegenError> {
         let names = match patterns {
-            [a, b]
+            &[a, b]
                 if [a, b]
                     .iter()
-                    .all(|p| matches!(p.kind, PatternKind::Ident(_) | PatternKind::Wildcard)) =>
+                    .all(|&p| matches!(self.arena.pattern_kind(p), PatternKind::Ident(_) | PatternKind::Wildcard)) =>
             {
                 [(a, ["x", "input_ids"]), (b, ["y", "labels"])]
             }
@@ -671,18 +665,18 @@ impl Compiler<'_> {
         let x = self.compile_string_literal(builder, "x")?;
         let tensors = self.compile_call_by_name(builder, "nsl_dict_contains", &[batch, x])?;
         for (pattern, [tensor_key, token_key]) in names {
-            let PatternKind::Ident(sym) = pattern.kind else {
+            let PatternKind::Ident(sym) = *self.arena.pattern_kind(pattern) else {
                 continue;
             };
             let tensor_key = self.compile_string_literal(builder, tensor_key)?;
             let token_key = self.compile_string_literal(builder, token_key)?;
             let key = builder.ins().select(tensors, tensor_key, token_key);
             let stored = self.compile_call_by_name(builder, "nsl_dict_get_str", &[batch, key])?;
-            // Traced, so that the gradient reaches the batch's tensor.
             let copy = self.compile_call_by_name(builder, "nsl_tensor_clone_traced", &[stored])?;
             state.cleanup.tensor_temporaries.push(copy);
             self.set_ownership(builder, state, copy, Ownership::Owned);
-            let ty = match self.node_type(pattern.id) {
+            let pid = self.arena.pattern_id(pattern);
+            let ty = match self.node_type(pid) {
                 ty if ty.is_tensor() => ty.clone(),
                 _ => Type::Tensor {
                     shape: Shape::unknown(),
@@ -690,25 +684,25 @@ impl Compiler<'_> {
                     device: Device::Unknown,
                 },
             };
-            self.bind_element(builder, state, sym, pattern.id, copy, Some(ty))?;
+            self.bind_element(builder, state, sym, pid, copy, Some(ty))?;
         }
         Ok(batch)
     }
 
-    /// A literal that is taken apart where it is written. It holds a reference
-    /// to every tensor in it, a list literal and anything nested included: it
-    /// is gone by the end of the statement.
     fn compile_fresh_literal(
         &mut self,
         builder: &mut FunctionBuilder,
         state: &mut FuncState,
-        value: &Expr,
+        value: ExprId,
     ) -> Result<Value, CodegenError> {
-        let value = unparen(value);
-        let (ExprKind::TupleLiteral(items) | ExprKind::ListLiteral(items)) = &value.kind else {
+        let value = unparen(&self.arena, value);
+        let (ExprKind::TupleLiteral(items) | ExprKind::ListLiteral(items)) =
+            *self.arena.expr_kind(value)
+        else {
             return self.compile_expr(builder, state, value);
         };
-        let item_tys = match self.node_type(value.id) {
+        let items = self.arena.exprs(items).to_vec();
+        let item_tys = match self.node_type(self.arena.expr_id(value)) {
             Type::Tuple(tys) if tys.len() == items.len() => tys.clone(),
             Type::List(ty) => vec![ty.as_ref().clone(); items.len()],
             _ => vec![Type::Unknown; items.len()],
@@ -716,13 +710,13 @@ impl Compiler<'_> {
         let tuple = self.compile_call_by_name(builder, "nsl_list_new", &[])?;
         let mut pushed = Vec::with_capacity(items.len());
         let mut lists = 0i64;
-        for (i, (item, ty)) in items.iter().zip(&item_tys).enumerate() {
-            let item = unparen(item);
+        for (i, (item, ty)) in items.into_iter().zip(&item_tys).enumerate() {
+            let item = unparen(&self.arena, item);
             let val = self.compile_fresh_literal(builder, state, item)?;
             let slot = self.element_slot(builder, val, ty);
             self.compile_call_by_name(builder, "nsl_list_push", &[tuple, slot])?;
             self.hand_to_tuple(builder, state, item, val)?;
-            if matches!(item.kind, ExprKind::ListLiteral(_)) && i < 64 {
+            if matches!(self.arena.expr_kind(item), ExprKind::ListLiteral(_)) && i < 64 {
                 lists |= 1 << i;
             }
             pushed.push((item, val));
@@ -881,27 +875,27 @@ impl Compiler<'_> {
         &mut self,
         builder: &mut FunctionBuilder,
         state: &mut FuncState,
-        pattern: &Pattern,
+        pattern: PatternId,
         val: Value,
     ) -> Result<(), CodegenError> {
-        match &pattern.kind {
-            PatternKind::Ident(sym) if self.owns_binding(state, pattern.id) => {
+        let pid = self.arena.pattern_id(pattern);
+        match *self.arena.pattern_kind(pattern) {
+            PatternKind::Ident(sym) if self.owns_binding(state, pid) => {
                 let ty = Type::Tensor {
                     shape: Shape::unknown(),
                     dtype: DType::Unknown,
                     device: Device::Unknown,
                 };
-                self.bind_owned_name(builder, state, *sym, pattern.id, val, ty);
+                self.bind_owned_name(builder, state, sym, pid, val, ty);
             }
-            // The name also holds borrowed values: nothing is released early.
             PatternKind::Ident(sym) => {
-                let var = match state.variables.get(sym) {
-                    Some(&(var, cl_types::I64)) if !state.dataloader_symbols.contains(sym) => var,
+                let var = match state.variables.get(&sym) {
+                    Some(&(var, cl_types::I64)) if !state.dataloader_symbols.contains(&sym) => var,
                     _ => builder.declare_var(cl_types::I64),
                 };
                 builder.def_var(var, val);
-                state.variables.insert(*sym, (var, cl_types::I64));
-                self.note_slot(builder, state, *sym, false);
+                state.variables.insert(sym, (var, cl_types::I64));
+                self.note_slot(builder, state, sym, false);
             }
             PatternKind::Wildcard => {
                 self.compile_call_by_name(builder, "nsl_tensor_free", &[val])?;
@@ -918,8 +912,6 @@ impl Compiler<'_> {
     pub(crate) fn loop_owned_bindings(&self, state: &FuncState, body: &Block) -> Vec<Symbol> {
         let mut names = Vec::new();
         self.collect_owned_bindings(state, body, false, false, &mut names);
-        // A predeclared slot reads as zero until its `let`: not for a name
-        // that means something else there.
         names.retain(|sym| {
             !self.types.module_consts.contains_key(sym)
                 && !self.registry.functions.contains_key(self.resolve_sym(*sym))
@@ -935,55 +927,62 @@ impl Compiler<'_> {
         in_grad: bool,
         out: &mut Vec<Symbol>,
     ) {
-        for stmt in &block.stmts {
-            let kind = match &stmt.kind {
-                StmtKind::Decorated { stmt, .. } => &stmt.kind,
+        for &stmt in self.arena.stmts(block.stmts) {
+            let kind = match self.arena.stmt_kind(stmt) {
+                StmtKind::Decorated { stmt, .. } => self.arena.stmt_kind(*stmt),
                 kind => kind,
             };
             match kind {
-                StmtKind::VarDecl { pattern, value: Some(value), .. } => match &pattern.kind {
-                    PatternKind::Ident(sym)
-                        if nested
-                            && (self.releasing.lets.contains(&pattern.id)
-                                || (self.node_type(value.id).is_tensor()
-                                    && self.owns_binding(state, pattern.id))
-                                // `name = xs[i]` of a releasing list takes a
-                                // reference each time it runs. Not in a `grad`
-                                // block, where it only borrows.
-                                || (!in_grad
-                                    && self.reads_list_tensor_for_a_name(state, value))) =>
-                    {
-                        out.push(*sym);
+                StmtKind::VarDecl { pattern, value: Some(value), .. } => {
+                    match *self.arena.pattern_kind(*pattern) {
+                        PatternKind::Ident(sym)
+                            if nested
+                                && (self.releasing.lets.contains(&self.arena.pattern_id(*pattern))
+                                    || (self.node_type(self.arena.expr_id(*value)).is_tensor()
+                                        && self.owns_binding(state, self.arena.pattern_id(*pattern)))
+                                    || (!in_grad
+                                        && self.reads_list_tensor_for_a_name(state, *value))) =>
+                        {
+                            out.push(sym);
+                        }
+                        PatternKind::Tuple(patterns) | PatternKind::List(patterns) => {
+                            let mut leaves = Vec::new();
+                            pattern_leaves(
+                                self,
+                                self.arena.patterns(patterns),
+                                Some(self.node_type(self.arena.expr_id(*value))),
+                                &mut leaves,
+                            );
+                            out.extend(leaves.into_iter().filter_map(|(sym, id, ty)| {
+                                (ty.is_some_and(|t| t.is_tensor()) && self.owns_binding(state, id))
+                                    .then_some(sym)
+                            }));
+                        }
+                        _ => {}
                     }
-                    PatternKind::Tuple(patterns) | PatternKind::List(patterns) => {
-                        let mut leaves = Vec::new();
-                        pattern_leaves(self, patterns, Some(self.node_type(value.id)), &mut leaves);
-                        out.extend(leaves.into_iter().filter_map(|(sym, id, ty)| {
-                            (ty.is_some_and(|t| t.is_tensor()) && self.owns_binding(state, id))
-                                .then_some(sym)
-                        }));
-                    }
-                    _ => {}
-                },
+                }
                 StmtKind::GradBlock(grad) => {
-                    if let Some(Pattern { kind: PatternKind::Tuple(parts), .. }) = &grad.outputs {
-                        out.extend(parts.iter().filter_map(|part| match part.kind {
-                            PatternKind::Ident(sym) if self.owns_binding(state, part.id) => {
-                                Some(sym)
+                    if let Some(outputs) = grad.outputs
+                        && let PatternKind::Tuple(parts) = *self.arena.pattern_kind(outputs)
+                    {
+                        out.extend(self.arena.patterns(parts).iter().filter_map(|&part| {
+                            match *self.arena.pattern_kind(part) {
+                                PatternKind::Ident(sym)
+                                    if self.owns_binding(state, self.arena.pattern_id(part)) =>
+                                {
+                                    Some(sym)
+                                }
+                                _ => None,
                             }
-                            _ => None,
                         }));
                     }
-                    // The body's `let`s are variables only when the block
-                    // runs on the tape; source AD frees its intermediates
-                    // itself.
                     if !self.grad_uses_source_ad(grad) {
                         self.collect_owned_bindings(state, &grad.body, true, true, out);
                     }
                 }
                 StmtKind::If { then_block, elif_clauses, else_block, .. } => {
                     self.collect_owned_bindings(state, then_block, true, in_grad, out);
-                    for (_, block) in elif_clauses {
+                    for (_, block) in self.arena.elifs(*elif_clauses) {
                         self.collect_owned_bindings(state, block, true, in_grad, out);
                     }
                     if let Some(block) = else_block {
@@ -991,7 +990,7 @@ impl Compiler<'_> {
                     }
                 }
                 StmtKind::Match { arms, .. } => {
-                    for arm in arms {
+                    for arm in self.arena.match_arms(*arms) {
                         self.collect_owned_bindings(state, &arm.body, true, in_grad, out);
                     }
                 }

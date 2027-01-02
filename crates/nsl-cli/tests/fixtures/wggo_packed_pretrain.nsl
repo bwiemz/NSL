@@ -22,11 +22,11 @@ from nsl.nn.gqa import GroupedQueryAttention
 from nsl.nn.losses import cross_entropy
 
 model Blk:
-    norm_a: Tensor = ones([16])
-    norm_f: Tensor = ones([16])
-    attn: GroupedQueryAttention = GroupedQueryAttention(16, 2, 1, 8, 0.0, 1024, 10000.0, 2)
-    w_up: Tensor = randn([16, 32]) * 0.25
-    w_down: Tensor = randn([32, 16]) * 0.25
+    param norm_a: Tensor = ones([16])
+    param norm_f: Tensor = ones([16])
+    param attn: GroupedQueryAttention = GroupedQueryAttention(16, 2, 1, 8, 0.0, 1024, 10000.0, 2)
+    param w_up: Tensor = randn([16, 32]) * 0.25
+    param w_down: Tensor = randn([32, 16]) * 0.25
 
     fn forward(self, h: Tensor, mask: Tensor, training: bool) -> Tensor:
         let a = self.attn.forward_masked(rmsnorm(h, self.norm_a, 0.00001), mask, training)
@@ -35,9 +35,9 @@ model Blk:
         return h1 + f
 
 model PackedLM:
-    embed: Tensor = randn([64, 16]) * 0.1
-    blocks: [Blk; 2] = Blk()
-    norm_out: Tensor = ones([16])
+    param embed: Tensor = randn([64, 16]) * 0.1
+    param blocks: [Blk; 2] = Blk()
+    param norm_out: Tensor = ones([16])
 
     fn forward_train(self, input_ids: Tensor, mask: Tensor, training: bool) -> Tensor:
         let ids_shape = input_ids.shape

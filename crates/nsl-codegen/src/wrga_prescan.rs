@@ -26,7 +26,7 @@ use std::collections::BTreeSet;
 use crate::compiler::Compiler;
 use crate::error::CodegenError;
 use crate::cost_model::BoundClassification;
-use crate::wengert::{VarId, WengertList};
+use crate::wengert::WengertTape;
 use crate::wrga::WrgaPlan;
 use crate::wrga_adapter_inject;
 use crate::wrga_fused_ptx::{
@@ -108,12 +108,7 @@ pub(crate) fn prescan_adapter_sites_from_decorators(
         return Ok(());
     }
 
-    let empty_wengert = WengertList {
-        ops: Vec::new(),
-        output: 0 as VarId,
-        var_names: Default::default(),
-        var_types: Default::default(),
-    };
+    let empty_wengert = WengertTape::new();
     let mut plan = WrgaPlan {
         mode: nsl_ast::block::WrgaMode::Auto,
         target_gpu: String::new(),
@@ -410,12 +405,12 @@ pub(crate) fn rewrite_model_method_bodies_with_adapter_sites(
                 compiler,
                 &model_name,
                 &fn_def,
-                &fn_def.body.stmts,
+                fn_def.body.stmts,
             );
             if let Some(map) = compiler.models.model_method_bodies.get_mut(&model_name)
                 && let Some(body) = map.get_mut(&method_name)
             {
-                body.body.stmts = rewritten;
+                body.body.stmts = compiler.arena.to_mut().alloc_stmts(rewritten);
             }
         }
     }

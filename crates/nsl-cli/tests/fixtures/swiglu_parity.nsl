@@ -8,9 +8,9 @@
 from nsl.nn.losses import l1_loss
 
 model SwiGluMLP:
-    w_gate: Tensor = (arange(32).reshape([4, 8])) * 0.02
-    w_up: Tensor = (arange(32).reshape([4, 8])) * 0.01 + full([4, 8], 0.05)
-    w_down: Tensor = (arange(32).reshape([8, 4])) * 0.015
+    param w_gate: Tensor = (arange(32).reshape([4, 8])) * 0.02
+    param w_up: Tensor = (arange(32).reshape([4, 8])) * 0.01 + full([4, 8], 0.05)
+    param w_down: Tensor = (arange(32).reshape([8, 4])) * 0.015
 
     fn forward(self, x: Tensor) -> Tensor:
         let g = x @ self.w_gate

@@ -131,3 +131,24 @@ cases! { parse_clean;
     from_import_two: "from nsl.nn import Linear, ReLU" => "(from nsl.nn {Linear ReLU})";
     from_import_glob: "from nsl.nn import *" => "(from nsl.nn *)";
 }
+
+cases! { parse_clean;
+    model_param_and_buffer:
+        "model Block(d: int):\n    param w: Tensor<[d, d], bf16> = randn([d, d])\n    buffer cos_t: Tensor<[64, d], bf16> = zeros([64, d])\n    eps: float = 1e-5" =>
+        "(model Block (d:int) (layer param w:(Tensor [d d] bf16) (call randn [d d])) (layer buffer cos_t:(Tensor [64 d] bf16) (call zeros [64 d])) (layer eps:float 1e-5))";
+    fn_needs_and_fails:
+        "fn load_w(path: str) -> Tensor<[M, N], bf16> needs { Fs, Gpu } fails { IoError, ShapeMismatch }:\n    return read_safetensors(path)?" =>
+        "(fn load_w (path:str) -> (Tensor [M N] bf16) needs {Fs Gpu} fails {IoError ShapeMismatch} (do (return (? (call read_safetensors path)))))";
+    error_catch_and_coalesce:
+        "let a = load(p) catch { IoError => zeros([2]), _ => ones([2]) }\nlet b = opt ?? 42" =>
+        "(let a (catch (call load p) (=> IoError (call zeros [2])) (=> _ (call ones [2]))))\n(let b (?? opt 42))";
+    provide_and_with_grad:
+        "provide { Gpu(0), Seed(42) }:\n    with no_grad:\n        eval(x)\n    with grad:\n        train_step(x)" =>
+        "(provide {Gpu(0) Seed(42)} (do (with_no_grad (do (expr (call eval x)))) (with_grad (do (expr (call train_step x))))))";
+    fail_stmt:
+        "fn check(x: int) fails { BadInput }:\n    if x < 0:\n        fail BadInput" =>
+        "(fn check (x:int) fails {BadInput} (do (if (< x 0) (do (fail BadInput)))))";
+    named_colon_call_args:
+        "let opt = AdamW(lr: 0.0003, wd: 0.1)" =>
+        "(let opt (call AdamW lr=0.0003 wd=0.1))";
+}

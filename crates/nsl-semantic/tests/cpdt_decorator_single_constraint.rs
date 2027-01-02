@@ -3,6 +3,8 @@
 //! diagnostic error naming both spans. See
 //! docs/superpowers/specs/2026-04-20-cpdt-weight-aware-opt-out-design.md.
 
+#![cfg(feature = "experimental-cpdt")]
+
 use nsl_errors::{Diagnostic, FileId};
 use nsl_lexer::Interner;
 

@@ -162,11 +162,8 @@ pub(crate) fn dispatch(args: crate::args::RunArgs) {
         }
     }
 
-            // CSHA: validate the same way `nsl build --csha` does so an
-            // unrecognised mode fails fast rather than silently disabling
-            // the planner.
             if let Some(ref m) = csha
-                && nsl_codegen::csha::CshaMode::parse(m).is_none()
+                && !matches!(m.as_str(), "auto" | "boundary" | "pipeline" | "block" | "off" | "disable" | "disabled")
             {
                 nsl_log::nsl_log!(ERROR, "cli", 
                     "error: --csha value '{}' is not one of auto|boundary|pipeline|block|off",
@@ -175,12 +172,8 @@ pub(crate) fn dispatch(args: crate::args::RunArgs) {
                 process::exit(1);
             }
 
-            // WGGO: validate the same way `nsl build --wggo` does (build's
-            // options.rs) so an unrecognised mode / out-of-range prune fraction
-            // / missing sidecar fails fast rather than silently no-op'ing. The
-            // error strings are kept byte-identical to the build path.
             if let Some(ref m) = wggo
-                && nsl_codegen::wggo::WggoMode::parse(m).is_none()
+                && !matches!(m.as_str(), "full" | "greedy" | "off" | "auto" | "disable" | "disabled")
             {
                 nsl_log::nsl_log!(ERROR, "cli", 
                     "error: --wggo value '{}' is not one of full|greedy|off|auto",
@@ -264,6 +257,7 @@ pub(crate) fn dispatch(args: crate::args::RunArgs) {
                     }
                 },
             };
+            #[cfg(feature = "experimental-cpdt")]
             let cpdt_cluster = if cpdt_mode != nsl_codegen::cpdt::CpdtMode::Off {
                 let n = match cpdt_num_gpus {
                     Some(n) if n >= 1 => n,
@@ -276,7 +270,6 @@ pub(crate) fn dispatch(args: crate::args::RunArgs) {
                         process::exit(2);
                     }
                 };
-                // `--cpdt-memory-budget` (GiB per GPU; default 80).
                 if !(cpdt_memory_budget.is_finite() && cpdt_memory_budget > 0.0) {
                     nsl_log::nsl_log!(ERROR, "nsl", "nsl: --cpdt-memory-budget must be > 0 GiB");
                     process::exit(2);
@@ -290,6 +283,15 @@ pub(crate) fn dispatch(args: crate::args::RunArgs) {
                     collective_latency_us: nsl_codegen::cpdt_zero::DEFAULT_COLLECTIVE_LATENCY_US,
                 })
             } else {
+                None
+            };
+            #[cfg(not(feature = "experimental-cpdt"))]
+            let cpdt_cluster: Option<nsl_codegen::cpdt_zero::ClusterSpec> = {
+                let _ = (cpdt_num_gpus, cpdt_memory_budget, cpdt_intra_bw, cpdt_inter_bw);
+                if cpdt_mode != nsl_codegen::cpdt::CpdtMode::Off {
+                    nsl_log::nsl_log!(ERROR, "cli", "error: --cpdt requires building with `--features experimental-cpdt`");
+                    process::exit(2);
+                }
                 None
             };
             let cpdt_plan_out: Option<
@@ -943,7 +945,7 @@ pub(crate) fn dispatch(args: crate::args::RunArgs) {
                     } else {
                         match std::fs::read_to_string(&health_path) {
                             Ok(s) => match serde_json::from_str::<
-                                nsl_runtime::health::collector::HealthSnapshot,
+                                nsl_cli::health_monitor::HealthSnapshot,
                             >(&s)
                             {
                                 Ok(snap) => {

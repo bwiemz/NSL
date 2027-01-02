@@ -31,7 +31,7 @@ sha2 = "0.11"
 # roadmap A3). tracing-only.
 nsl-log.workspace = true
 nsl-kir.workspace = true
-tokenizers = { version = "0.21", default-features = false, features = ["onig"] }
+tokenizers = { version = "0.21", default-features = false, features = ["onig"], optional = true }
 serde = { version = "1", features = ["derive"] }
 serde_json = "1"
 once_cell = "1"
@@ -61,7 +61,6 @@ hf-hub = { version = "0.4", default-features = false, features = ["ureq"], optio
 prost = { version = "0.14", optional = true }
 half = { version = "2.4", features = ["std"] }
 rustc-hash = "2"
-ahash = "0.8"
 # CPU matrix multiply (`cpu_matmul.rs`): packing kernels for AVX-512, AVX2 with
 # FMA, NEON and a portable fallback, chosen at run time. Not its `threading`
 # feature: `par::split` shares out the work, so `NSL_CPU_THREADS` governs.
@@ -86,7 +85,27 @@ cuda = ["dep:cudarc"]
 # P4 item 14: real NCCL collectives (requires libnccl.so at link+run time;
 # point RUSTFLAGS -L / LD_LIBRARY_PATH at it when not system-installed).
 nccl = ["cuda", "cudarc/nccl-02030"]
-interop = ["dep:hf-hub", "dep:prost", "dep:regex-lite"]
+interop-hub = ["dep:hf-hub", "dep:regex-lite"]
+interop-onnx = ["dep:prost"]
+interop = ["interop-hub", "interop-onnx"]
+tokenizer-onig = ["dep:tokenizers"]
+experimental-wrga = []
+experimental-cfie = []
+experimental-csha = []
+experimental-cpdt = []
+experimental-cpkd = []
+experimental-fase = []
+experimental-all = [
+    "interop-hub",
+    "interop-onnx",
+    "tokenizer-onig",
+    "experimental-wrga",
+    "experimental-cfie",
+    "experimental-csha",
+    "experimental-cpdt",
+    "experimental-cpkd",
+    "experimental-fase",
+]
 test-hooks = []
 # M62b Spec C — ONNX Runtime custom op integration. Off by default.
 # When enabled, the .so/.dll exports RegisterCustomOps so ONNX Runtime

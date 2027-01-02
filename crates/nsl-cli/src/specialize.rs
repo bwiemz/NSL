@@ -14,12 +14,12 @@
 
 use std::collections::{BTreeSet, HashMap, HashSet};
 
-use nsl_ast::decl::{Decorator, FnDef, FromImportStmt, ImportItem, ImportItems};
-use nsl_ast::expr::{Expr, ExprKind};
-use nsl_ast::stmt::{Stmt, StmtKind};
-use nsl_ast::types::{TypeExpr, TypeExprKind};
+use nsl_ast::decl::{FnDef, FromImportStmt, ImportItem, ImportItems};
+use nsl_ast::expr::ExprKind;
+use nsl_ast::stmt::StmtKind;
+use nsl_ast::types::TypeExprKind;
 use nsl_ast::visitor::{walk_expr, Visitor};
-use nsl_ast::{Module, NodeId, Span, Symbol};
+use nsl_ast::{AstArena, DecoratorSlice, ExprId, Module, NodeId, PatternId, Span, StmtId, Symbol};
 use nsl_errors::{Diagnostic, Level};
 use nsl_lexer::Interner;
 use nsl_semantic::types::Type;
@@ -59,15 +59,15 @@ pub(crate) struct Specializer {
 }
 
 /// A top-level function.
-struct Function<'a> {
-    def: &'a FnDef,
-    decorators: &'a [Decorator],
+struct Function {
+    def: FnDef,
+    decorators: DecoratorSlice,
 }
 
-fn top_level_fn(stmt: &Stmt) -> Option<Function<'_>> {
-    match &stmt.kind {
-        StmtKind::FnDef(def) => Some(Function { def, decorators: &[] }),
-        StmtKind::Decorated { decorators, stmt } => match &stmt.kind {
+fn top_level_fn(arena: &AstArena, stmt_id: StmtId) -> Option<Function> {
+    match *arena.stmt_kind(stmt_id) {
+        StmtKind::FnDef(def) => Some(Function { def, decorators: DecoratorSlice::empty() }),
+        StmtKind::Decorated { decorators, stmt } => match *arena.stmt_kind(stmt) {
             StmtKind::FnDef(def) => Some(Function { def, decorators }),
             _ => None,
         },
@@ -75,41 +75,46 @@ fn top_level_fn(stmt: &Stmt) -> Option<Function<'_>> {
     }
 }
 
-fn fn_def_mut(stmt: &mut Stmt) -> Option<&mut FnDef> {
-    match &mut stmt.kind {
-        StmtKind::FnDef(def) => Some(def),
-        StmtKind::Decorated { stmt, .. } => fn_def_mut(stmt),
+fn fn_def_mut(arena: &mut AstArena, stmt_id: StmtId) -> Option<&mut FnDef> {
+    match *arena.stmt_kind(stmt_id) {
+        StmtKind::FnDef(_) => match arena.stmt_kind_mut(stmt_id) {
+            StmtKind::FnDef(def) => Some(def),
+            _ => unreachable!(),
+        },
+        StmtKind::Decorated { stmt, .. } => fn_def_mut(arena, stmt),
         _ => None,
     }
 }
 
-fn model_name(stmt: &Stmt) -> Option<Symbol> {
-    match &stmt.kind {
+fn model_name(arena: &AstArena, stmt_id: StmtId) -> Option<Symbol> {
+    match *arena.stmt_kind(stmt_id) {
         StmtKind::ModelDef(def) => Some(def.name),
-        StmtKind::Decorated { stmt, .. } => model_name(stmt),
+        StmtKind::Decorated { stmt, .. } => model_name(arena, stmt),
         _ => None,
     }
 }
 
 /// Whether a top-level statement binds `name` to something other than a
 /// function.
-fn binds_other(stmt: &Stmt, name: Symbol) -> bool {
-    use nsl_ast::pattern::{Pattern, PatternKind};
-    fn pattern(p: &Pattern, name: Symbol) -> bool {
-        match &p.kind {
-            PatternKind::Ident(n) | PatternKind::Rest(Some(n)) => *n == name,
-            PatternKind::Tuple(ps) | PatternKind::List(ps) => ps.iter().any(|p| pattern(p, name)),
+fn binds_other(arena: &AstArena, stmt_id: StmtId, name: Symbol) -> bool {
+    use nsl_ast::pattern::PatternKind;
+    fn pattern(arena: &AstArena, p: PatternId, name: Symbol) -> bool {
+        match *arena.pattern_kind(p) {
+            PatternKind::Ident(n) | PatternKind::Rest(Some(n)) => n == name,
+            PatternKind::Tuple(ps) | PatternKind::List(ps) => {
+                arena.patterns(ps).iter().any(|&p| pattern(arena, p, name))
+            }
             _ => false,
         }
     }
-    match &stmt.kind {
-        StmtKind::VarDecl { pattern: p, .. } => pattern(p, name),
-        StmtKind::Assign { target, .. } => matches!(target.kind, ExprKind::Ident(n) if n == name),
-        StmtKind::GradBlock(grad) => grad.outputs.as_ref().is_some_and(|p| pattern(p, name)),
+    match *arena.stmt_kind(stmt_id) {
+        StmtKind::VarDecl { pattern: p, .. } => pattern(arena, p, name),
+        StmtKind::Assign { target, .. } => matches!(*arena.expr_kind(target), ExprKind::Ident(n) if n == name),
+        StmtKind::GradBlock(grad) => grad.outputs.is_some_and(|p| pattern(arena, p, name)),
         StmtKind::ModelDef(def) => def.name == name,
         StmtKind::StructDef(def) => def.name == name,
         StmtKind::EnumDef(def) => def.name == name,
-        StmtKind::Decorated { stmt, .. } => binds_other(stmt, name),
+        StmtKind::Decorated { stmt, .. } => binds_other(arena, stmt, name),
         _ => false,
     }
 }
@@ -146,7 +151,7 @@ impl ModelUse {
 struct Program<'a> {
     asts: &'a [Module],
     imports: &'a [Imports],
-    functions: HashMap<(usize, Symbol), Function<'a>>,
+    functions: HashMap<(usize, Symbol), Function>,
 }
 
 impl<'a> Program<'a> {
@@ -154,7 +159,12 @@ impl<'a> Program<'a> {
         let functions = asts
             .iter()
             .enumerate()
-            .flat_map(|(m, ast)| ast.stmts.iter().filter_map(move |s| top_level_fn(s).map(|f| ((m, f.def.name), f))))
+            .flat_map(|(m, ast)| {
+                ast.arena
+                    .stmts(ast.stmts)
+                    .iter()
+                    .filter_map(move |&s| top_level_fn(&ast.arena, s).map(|f| ((m, f.def.name), f)))
+            })
             .collect();
         Self { asts, imports, functions }
     }
@@ -163,9 +173,13 @@ impl<'a> Program<'a> {
     /// and binds it to nothing else: after `let f = g`, or with a second
     /// `fn f`, a call of `f` need not mean the function a copy would be of.
     fn defined(&self, module: usize, name: Symbol) -> Option<(usize, Symbol)> {
-        let stmts = &self.asts[module].stmts;
-        let definitions = stmts.iter().filter(|s| top_level_fn(s).is_some_and(|f| f.def.name == name)).count();
-        (definitions == 1 && !stmts.iter().any(|s| binds_other(s, name))).then_some((module, name))
+        let arena = &self.asts[module].arena;
+        let stmts = arena.stmts(self.asts[module].stmts);
+        let definitions = stmts
+            .iter()
+            .filter(|&&s| top_level_fn(arena, s).is_some_and(|f| f.def.name == name))
+            .count();
+        (definitions == 1 && !stmts.iter().any(|&s| binds_other(arena, s, name))).then_some((module, name))
     }
 
     /// The function a call of `name`, or of `alias.name`, in `module` means.
@@ -184,13 +198,21 @@ impl<'a> Program<'a> {
         if self.functions.contains_key(&(module, name)) {
             return self.defined(module, name);
         }
-        if !seen.insert(module) || self.asts[module].stmts.iter().any(|s| binds_other(s, name)) {
+        let arena = &self.asts[module].arena;
+        if !seen.insert(module) || arena.stmts(self.asts[module].stmts).iter().any(|&s| binds_other(arena, s, name)) {
             return None;
         }
         self.imports[module].iter().rev().find_map(|(dep, info)| {
             let ImportInfo::From(import) = info else { return None };
-            let source = match &import.items {
-                ImportItems::Named(items) => items.iter().rev().find(|i| i.alias.unwrap_or(i.name) == name)?.name,
+            let source = match import.items {
+                ImportItems::Named(items) => {
+                    arena
+                        .import_items(items)
+                        .iter()
+                        .rev()
+                        .find(|i| i.alias.unwrap_or(i.name) == name)?
+                        .name
+                }
                 ImportItems::Glob => name,
                 ImportItems::Module => return None,
             };
@@ -205,9 +227,9 @@ impl<'a> Program<'a> {
         let mut used: HashMap<(usize, Symbol, usize), ModelUse> = HashMap::new();
         let mut passed = Vec::new();
         for (&(module, name), function) in &self.functions {
-            let params: HashMap<Symbol, usize> = function
-                .def
-                .params
+            let arena = &self.asts[module].arena;
+            let params: HashMap<Symbol, usize> = arena
+                .params(function.def.params)
                 .iter()
                 .enumerate()
                 .filter(|(_, p)| p.type_ann.is_none() && !p.is_variadic)
@@ -217,7 +239,7 @@ impl<'a> Program<'a> {
                 continue;
             }
             let mut uses = ParamUses { params, called: Vec::new(), methods: Vec::new(), passed: Vec::new() };
-            uses.visit_block(&function.def.body);
+            uses.visit_block(arena, &function.def.body);
             for i in uses.called {
                 used.entry((module, name, i)).or_default().called = true;
             }
@@ -254,16 +276,16 @@ struct ParamUses {
     passed: Vec<(usize, (Option<Symbol>, Symbol), usize)>,
 }
 
-fn unparen(mut e: &Expr) -> &Expr {
-    while let ExprKind::Paren(inner) = &e.kind {
+fn unparen(arena: &AstArena, mut e: ExprId) -> ExprId {
+    while let ExprKind::Paren(inner) = *arena.expr_kind(e) {
         e = inner;
     }
     e
 }
 
 impl ParamUses {
-    fn param(&self, e: &Expr) -> Option<usize> {
-        match unparen(e).kind {
+    fn param(&self, arena: &AstArena, e: ExprId) -> Option<usize> {
+        match *arena.expr_kind(unparen(arena, e)) {
             ExprKind::Ident(name) => self.params.get(&name).copied(),
             _ => None,
         }
@@ -271,38 +293,38 @@ impl ParamUses {
 }
 
 impl Visitor for ParamUses {
-    fn visit_expr(&mut self, e: &Expr) {
-        match &e.kind {
+    fn visit_expr(&mut self, arena: &AstArena, e: ExprId) {
+        match *arena.expr_kind(e) {
             ExprKind::Call { callee, args } => {
-                self.called.extend(self.param(callee));
-                let target = match &unparen(callee).kind {
-                    ExprKind::Ident(f) => Some((None, *f)),
+                self.called.extend(self.param(arena, callee));
+                let target = match *arena.expr_kind(unparen(arena, callee)) {
+                    ExprKind::Ident(f) => Some((None, f)),
                     ExprKind::MemberAccess { object, member } => {
-                        self.methods.extend(self.param(object).map(|i| (i, *member)));
-                        match unparen(object).kind {
-                            ExprKind::Ident(alias) => Some((Some(alias), *member)),
+                        self.methods.extend(self.param(arena, object).map(|i| (i, member)));
+                        match *arena.expr_kind(unparen(arena, object)) {
+                            ExprKind::Ident(alias) => Some((Some(alias), member)),
                             _ => None,
                         }
                     }
                     _ => None,
                 };
                 if let Some(target) = target {
-                    for (j, arg) in args.iter().enumerate() {
-                        if let Some(i) = self.param(&arg.value) {
+                    for (j, arg) in arena.args(args).iter().enumerate() {
+                        if let Some(i) = self.param(arena, arg.value) {
                             self.passed.push((i, target, j));
                         }
                     }
                 }
             }
             ExprKind::Pipe { left, right } => {
-                self.called.extend(self.param(right));
-                if let (Some(i), ExprKind::Ident(f)) = (self.param(left), &right.kind) {
-                    self.passed.push((i, (None, *f), 0));
+                self.called.extend(self.param(arena, right));
+                if let (Some(i), ExprKind::Ident(f)) = (self.param(arena, left), *arena.expr_kind(right)) {
+                    self.passed.push((i, (None, f), 0));
                 }
             }
             _ => {}
         }
-        walk_expr(self, e);
+        walk_expr(self, arena, e);
     }
 }
 
@@ -314,13 +336,16 @@ struct NewCopy {
     params: Vec<(usize, Symbol)>,
 }
 
-fn from_import(name: Symbol) -> FromImportStmt {
+fn from_import(arena: &mut AstArena, name: Symbol) -> FromImportStmt {
     let item = ImportItem { name, alias: None, span: Span::DUMMY };
-    FromImportStmt { module_path: Vec::new(), items: ImportItems::Named(vec![item]), span: Span::DUMMY }
+    let items = arena.alloc_import_items([item]);
+    let module_path = arena.alloc_symbols([]);
+    FromImportStmt { module_path, items: ImportItems::Named(items), span: Span::DUMMY }
 }
 
-fn import_stmt(name: Symbol) -> Stmt {
-    Stmt { kind: StmtKind::FromImport(from_import(name)), span: Span::DUMMY, id: NodeId::next() }
+fn import_stmt(arena: &mut AstArena, name: Symbol) -> StmtId {
+    let stmt = from_import(arena, name);
+    arena.alloc_stmt(StmtKind::FromImport(stmt), Span::DUMMY)
 }
 
 impl Specializer {
@@ -343,7 +368,13 @@ impl Specializer {
         let declaring: HashMap<Symbol, usize> = asts
             .iter()
             .enumerate()
-            .flat_map(|(m, ast)| ast.stmts.iter().filter_map(model_name).map(move |name| (name, m)))
+            .flat_map(|(m, ast)| {
+                ast.arena
+                    .stmts(ast.stmts)
+                    .iter()
+                    .filter_map(|&s| model_name(&ast.arena, s))
+                    .map(move |name| (name, m))
+            })
             .collect();
 
         let mut copies = Vec::new();
@@ -356,15 +387,17 @@ impl Specializer {
                     continue;
                 };
                 let found = &program.functions[&(home, function)];
-                if !decorators_stay_with_the_body(found.decorators, interner) {
+                let home_arena = &asts[home].arena;
+                if !decorators_stay_with_the_body(home_arena, home_arena.decorators(found.decorators), interner) {
                     continue;
                 }
+                let found_params = home_arena.params(found.def.params);
                 let bound: Vec<(usize, Symbol, &Type)> = call
                     .args
                     .iter()
                     .filter_map(|(i, ty)| {
                         let Type::Model { name, methods, .. } = ty else { return None };
-                        let untyped = found.def.params.get(*i).is_some_and(|p| p.type_ann.is_none());
+                        let untyped = found_params.get(*i).is_some_and(|p| p.type_ann.is_none());
                         let used = model_params.get(&(home, function, *i)).is_some_and(|u| u.needs(methods));
                         (untyped && used).then_some((*i, *name, ty))
                     })
@@ -413,36 +446,48 @@ impl Specializer {
         }
 
         for copy in copies {
-            let stmts = &mut asts[copy.module].stmts;
+            let mod_ast = &mut asts[copy.module];
+            let mut stmts = mod_ast.arena.stmts(mod_ast.stmts).to_vec();
             let at = stmts
                 .iter()
-                .position(|s| top_level_fn(s).is_some_and(|f| f.def.name == copy.function))
+                .position(|&s| top_level_fn(&mod_ast.arena, s).is_some_and(|f| f.def.name == copy.function))
                 .expect("the function being copied was found in this module");
-            let mut stmt = stmts[at].clone();
-            let def = fn_def_mut(&mut stmt).expect("a function statement");
-            def.name = copy.name;
+            let copy_stmt = mod_ast.arena.clone_stmt(stmts[at]);
+            let (params_slice, param_spans): (_, Vec<(usize, Symbol, Span)>) = {
+                let def = fn_def_mut(&mut mod_ast.arena, copy_stmt).expect("a function statement");
+                def.name = copy.name;
+                (def.params, Vec::new())
+            };
+            let _ = param_spans;
             for (i, model) in copy.params {
-                let param = &mut def.params[i];
-                let kind = TypeExprKind::Named(model);
-                param.type_ann = Some(TypeExpr { kind, span: param.span, id: NodeId::next() });
+                let param_span = mod_ast.arena.params(params_slice)[i].span;
+                let type_ann = mod_ast.arena.alloc_type(TypeExprKind::Named(model), param_span);
+                mod_ast.arena.params_mut(params_slice)[i].type_ann = Some(type_ann);
             }
-            crate::unique_names::renumber(&mut stmt);
-            stmts.insert(at + 1, stmt);
+            stmts.insert(at + 1, copy_stmt);
+            mod_ast.stmts = mod_ast.arena.alloc_stmts(stmts);
         }
         for (ast, retarget) in asts.iter_mut().zip(retargets) {
             if !retarget.is_empty() {
-                crate::unique_names::retarget_calls(&mut ast.stmts, retarget);
+                crate::unique_names::retarget_calls(&mut ast.arena, ast.stmts, retarget);
             }
         }
         let mut imported = HashSet::new();
         for (module, home, name) in fn_imports {
             if imported.insert((module, name)) {
-                imports[module].push((home, ImportInfo::From(from_import(name))));
-                asts[module].stmts.insert(0, import_stmt(name));
+                let from = from_import(&mut asts[module].arena, name);
+                imports[module].push((home, ImportInfo::From(from)));
+                let stmt = import_stmt(&mut asts[module].arena, name);
+                let mut stmts = asts[module].arena.stmts(asts[module].stmts).to_vec();
+                stmts.insert(0, stmt);
+                asts[module].stmts = asts[module].arena.alloc_stmts(stmts);
             }
         }
         for (module, model) in model_imports {
-            asts[module].stmts.insert(0, import_stmt(model));
+            let stmt = import_stmt(&mut asts[module].arena, model);
+            let mut stmts = asts[module].arena.stmts(asts[module].stmts).to_vec();
+            stmts.insert(0, stmt);
+            asts[module].stmts = asts[module].arena.alloc_stmts(stmts);
         }
         true
     }
@@ -488,8 +533,12 @@ impl Specializer {
                 .into_keys()
                 .map(|(module, function, _)| (module, function))
                 .filter(|&(module, function)| {
-                    decorators_stay_with_the_body(program.functions[&(module, function)].decorators, interner)
-                        && (module != entry || self.made.keys().any(|(m, f, _)| (*m, *f) == (module, function)))
+                    let arena = &asts[module].arena;
+                    decorators_stay_with_the_body(
+                        arena,
+                        arena.decorators(program.functions[&(module, function)].decorators),
+                        interner,
+                    ) && (module != entry || self.made.keys().any(|(m, f, _)| (*m, *f) == (module, function)))
                 })
                 .collect()
         };
@@ -508,8 +557,8 @@ impl Specializer {
                     .collect()
             })
             .collect();
-        let candidate = |module: usize, stmt: &Stmt| {
-            top_level_fn(stmt)
+        let candidate = |module: usize, arena: &AstArena, stmt_id: StmtId| {
+            top_level_fn(arena, stmt_id)
                 .map(|f| (module, f.def.name))
                 .filter(|key| candidates.contains(key))
         };
@@ -518,9 +567,10 @@ impl Specializer {
         // the function of that name.
         let mut used = HashSet::new();
         for (module, ast) in asts.iter_mut().enumerate() {
-            for stmt in &mut ast.stmts {
-                if candidate(module, stmt).is_none() {
-                    crate::unique_names::names_used(stmt, &aliases[module], &mut used);
+            let stmts = ast.arena.stmts(ast.stmts).to_vec();
+            for stmt_id in stmts {
+                if candidate(module, &ast.arena, stmt_id).is_none() {
+                    crate::unique_names::names_used(&mut ast.arena, stmt_id, &aliases[module], &mut used);
                 }
             }
         }
@@ -528,12 +578,13 @@ impl Specializer {
         loop {
             let before = kept.len();
             for (module, ast) in asts.iter_mut().enumerate() {
-                for stmt in &mut ast.stmts {
-                    if let Some(key) = candidate(module, stmt)
+                let stmts = ast.arena.stmts(ast.stmts).to_vec();
+                for stmt_id in stmts {
+                    if let Some(key) = candidate(module, &ast.arena, stmt_id)
                         && used.contains(&key.1)
                         && kept.insert(key)
                     {
-                        crate::unique_names::names_used(stmt, &aliases[module], &mut used);
+                        crate::unique_names::names_used(&mut ast.arena, stmt_id, &aliases[module], &mut used);
                     }
                 }
             }
@@ -542,7 +593,14 @@ impl Specializer {
             }
         }
         for (module, ast) in asts.iter_mut().enumerate() {
-            ast.stmts.retain(|stmt| candidate(module, stmt).is_none_or(|key| kept.contains(&key)));
+            let kept_stmts: Vec<StmtId> = ast
+                .arena
+                .stmts(ast.stmts)
+                .iter()
+                .copied()
+                .filter(|&stmt_id| candidate(module, &ast.arena, stmt_id).is_none_or(|key| kept.contains(&key)))
+                .collect();
+            ast.stmts = ast.arena.alloc_stmts(kept_stmts);
         }
     }
 }
@@ -555,15 +613,44 @@ pub(crate) fn analyze_module(
     interner: &mut Interner,
     linear_types: bool,
 ) -> nsl_semantic::AnalysisResult {
+    analyze_module_with_context(
+        ast,
+        interner,
+        &HashMap::new(),
+        &nsl_semantic::ImportedParamNames::default(),
+        &HashMap::new(),
+        linear_types,
+    )
+}
+
+/// Type-check a program of one module with pre-resolved import context.
+#[allow(dead_code)]
+pub(crate) fn analyze_module_with_context(
+    ast: &mut Module,
+    interner: &mut Interner,
+    import_types: &HashMap<Symbol, Type>,
+    import_param_names: &nsl_semantic::ImportedParamNames,
+    import_effects: &HashMap<String, nsl_semantic::effects::EffectSet>,
+    linear_types: bool,
+) -> nsl_semantic::AnalysisResult {
     let mut specializer = Specializer::default();
     let mut imports = vec![Imports::new()];
     loop {
-        let mut analysis = nsl_semantic::analyze_with_imports(ast, interner, &HashMap::new(), linear_types);
+        let mut analysis = nsl_semantic::analyze_with_full_import_context(
+            ast,
+            interner,
+            import_types,
+            import_param_names,
+            import_effects,
+            linear_types,
+            None,
+        )
+        .0;
         analysis.diagnostics.iter_mut().for_each(|d| specializer.explain(d, interner));
         if analysis.diagnostics.iter().any(|d| d.level == Level::Error) {
             return analysis;
         }
-        if crate::unique_names::apply_rewrites(&mut ast.stmts, &analysis, &analysis.class_values, interner) {
+        if crate::unique_names::apply_rewrites(&mut ast.arena, ast.stmts, &analysis, &analysis.class_values, interner) {
             continue;
         }
         let asts = std::slice::from_mut(&mut *ast);

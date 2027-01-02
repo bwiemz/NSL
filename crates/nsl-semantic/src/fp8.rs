@@ -1,6 +1,6 @@
 use nsl_ast::decl::Decorator;
 use nsl_ast::expr::ExprKind;
-use nsl_ast::Symbol;
+use nsl_ast::{AstArena, Symbol};
 
 use nsl_errors::Diagnostic;
 
@@ -12,21 +12,22 @@ pub const FP8_CALIBRATE_REFUSAL: &str = "the flag was never read: FP8 scales are
 /// Validate @fp8_compute decorator arguments.
 /// Returns calibrate flag (default false).
 pub fn validate_fp8_compute_decorator(
+    arena: &AstArena,
     deco: &Decorator,
     resolve_sym: &dyn Fn(Symbol) -> String,
     diagnostics: &mut Vec<Diagnostic>,
 ) -> bool {
     let mut calibrate = false;
 
-    if let Some(ref args) = deco.args {
-        for arg in args {
-            if let Some(ref name_sym) = arg.name {
-                let aname = resolve_sym(*name_sym);
+    if let Some(args) = deco.args {
+        for arg in arena.args(args) {
+            if let Some(name_sym) = arg.name {
+                let aname = resolve_sym(name_sym);
                 match aname.as_str() {
                     "calibrate" => {
-                        if let ExprKind::BoolLiteral(b) = &arg.value.kind {
-                            calibrate = *b;
-                            if *b {
+                        if let ExprKind::BoolLiteral(b) = *arena.expr_kind(arg.value) {
+                            calibrate = b;
+                            if b {
                                 diagnostics.push(
                                     Diagnostic::error(
                                         "@fp8_compute(calibrate = true) is not implemented".to_string(),

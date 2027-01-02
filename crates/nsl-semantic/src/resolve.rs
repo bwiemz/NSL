@@ -1,6 +1,6 @@
-use nsl_ast::expr::{Expr, ExprKind};
-use nsl_ast::types::{DeviceExpr, DimExpr as AstDimExpr, DimValue, TypeExpr, TypeExprKind};
-use nsl_ast::Symbol;
+use nsl_ast::expr::ExprKind;
+use nsl_ast::types::{DeviceExpr, DimExpr as AstDimExpr, DimValue, TypeExprKind};
+use nsl_ast::{AstArena, ExprId, Symbol, TypeExprId};
 use nsl_errors::{Diagnostic, Span};
 use nsl_lexer::Interner;
 
@@ -8,6 +8,7 @@ use crate::scope::{ScopeId, ScopeMap};
 use crate::types::*;
 
 pub struct TypeResolver<'a> {
+    pub arena: &'a AstArena,
     pub interner: &'a Interner,
     pub scopes: &'a ScopeMap,
     pub diagnostics: &'a mut Vec<Diagnostic>,
@@ -15,19 +16,20 @@ pub struct TypeResolver<'a> {
 
 impl<'a> TypeResolver<'a> {
     /// Resolve a parsed TypeExpr into a semantic Type.
-    pub fn resolve(&mut self, type_expr: &TypeExpr, scope: ScopeId) -> Type {
-        match &type_expr.kind {
-            TypeExprKind::Named(sym) => self.resolve_named(*sym, type_expr.span, scope),
+    pub fn resolve(&mut self, type_expr: TypeExprId, scope: ScopeId) -> Type {
+        let span = self.arena.type_span(type_expr);
+        match *self.arena.type_kind(type_expr) {
+            TypeExprKind::Named(sym) => self.resolve_named(sym, span, scope),
             TypeExprKind::Generic { name, args } => {
-                self.resolve_generic(*name, args, type_expr.span, scope)
+                self.resolve_generic(name, self.arena.types(args), span, scope)
             }
             TypeExprKind::Tensor {
                 shape,
                 dtype,
                 device,
             } => {
-                let dtype = self.resolve_known_dtype(*dtype, type_expr.span, scope);
-                let device = self.resolve_device(device);
+                let dtype = self.resolve_known_dtype(dtype, span, scope);
+                let device = self.resolve_device(&device);
                 // C5 step 5: a type naming a (device, dtype) pair the device
                 // cannot hold describes no tensor that can exist.
                 // A function's annotations are resolved more than once (its
@@ -37,34 +39,29 @@ impl<'a> TypeResolver<'a> {
                     && !self
                         .diagnostics
                         .iter()
-                        .any(|d| d.message == msg && d.labels.iter().any(|l| l.span == type_expr.span))
+                        .any(|d| d.message == msg && d.labels.iter().any(|l| l.span == span))
                 {
                     self.diagnostics.push(
-                        Diagnostic::error(msg).with_label(type_expr.span, "not a tensor the device can hold"),
+                        Diagnostic::error(msg).with_label(span, "not a tensor the device can hold"),
                     );
                 }
-                Type::Tensor { shape: self.resolve_shape(shape), dtype, device }
+                Type::Tensor { shape: self.resolve_shape(self.arena.dims(shape)), dtype, device }
             }
-            TypeExprKind::Param { shape, dtype } => Type::Param {
-                shape: self.resolve_shape(shape),
-                dtype: self.resolve_known_dtype(*dtype, type_expr.span, scope),
-            },
-            TypeExprKind::Buffer { shape, dtype } => Type::Buffer {
-                shape: self.resolve_shape(shape),
-                dtype: self.resolve_known_dtype(*dtype, type_expr.span, scope),
-            },
-            TypeExprKind::Function { params, ret } => Type::Function {
-                params: params.iter().map(|p| self.resolve(p, scope)).collect(),
-                ret: Box::new(self.resolve(ret, scope)),
-            },
+            TypeExprKind::Function { params, ret } => {
+                let params: Vec<Type> = self.arena.types(params).iter().map(|&p| self.resolve(p, scope)).collect();
+                Type::Function {
+                    params,
+                    ret: Box::new(self.resolve(ret, scope)),
+                }
+            }
             TypeExprKind::Tuple(types) => {
-                Type::Tuple(types.iter().map(|t| self.resolve(t, scope)).collect())
+                Type::Tuple(self.arena.types(types).iter().map(|&t| self.resolve(t, scope)).collect())
             }
             TypeExprKind::Wildcard => Type::Unknown,
             TypeExprKind::FixedArray { element_type, size } => {
                 let elem = self.resolve(element_type, scope);
                 if let Type::Model { name, .. } = &elem {
-                    Type::FixedModelArray { element_model: *name, size: *size }
+                    Type::FixedModelArray { element_model: *name, size }
                 } else {
                     // Only a model holds other arrays inline
                     // (`resolve_field_type`); elsewhere a list is there.
@@ -104,20 +101,32 @@ impl<'a> TypeResolver<'a> {
             "i64" => Type::Int64,
             "int4" => Type::Int4,
             "uint8" => Type::Uint8,
-            // Unparameterized tensor family: bare `Tensor`, `Param`, `Buffer`
+            // Unparameterized tensor family: bare `Tensor`
             "Tensor" => Type::Tensor {
                 shape: Shape::unknown(),
                 dtype: DType::Unknown,
                 device: Device::Unknown,
             },
-            "Param" => Type::Param {
-                shape: Shape::unknown(),
-                dtype: DType::Unknown,
-            },
-            "Buffer" => Type::Buffer {
-                shape: Shape::unknown(),
-                dtype: DType::Unknown,
-            },
+            "Param" => {
+                self.diagnostics.push(
+                    Diagnostic::error("`Param<...>` type was removed; use `param field: Tensor<...>` on a model field instead")
+                        .with_code("E0202")
+                        .with_rule("type.removed_param")
+                        .with_label(span, "removed Param type")
+                        .with_suggestion(nsl_errors::Suggestion::new(span, "Tensor", "use `param field: Tensor<...>`")),
+                );
+                Type::Error
+            }
+            "Buffer" => {
+                self.diagnostics.push(
+                    Diagnostic::error("`Buffer<...>` type was removed; use `buffer field: Tensor<...>` on a model field instead")
+                        .with_code("E0202")
+                        .with_rule("type.removed_buffer")
+                        .with_label(span, "removed Buffer type")
+                        .with_suggestion(nsl_errors::Suggestion::new(span, "Tensor", "use `buffer field: Tensor<...>`")),
+                );
+                Type::Error
+            }
             // What `nsl_qtensor_quantize` returns. The checker had the type
             // (`builtins.rs`) but no name for it, so `stdlib/nsl/quant/ops.nsl`,
             // whose signatures spell it, failed to type-check on import.
@@ -147,7 +156,7 @@ impl<'a> TypeResolver<'a> {
     fn resolve_generic(
         &mut self,
         name: Symbol,
-        args: &[TypeExpr],
+        args: &[TypeExprId],
         span: Span,
         scope: ScopeId,
     ) -> Type {
@@ -155,7 +164,7 @@ impl<'a> TypeResolver<'a> {
         match name_str.as_str() {
             "list" | "List" => {
                 if args.len() == 1 {
-                    Type::List(Box::new(self.resolve(&args[0], scope)))
+                    Type::List(Box::new(self.resolve(args[0], scope)))
                 } else {
                     self.diagnostics.push(
                         Diagnostic::error("list<T> expects exactly 1 type argument")
@@ -166,17 +175,18 @@ impl<'a> TypeResolver<'a> {
             }
             "dict" | "Dict" => {
                 if args.len() == 2 {
-                    let key = self.resolve(&args[0], scope);
+                    let key = self.resolve(args[0], scope);
                     if !(matches!(key, Type::Str) || key.is_indeterminate()) {
+                        let key_span = self.arena.type_span(args[0]);
                         self.diagnostics.push(
                             Diagnostic::error(format!(
                                 "a dict's keys are strs, not {}",
                                 crate::types::display_type(&key)
                             ))
-                            .with_label(args[0].span, "write `str`"),
+                            .with_label(key_span, "write `str`"),
                         );
                     }
-                    Type::Dict(Box::new(key), Box::new(self.resolve(&args[1], scope)))
+                    Type::Dict(Box::new(key), Box::new(self.resolve(args[1], scope)))
                 } else {
                     self.diagnostics.push(
                         Diagnostic::error("dict<K, V> expects exactly 2 type arguments")
@@ -187,7 +197,7 @@ impl<'a> TypeResolver<'a> {
             }
             "Optional" => {
                 if args.len() == 1 {
-                    Type::Optional(Box::new(self.resolve(&args[0], scope)))
+                    Type::Optional(Box::new(self.resolve(args[0], scope)))
                 } else {
                     self.diagnostics.push(
                         Diagnostic::error("Optional<T> expects exactly 1 type argument")
@@ -223,7 +233,6 @@ impl<'a> TypeResolver<'a> {
             AstDimExpr::Named { name, value } => {
                 let size = match value {
                     DimValue::Int(n) => Dim::Concrete(*n),
-                    DimValue::String(_) => Dim::Wildcard,
                 };
                 Dim::Named {
                     name: *name,
@@ -288,19 +297,19 @@ impl<'a> TypeResolver<'a> {
             Some(DeviceExpr::Cpu) => Device::Cpu,
             Some(DeviceExpr::Cuda(None)) => Device::Cuda(None),
             Some(DeviceExpr::Cuda(Some(idx_expr))) => {
-                Device::Cuda(self.extract_device_index(idx_expr))
+                Device::Cuda(self.extract_device_index(*idx_expr))
             }
             Some(DeviceExpr::Metal) => Device::Metal,
             Some(DeviceExpr::Rocm(None)) => Device::Rocm(None),
             Some(DeviceExpr::Rocm(Some(idx_expr))) => {
-                Device::Rocm(self.extract_device_index(idx_expr))
+                Device::Rocm(self.extract_device_index(*idx_expr))
             }
             Some(DeviceExpr::Npu(sym)) => Device::Npu(*sym),
         }
     }
 
-    fn extract_device_index(&self, expr: &Expr) -> Option<u32> {
-        if let ExprKind::IntLiteral(n) = &expr.kind {
+    fn extract_device_index(&self, expr: ExprId) -> Option<u32> {
+        if let ExprKind::IntLiteral(n) = self.arena.expr_kind(expr) {
             Some(*n as u32)
         } else {
             None
@@ -326,8 +335,10 @@ mod tests {
         let mut interner = nsl_lexer::Interner::new();
         let sym = Symbol(interner.get_or_intern(name));
         let scopes = ScopeMap::new();
+        let arena = AstArena::new();
         let mut diagnostics: Vec<Diagnostic> = Vec::new();
         let mut resolver = TypeResolver {
+            arena: &arena,
             interner: &interner,
             scopes: &scopes,
             diagnostics: &mut diagnostics,
@@ -339,8 +350,10 @@ mod tests {
         let mut interner = nsl_lexer::Interner::new();
         let sym = Symbol(interner.get_or_intern(name));
         let scopes = ScopeMap::new();
+        let arena = AstArena::new();
         let mut diagnostics: Vec<Diagnostic> = Vec::new();
         let resolver = TypeResolver {
+            arena: &arena,
             interner: &interner,
             scopes: &scopes,
             diagnostics: &mut diagnostics,

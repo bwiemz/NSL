@@ -1,5 +1,6 @@
 ---
 source: crates/nsl-lexer/tests/goldens.rs
+assertion_line: 188
 input_file: crates/nsl-lexer/tests/lex/operators.nsl
 ---
 diagnostics: none
@@ -37,8 +38,7 @@ tokens:
 5:10-5:11    Dot
 5:11-6:1     Newline
 6:1-6:3      Arrow
-6:4-6:5      Eq
-6:5-6:6      Gt
+6:4-6:6      FatArrow
 6:6-7:1      Newline
 7:1-7:2      LeftParen
 7:3-7:4      RightParen

@@ -168,12 +168,12 @@ jobs:
           echo "=== free space on TMPDIR (${TMPDIR:-/tmp}) ==="
           df -h "${TMPDIR:-/tmp}" || true
           echo
-          echo "### -p nsl-runtime --features interop --test dlpack_unsupported_dtype_refusal"
+          echo "### -p nsl-runtime --features interop --test interop_suite dlpack_unsupported_dtype_refusal"
           cargo test -p nsl-runtime --features interop \
-            --test dlpack_unsupported_dtype_refusal -- --test-threads=1 || true
+            --test interop_suite dlpack_unsupported_dtype_refusal:: -- --test-threads=1 || true
           echo
-          echo "### -p nsl-cli --test ccr_periodic_stride_gate"
-          cargo test -p nsl-cli --test ccr_periodic_stride_gate -- --test-threads=1 || true
+          echo "### -p nsl-cli --features experimental-fase --test experimental_suite ccr_periodic_stride_gate"
+          cargo test -p nsl-cli --features experimental-fase --test experimental_suite ccr_periodic_stride_gate:: -- --test-threads=1 || true
 
       # 29 nsl-codegen integration test files are `#![cfg(feature =
       # "test-helpers")]`. The step above builds them as EMPTY binaries, so
@@ -218,7 +218,7 @@ jobs:
       # elsewhere and process spawning is slowest there).
       - name: ZeRO SPMD parity gate (Linux/Windows)
         if: runner.os != 'macOS'
-        run: cargo test -p nsl-cli --test zero_spmd_gate -- --include-ignored --test-threads=1
+        run: cargo test -p nsl-cli --features experimental-cpdt --test experimental_suite zero_spmd_gate:: -- --include-ignored --test-threads=1
 
       - name: E2E smoke tests (macOS, non-blocking)
         if: runner.os == 'macOS'
@@ -282,8 +282,7 @@ jobs:
         # step's programs would have no `to_onnx`.
         run: |
           cargo test -p nsl-runtime --features onnx-rt-op,interop \
-            --test onnx_rt_compute_bridge \
-            --test onnx_rt_register_custom_ops
+            --test interop_suite onnx_rt_compute_bridge:: onnx_rt_register_custom_ops::
 
       - name: Set up Python
         uses: actions/setup-python@v7
@@ -472,45 +471,23 @@ jobs:
       # the NUL-terminator bug survived.
       - name: PTX emitter ptxas validation
         run: |
-          cargo test -p nsl-codegen --features test-helpers --test csha_ptx_ptxas_validation
-          cargo test -p nsl-codegen --features test-helpers --test csha_ptx_ptxas_backward_validation
-          cargo test -p nsl-codegen --test fused_linear_ce_bf16_ptxas
-          cargo test -p nsl-codegen --test fused_linear_ce_fp16_ptxas
-          cargo test -p nsl-codegen --test fused_linear_ce_large_vocab_ptxas
-          # Roadmap A2 step 2: the KIR async-copy group (cp.async / commit /
-          # wait under an sm_80 target) is emitted by backend_ptx and checked
-          # by the KIR verifier; this is the gate that proves ptxas takes it.
-          cargo test -p nsl-codegen --test kir_async_copy_ptxas
-          cargo test -p nsl-codegen --test kir_mma_ptxas
-          # Roadmap A2 step 2: a loop-carried value is a block parameter and
-          # an edge is a parallel copy; this proves ptxas takes the lowering.
-          cargo test -p nsl-codegen --test kir_block_params_ptxas
-          # Roadmap A2 step 3: user `kernel` blocks compile through KIR on
-          # the CUDA target (kernel.rs is gone); this assembles every shape
-          # the lowering accepts.
-          cargo test -p nsl-codegen --test kernel_block_ptxas
-          # Roadmap A2 step 4: the scalar ISA (bitwise, shifts, rem, min/max,
-          # rcp/rsqrt, shuffle modes, votes, .b16 memory, cast rounding,
-          # vector loads/stores, predicated stores) under PTX 7.8 / sm_80.
-          cargo test -p nsl-codegen --test kir_scalar_isa_ptxas
-          # Roadmap A2 step 9: the CFIE decode-attention kernel as KIR,
-          # assembled for every serving arch (sm_75..sm_120), and the
-          # hand header it replaced refused where its ISA could not name
-          # the target.
-          cargo test -p nsl-codegen --test cfie_decode_attn_ptxas
-          # The five CFIE hand emitters, built and assembled at every
-          # sm_version in the GPU table (their headers named targets their
-          # ISA could not on sm_86/87/89/120).
-          cargo test -p nsl-codegen --test cfie_ptx_headers_ptxas
-          # New-roadmap item 5: the fused adjoint elementwise-chain kernel
-          # (MFU C3) as KIR, assembled for every serving arch.
-          cargo test -p nsl-codegen --test ew_chain_ptxas
+          cargo test -p nsl-codegen --features experimental-all,test-helpers,nsl-runtime/experimental-all --test experimental_suite csha_ptx_ptxas_validation:: csha_ptx_ptxas_backward_validation:: cfie_decode_attn_ptxas:: cfie_ptx_headers_ptxas::
+          cargo test -p nsl-codegen --test core_suite \
+            fused_linear_ce_bf16_ptxas:: \
+            fused_linear_ce_fp16_ptxas:: \
+            fused_linear_ce_large_vocab_ptxas:: \
+            kir_async_copy_ptxas:: \
+            kir_mma_ptxas:: \
+            kir_block_params_ptxas:: \
+            kernel_block_ptxas:: \
+            kir_scalar_isa_ptxas:: \
+            ew_chain_ptxas::
 
       # Guard the blind spot itself: assert ptxas was actually found, so these
       # gates can never silently degrade to no-ops on a misconfigured runner.
       - name: Assert the ptxas gates did not skip
         run: |
-          out=$(cargo test -p nsl-codegen --test fused_linear_ce_bf16_ptxas -- --nocapture 2>&1)
+          out=$(cargo test -p nsl-codegen --test core_suite fused_linear_ce_bf16_ptxas:: -- --nocapture 2>&1)
           echo "$out" | grep -q "ptxas accepted" \
             || (echo "::error::ptxas gate skipped -- toolkit not visible to the tests" && exit 1)
 
@@ -626,7 +603,7 @@ jobs:
           # Delete one gate's #[ignore] and require a non-zero exit. Without
           # this, a manifest/scanner mismatch that made inventory() return
           # nothing would pass silently forever.
-          victim="crates/nsl-cli/tests/fn_lifetime_leak_gate.rs"
+          victim="crates/nsl-cli/tests/core_suite/fn_lifetime_leak_gate.rs"
           cp "${victim}" /tmp/victim.bak
           # Restore on EVERY exit path, including a failure between here and
           # the end of the step.
@@ -652,7 +629,7 @@ jobs:
           # --check-reasons to fail. Same posture as the step above: a scanner
           # that stopped emitting the gpu-inferred/unclassified labels would
           # otherwise turn this check into a permanent green.
-          victim="crates/nsl-cli/tests/fn_lifetime_leak_gate.rs"
+          victim="crates/nsl-cli/tests/core_suite/fn_lifetime_leak_gate.rs"
           cp "${victim}" /tmp/victim-reason.bak
           trap 'cp /tmp/victim-reason.bak "${victim}"' EXIT
           perl -0pi -e 's/#\[ignore = "requires CUDA GPU"\]/#[ignore]/' "${victim}"

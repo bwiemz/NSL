@@ -134,10 +134,11 @@
 use std::borrow::Cow;
 use std::collections::{HashMap, HashSet};
 
+use nsl_ast::arena::{AstArena, ExprId, PatternId, StmtId, SubscriptId};
 use nsl_ast::decl::FnDef;
-use nsl_ast::expr::{Expr, ExprKind, SubscriptKind};
-use nsl_ast::pattern::Pattern;
-use nsl_ast::stmt::{Block, Stmt, StmtKind};
+use nsl_ast::expr::{ExprKind, FStringPart, SubscriptKind};
+use nsl_ast::pattern::PatternKind;
+use nsl_ast::stmt::{Block, StmtKind};
 use nsl_ast::visitor::{walk_block, walk_expr, walk_stmt, Visitor};
 use nsl_ast::Symbol;
 
@@ -233,15 +234,16 @@ pub struct EscapeInfo {
 /// ANY parameter list, including a top-level `fn`. Testing the name alone gave
 /// `fn f(self, t)` an `arg_offset` of 1, so `param_is_captive("f", 0)` read the
 /// flag for `t` — a silent off-by-one that could free an escaping argument.
-pub(crate) fn has_self_param<R: Fn(Symbol) -> String>(
+pub(crate) fn has_self_param(
+    arena: &AstArena,
     key: &str,
     def: &FnDef,
-    resolve: &R,
+    resolve: &dyn Fn(Symbol) -> String,
 ) -> bool {
     key.contains("::")
         && !key.contains('%')
-        && def
-            .params
+        && arena
+            .params(def.params)
             .first()
             .is_some_and(|p| resolve(p.name) == "self")
 }
@@ -488,57 +490,52 @@ impl EscapeAnalysis {
     ///
     /// `defs` maps a call-site key (bare name, or `Model::method`) to that
     /// function's AST. `resolve` turns a `Symbol` into its source name.
-    pub fn analyze<R>(defs: &HashMap<String, FnDef>, resolve: &R) -> Self
-    where
-        R: Fn(Symbol) -> String,
-    {
-        Self::analyze_in_modules(defs, &Modules::default(), resolve)
+    pub fn analyze(
+        arena: &AstArena,
+        defs: &HashMap<String, FnDef>,
+        resolve: &dyn Fn(Symbol) -> String,
+    ) -> Self {
+        Self::analyze_in_modules(&|_| arena, defs, &Modules::default(), resolve)
     }
 
     /// [`Self::analyze`] over bodies from several modules; see [`Modules`].
     /// No receiver of a method call is typed.
-    pub fn analyze_in_modules<R>(
+    pub fn analyze_in_modules<'a>(
+        arena_for: &'a dyn Fn(&str) -> &'a AstArena,
         defs: &HashMap<String, FnDef>,
         modules: &Modules,
-        resolve: &R,
-    ) -> Self
-    where
-        R: Fn(Symbol) -> String,
-    {
-        Self::analyze_typed(defs, modules, &|_| Receiver::Unknown, resolve)
+        resolve: &dyn Fn(Symbol) -> String,
+    ) -> Self {
+        Self::analyze_typed(arena_for, defs, modules, &|_, _| Receiver::Unknown, resolve)
     }
 
     /// [`Self::analyze_in_modules`] with what is known of each method call's
     /// receiver.
-    pub fn analyze_typed<R>(
+    pub fn analyze_typed<'a>(
+        arena_for: &'a dyn Fn(&str) -> &'a AstArena,
         defs: &HashMap<String, FnDef>,
         modules: &Modules,
-        receiver: &dyn Fn(&Expr) -> Receiver,
-        resolve: &R,
-    ) -> Self
-    where
-        R: Fn(Symbol) -> String,
-    {
-        Self::analyze_with_proofs(defs, modules, &Proofs::default(), receiver, resolve)
+        receiver: &dyn Fn(&AstArena, ExprId) -> Receiver,
+        resolve: &dyn Fn(Symbol) -> String,
+    ) -> Self {
+        Self::analyze_with_proofs(defs, arena_for, modules, &Proofs::default(), receiver, resolve)
     }
 
     /// [`Self::analyze_typed`] taking what other modules proved, and proving
     /// what later ones take; see [`Proofs`].
-    pub fn analyze_with_proofs<R>(
+    pub fn analyze_with_proofs<'a>(
         defs: &HashMap<String, FnDef>,
+        arena_for: &'a dyn Fn(&str) -> &'a AstArena,
         modules: &Modules,
         proofs: &Proofs,
-        receiver: &dyn Fn(&Expr) -> Receiver,
-        resolve: &R,
-    ) -> Self
-    where
-        R: Fn(Symbol) -> String,
-    {
+        receiver: &dyn Fn(&AstArena, ExprId) -> Receiver,
+        resolve: &dyn Fn(Symbol) -> String,
+    ) -> Self {
         if std::env::var("NSL_NO_ESCAPE_ANALYSIS").as_deref() == Ok("1") {
             return Self::disabled();
         }
         let judge = |rules, read_bounds| {
-            Self::judge(defs, modules, proofs, receiver, resolve, rules, read_bounds)
+            Self::judge(defs, arena_for, modules, proofs, receiver, resolve, rules, read_bounds)
         };
         let mut slot_infos = judge(Rules::Slot, true);
         let judges_nested = slot_infos.keys().any(|key| key.contains('%'));
@@ -596,30 +593,30 @@ impl EscapeAnalysis {
     /// of the [`Proofs::export`] bodies alone. With `read_bounds`, a
     /// comprehension's `range` that only reads its bounds keeps nothing of
     /// what they name.
-    fn judge<R>(
+    fn judge<'a>(
         defs: &HashMap<String, FnDef>,
+        arena_for: &'a dyn Fn(&str) -> &'a AstArena,
         modules: &Modules,
         proofs: &Proofs,
-        receiver: &dyn Fn(&Expr) -> Receiver,
-        resolve: &R,
+        receiver: &dyn Fn(&AstArena, ExprId) -> Receiver,
+        resolve: &dyn Fn(Symbol) -> String,
         rules: Rules,
         read_bounds: bool,
-    ) -> HashMap<String, EscapeInfo>
-    where
-        R: Fn(Symbol) -> String,
-    {
+    ) -> HashMap<String, EscapeInfo> {
         let strict = rules != Rules::Temporary;
         let walked = |key: &str| rules != Rules::Export || proofs.export.contains(key);
+        let root_arena = |key: &str| -> &'a AstArena { arena_for(key.split('%').next().unwrap_or(key)) };
         let mut nested = HashMap::new();
         if strict {
             for (key, def) in defs {
-                builtin_named_fns(key, &def.body, resolve, &mut nested);
+                let arena = root_arena(key);
+                builtin_named_fns(arena, key, &def.body, resolve, &mut nested);
             }
         }
         let with_nested = if nested.is_empty() {
             Cow::Borrowed(defs)
         } else {
-            nested.extend(defs.iter().map(|(k, f)| (k.clone(), f.clone())));
+            nested.extend(defs.iter().map(|(k, f)| (k.clone(), *f)));
             Cow::Owned(nested)
         };
         let defs: &HashMap<String, FnDef> = &with_nested;
@@ -629,13 +626,15 @@ impl EscapeAnalysis {
             .iter()
             .filter(|(k, _)| walked(k))
             .map(|(k, f)| {
+                let arena = root_arena(k);
+                let params = arena.params(f.params);
                 (
                     k.clone(),
                     EscapeInfo {
-                        param_escapes: vec![false; f.params.len()],
-                        arg_offset: usize::from(has_self_param(k, f, resolve)),
-                        variadic: f.params.iter().any(|p| p.is_variadic),
-                        param_reaches_value: vec![false; f.params.len()],
+                        param_escapes: vec![false; params.len()],
+                        arg_offset: usize::from(has_self_param(arena, k, f, resolve)),
+                        variadic: params.iter().any(|p| p.is_variadic),
+                        param_reaches_value: vec![false; params.len()],
                     },
                 )
             })
@@ -643,12 +642,18 @@ impl EscapeAnalysis {
 
         // Monotone fixpoint. Bounded by (#params) flips plus one settling
         // pass, but keep a hard cap so a pathological input cannot spin.
-        let cap = 2 * defs.values().map(|f| f.params.len()).sum::<usize>() + 2;
+        let cap = 2 * defs
+            .iter()
+            .map(|(k, f)| root_arena(k).params(f.params).len())
+            .sum::<usize>()
+            + 2;
         for _ in 0..cap.max(2) {
             let mut changed = false;
             for (key, def) in defs.iter().filter(|(key, _)| walked(key)) {
+                let arena = root_arena(key);
                 let mut walker = Walker {
                     resolve,
+                    arena_for: &root_arena,
                     defs,
                     infos: &infos,
                     modules,
@@ -656,10 +661,10 @@ impl EscapeAnalysis {
                     closed: rules == Rules::Export,
                     receiver,
                     key: key.as_str(),
-                    bound: bound_names(&def.body),
-                    nested_fns: nested_fn_names(&def.body),
-                    params: def
-                        .params
+                    bound: bound_names(arena, &def.body),
+                    nested_fns: nested_fn_names(arena, &def.body),
+                    params: arena
+                        .params(def.params)
                         .iter()
                         .enumerate()
                         .map(|(i, p)| (p.name, i))
@@ -671,37 +676,13 @@ impl EscapeAnalysis {
                     strict,
                     read_bounds,
                 };
-                // Intra-body fixpoint. A store can precede the assignment that
-                // taints the stored symbol — the loop-carried
-                //     for i in ...:  self.last = cur;  cur = x
-                // publishes iteration N-1's value, so `cur` must be seen as
-                // aliasing `x` at a statement TEXTUALLY BEFORE the assignment
-                // that makes it so.
-                //
-                // A fixed two passes cannot do this while `aliases` updates
-                // are strong: pass 2 re-executes `let cur = zeros([4])` and
-                // wipes what pass 1 learned. Updates are therefore WEAK
-                // (union, `taint_binding`), which makes `aliases` grow
-                // monotonically, so iterating until it stops growing is a real
-                // fixpoint. Weak updates only ever over-approximate aliasing,
-                // which over-approximates escapes — the safe direction.
-                //
-                // It ends because every pass but the last adds to one of
-                // finite sets. Stopping it early reports a parameter at the
-                // far end of a long chain of assignments as not kept, which
-                // the rules for temporaries still do after nine passes.
-                //
-                // Strict passes alternate between source order and the
-                // reverse: a pass carries an alias along a whole chain that
-                // runs its way, and only one link of a chain that runs the
-                // other, so a long reversed chain took one pass per link.
                 let mut passes = 0;
                 loop {
                     let before_aliases: usize =
                         walker.aliases.values().map(|t| t.len()).sum();
                     let before_escaped = walker.escaped.len();
                     let before_reaching = walker.reaches_value.len();
-                    walker.walk_block(&def.body);
+                    walker.walk_block(arena, &def.body);
                     walker.backwards = strict && !walker.backwards;
                     passes += 1;
                     let after_aliases: usize =
@@ -778,8 +759,8 @@ fn builtin_effect(name: &str) -> Option<BuiltinEffect> {
         // `contiguous`, `unsqueeze`, `cast_like` and `half_to_f32` hold a count
         // on their source; `str` of a string and `int` of a tensor are their
         // argument itself. `max` / `min` of strings hand back one of them.
-        "contiguous" | "unsqueeze" | "cast_like" | "half_to_f32" | "int" | "float" | "str"
-        | "bool" | "max" | "min" => {
+        "contiguous" | "unsqueeze" | "squeeze" | "reshape" | "transpose" | "slice"
+        | "cast_like" | "half_to_f32" | "int" | "float" | "str" | "bool" | "max" | "min" => {
             Some(BuiltinEffect::MayReturnArgument)
         }
         "print" | "len" => Some(BuiltinEffect::Reads),
@@ -799,47 +780,47 @@ pub(crate) fn may_return_argument(name: &str) -> bool {
 }
 
 /// Every name a pattern inside `body` binds.
-pub(crate) fn bound_names(body: &Block) -> HashSet<Symbol> {
+pub(crate) fn bound_names(arena: &AstArena, body: &Block) -> HashSet<Symbol> {
     struct Bound(HashSet<Symbol>);
     impl Visitor for Bound {
-        fn visit_pattern(&mut self, pattern: &Pattern) {
-            crate::dict_lifetime::collect_pattern_syms(pattern, &mut self.0);
+        fn visit_pattern(&mut self, arena: &AstArena, pattern: PatternId) {
+            crate::dict_lifetime::collect_pattern_syms(arena, pattern, &mut self.0);
         }
     }
     let mut bound = Bound(HashSet::new());
-    walk_block(&mut bound, body);
+    walk_block(&mut bound, arena, body);
     bound.0
 }
 
 /// The names of the functions defined inside `body`.
-fn nested_fn_names(body: &Block) -> HashSet<Symbol> {
+fn nested_fn_names(arena: &AstArena, body: &Block) -> HashSet<Symbol> {
     struct Nested(HashSet<Symbol>);
     impl Visitor for Nested {
-        fn visit_stmt(&mut self, stmt: &Stmt) {
-            if let StmtKind::FnDef(def) = &stmt.kind {
+        fn visit_stmt(&mut self, arena: &AstArena, stmt: StmtId) {
+            if let StmtKind::FnDef(def) = arena.stmt_kind(stmt) {
                 self.0.insert(def.name);
             }
-            walk_stmt(self, stmt);
+            walk_stmt(self, arena, stmt);
         }
     }
     let mut nested = Nested(HashSet::new());
-    walk_block(&mut nested, body);
+    walk_block(&mut nested, arena, body);
     nested.0
 }
 
 /// The functions defined in `body` itself, not in a function of it.
-fn direct_fns(body: &Block) -> Vec<FnDef> {
+fn direct_fns(arena: &AstArena, body: &Block) -> Vec<FnDef> {
     struct Direct(Vec<FnDef>);
     impl Visitor for Direct {
-        fn visit_stmt(&mut self, stmt: &Stmt) {
-            match &stmt.kind {
-                StmtKind::FnDef(def) => self.0.push(def.clone()),
-                _ => walk_stmt(self, stmt),
+        fn visit_stmt(&mut self, arena: &AstArena, stmt: StmtId) {
+            match *arena.stmt_kind(stmt) {
+                StmtKind::FnDef(def) => self.0.push(def),
+                _ => walk_stmt(self, arena, stmt),
             }
         }
     }
     let mut direct = Direct(Vec::new());
-    walk_block(&mut direct, body);
+    walk_block(&mut direct, arena, body);
     direct.0
 }
 
@@ -849,19 +830,20 @@ fn direct_fns(body: &Block) -> Vec<FnDef> {
 /// other value it would keep what the function only reads. Two of one name
 /// are left out, so a call of either stays a call of a value.
 fn builtin_named_fns(
+    arena: &AstArena,
     key: &str,
     body: &Block,
     resolve: &dyn Fn(Symbol) -> String,
     out: &mut HashMap<String, FnDef>,
 ) {
-    let fns = direct_fns(body);
+    let fns = direct_fns(arena, body);
     for def in &fns {
         let name = resolve(def.name);
         let builtin = builtin_effect(&name).is_some() || matches!(name.as_str(), "map" | "filter");
         if builtin && fns.iter().filter(|f| f.name == def.name).count() == 1 {
             let inner = format!("{key}%{name}");
-            builtin_named_fns(&inner, &def.body, resolve, out);
-            out.insert(inner, def.clone());
+            builtin_named_fns(arena, &inner, &def.body, resolve, out);
+            out.insert(inner, *def);
         }
     }
 }
@@ -869,18 +851,51 @@ fn builtin_named_fns(
 /// Which parameters a value may alias. Empty = aliases nothing (a fresh value).
 type Taint = HashSet<usize>;
 
-struct Walker<'a, R: Fn(Symbol) -> String> {
-    resolve: &'a R,
-    defs: &'a HashMap<String, FnDef>,
-    infos: &'a HashMap<String, EscapeInfo>,
-    modules: &'a Modules,
-    proofs: &'a Proofs,
+#[derive(Clone, Copy)]
+enum CallArg {
+    Expr {
+        name: Option<Symbol>,
+        value: ExprId,
+    },
+    NoneLiteral,
+}
+
+impl CallArg {
+    fn from_ast(arg: &nsl_ast::expr::Arg) -> Self {
+        Self::Expr {
+            name: arg.name,
+            value: arg.value,
+        }
+    }
+
+    fn is_unnamed(&self) -> bool {
+        match self {
+            Self::Expr { name, .. } => name.is_none(),
+            Self::NoneLiteral => true,
+        }
+    }
+
+    fn expr(&self) -> Option<ExprId> {
+        match *self {
+            Self::Expr { value, .. } => Some(value),
+            Self::NoneLiteral => None,
+        }
+    }
+}
+
+struct Walker<'w, 'a> {
+    resolve: &'w dyn Fn(Symbol) -> String,
+    arena_for: &'w dyn Fn(&str) -> &'a AstArena,
+    defs: &'w HashMap<String, FnDef>,
+    infos: &'w HashMap<String, EscapeInfo>,
+    modules: &'w Modules,
+    proofs: &'w Proofs,
     /// Follow a call only to a builtin, to a [`Proofs::export`] key, or to
     /// what an earlier module proved, each named exactly.
     closed: bool,
-    receiver: &'a dyn Fn(&Expr) -> Receiver,
+    receiver: &'w dyn Fn(&AstArena, ExprId) -> Receiver,
     /// The key of the body being walked.
-    key: &'a str,
+    key: &'w str,
     /// Every name a pattern in the walked body binds (locals, loop and match
     /// variables): a call to one of them is a call to that value, not to a
     /// builtin of the same name.
@@ -903,7 +918,7 @@ struct Walker<'a, R: Fn(Symbol) -> String> {
     read_bounds: bool,
 }
 
-impl<R: Fn(Symbol) -> String> Walker<'_, R> {
+impl Walker<'_, '_> {
     fn escape_all(&mut self, t: &Taint) {
         for &i in t {
             self.escaped.insert(i);
@@ -933,24 +948,25 @@ impl<R: Fn(Symbol) -> String> Walker<'_, R> {
         self.aliases.entry(sym).or_default().extend(t);
     }
 
-    fn walk_block(&mut self, b: &Block) {
+    fn walk_block(&mut self, arena: &AstArena, b: &Block) {
+        let stmts = arena.stmts(b.stmts);
         if self.backwards {
-            b.stmts.iter().rev().for_each(|s| self.walk_stmt(s));
+            stmts.iter().rev().for_each(|&s| self.walk_stmt(arena, s));
         } else {
-            b.stmts.iter().for_each(|s| self.walk_stmt(s));
+            stmts.iter().for_each(|&s| self.walk_stmt(arena, s));
         }
     }
 
-    fn walk_stmt(&mut self, s: &Stmt) {
-        match &s.kind {
+    fn walk_stmt(&mut self, arena: &AstArena, s: StmtId) {
+        match *arena.stmt_kind(s) {
             StmtKind::VarDecl {
                 pattern,
                 value: Some(v),
                 ..
             } => {
-                let t = self.taint_of(v);
-                if let nsl_ast::pattern::PatternKind::Ident(sym) = &pattern.kind {
-                    self.taint_binding(*sym, t);
+                let t = self.taint_of(arena, v);
+                if let PatternKind::Ident(sym) = *arena.pattern_kind(pattern) {
+                    self.taint_binding(sym, t);
                 } else if !t.is_empty() {
                     // Destructuring an aliasing value: the parts may alias it
                     // and we do not track them — escape conservatively.
@@ -959,12 +975,12 @@ impl<R: Fn(Symbol) -> String> Walker<'_, R> {
             }
 
             StmtKind::Assign { target, value, .. } => {
-                let t = self.taint_of(value);
+                let t = self.taint_of(arena, value);
                 // `xs[f(p)] = v` runs `f` too, and it may keep `p`.
-                if self.strict && !matches!(target.kind, ExprKind::Ident(_)) {
-                    self.visit_reads(target);
+                if self.strict && !matches!(arena.expr_kind(target), ExprKind::Ident(_)) {
+                    self.visit_reads(arena, target);
                 }
-                match &target.kind {
+                match arena.expr_kind(target) {
                     ExprKind::Ident(sym) => {
                         // Rebinding a local: it may now ALSO alias whatever the
                         // RHS did (weak — see taint_binding).
@@ -979,7 +995,7 @@ impl<R: Fn(Symbol) -> String> Walker<'_, R> {
             }
 
             StmtKind::Return(Some(e)) => {
-                let t = self.taint_of(e);
+                let t = self.taint_of(arena, e);
                 self.escape_all(&t);
             }
 
@@ -989,14 +1005,14 @@ impl<R: Fn(Symbol) -> String> Walker<'_, R> {
                 elif_clauses,
                 else_block,
             } => {
-                self.visit_reads(condition);
-                self.walk_block(then_block);
-                for (c, b) in elif_clauses {
-                    self.visit_reads(c);
-                    self.walk_block(b);
+                self.visit_reads(arena, condition);
+                self.walk_block(arena, &then_block);
+                for &(c, b) in arena.elifs(elif_clauses) {
+                    self.visit_reads(arena, c);
+                    self.walk_block(arena, &b);
                 }
                 if let Some(b) = else_block {
-                    self.walk_block(b);
+                    self.walk_block(arena, &b);
                 }
             }
 
@@ -1007,55 +1023,59 @@ impl<R: Fn(Symbol) -> String> Walker<'_, R> {
             } => {
                 // Iterating an aliasing container hands out aliasing elements
                 // we do not track — escape conservatively.
-                let t = self.taint_of(iterable);
+                let t = self.taint_of(arena, iterable);
                 if !t.is_empty() {
                     self.escape_all(&t);
                 }
-                if let nsl_ast::pattern::PatternKind::Ident(sym) = &pattern.kind {
+                if let PatternKind::Ident(sym) = *arena.pattern_kind(pattern) {
                     // The loop variable is a fresh borrow of a container
                     // element each iteration; it does not alias a parameter
                     // unless the ITERABLE did, which is escaped above.
-                    self.aliases.entry(*sym).or_default();
+                    self.aliases.entry(sym).or_default();
                 }
-                self.walk_block(body);
+                self.walk_block(arena, &body);
             }
 
             StmtKind::While { condition, body } => {
-                self.visit_reads(condition);
-                self.walk_block(body);
+                self.visit_reads(arena, condition);
+                self.walk_block(arena, &body);
             }
 
             StmtKind::WhileLet { pattern, expr, body } => {
-                let t = self.taint_of(expr);
-                if let nsl_ast::pattern::PatternKind::Ident(sym) = &pattern.kind {
-                    self.taint_binding(*sym, t);
+                let t = self.taint_of(arena, expr);
+                if let PatternKind::Ident(sym) = *arena.pattern_kind(pattern) {
+                    self.taint_binding(sym, t);
                 } else {
                     self.escape_all(&t);
                 }
-                self.walk_block(body);
+                self.walk_block(arena, &body);
             }
 
             StmtKind::Match { subject, arms } => {
-                let t = self.taint_of(subject);
+                let t = self.taint_of(arena, subject);
                 // Pattern bindings alias the subject and are not tracked.
                 self.escape_all(&t);
-                for arm in arms {
-                    if let Some(g) = &arm.guard {
-                        self.visit_reads(g);
+                for arm in arena.match_arms(arms) {
+                    if let Some(g) = arm.guard {
+                        self.visit_reads(arena, g);
                     }
-                    self.walk_block(&arm.body);
+                    self.walk_block(arena, &arm.body);
                 }
             }
 
-            StmtKind::Expr(e) => self.visit_reads(e),
+            StmtKind::Expr(e) => self.visit_reads(arena, e),
 
             StmtKind::Decorated { decorators, stmt } => {
                 if self.strict {
-                    for arg in decorators.iter().filter_map(|d| d.args.as_ref()).flatten() {
-                        self.visit_reads(&arg.value);
+                    for dec in arena.decorators(decorators) {
+                        if let Some(args) = dec.args {
+                            for arg in arena.args(args) {
+                                self.visit_reads(arena, arg.value);
+                            }
+                        }
                     }
                 }
-                self.walk_stmt(stmt);
+                self.walk_stmt(arena, stmt);
             }
 
             // Nested DEFINITIONS introduce their own scope and cannot capture
@@ -1074,19 +1094,7 @@ impl<R: Fn(Symbol) -> String> Walker<'_, R> {
             | StmtKind::Return(None)
             | StmtKind::VarDecl { value: None, .. } => {}
 
-            // Block STATEMENTS are a different matter. `train(...)`,
-            // `grad(...)`, `distill(...)`, `quant(...)` and `serve` bodies are
-            // compiled against the ENCLOSING FuncState, so they can and do
-            // reference the enclosing function's locals and parameters. An
-            // earlier version of this arm asserted the opposite and skipped
-            // them, which made every escape inside such a block invisible.
-            // We do not model their control flow — fail CLOSED: anything they
-            // mention escapes.
             _ => {
-                // We do not descend into these bodies (they are typed block
-                // structs, not plain `Block`s in a uniform position). Escape
-                // every parameter: the only sound answer for a construct we
-                // do not model.
                 let all: Taint = self.params.values().copied().collect();
                 self.escape_all(&all);
             }
@@ -1096,113 +1104,97 @@ impl<R: Fn(Symbol) -> String> Walker<'_, R> {
     /// Walk a block and return the taint of its RESULT — the trailing
     /// expression statement, which is what a block/match-arm expression
     /// evaluates to.
-    fn block_result_taint(&mut self, b: &Block) -> Taint {
+    fn block_result_taint(&mut self, arena: &AstArena, b: &Block) -> Taint {
         let mut out = Taint::new();
-        for (i, st) in b.stmts.iter().enumerate() {
-            let is_last = i + 1 == b.stmts.len();
-            if is_last && let StmtKind::Expr(e) = &st.kind {
-                out.extend(self.taint_of(e));
+        let stmts = arena.stmts(b.stmts);
+        for (i, &st) in stmts.iter().enumerate() {
+            let is_last = i + 1 == stmts.len();
+            if is_last && let StmtKind::Expr(e) = *arena.stmt_kind(st) {
+                out.extend(self.taint_of(arena, e));
                 continue;
             }
-            self.walk_stmt(st);
+            self.walk_stmt(arena, st);
         }
         out
     }
 
     /// Visit an expression purely for its escaping side effects, discarding
     /// the resulting taint (statement position, condition position, ...).
-    fn visit_reads(&mut self, e: &Expr) {
-        let _ = self.taint_of(e);
+    fn visit_reads(&mut self, arena: &AstArena, e: ExprId) {
+        let _ = self.taint_of(arena, e);
     }
 
     /// Compute which parameters `e` may alias, recording any escapes it causes.
-    fn taint_of(&mut self, e: &Expr) -> Taint {
-        match &e.kind {
-            ExprKind::Ident(sym) => self.taint_of_name(*sym),
+    fn taint_of(&mut self, arena: &AstArena, e: ExprId) -> Taint {
+        match *arena.expr_kind(e) {
+            ExprKind::Ident(sym) => self.taint_of_name(sym),
 
-            ExprKind::Paren(inner) => self.taint_of(inner),
+            ExprKind::Paren(inner) => self.taint_of(arena, inner),
 
             // Reading a field of an aliasing object yields the FIELD's storage,
             // not the object's, so the chain breaks. The object is only read.
             ExprKind::MemberAccess { object, member } => {
                 // `p.T` of a vector is the vector itself.
-                if self.strict && (self.resolve)(*member) == "T" {
-                    return self.taint_of(object);
+                if self.strict && (self.resolve)(member) == "T" {
+                    return self.taint_of(arena, object);
                 }
-                self.visit_reads(object);
+                self.visit_reads(arena, object);
                 Taint::new()
             }
 
             // Subscripting may produce a view — keep the taint.
             ExprKind::Subscript { object, index } => {
-                let t = self.taint_of(object);
-                self.visit_subscript(index);
+                let t = self.taint_of(arena, object);
+                self.visit_subscript(arena, index);
                 t
             }
 
             // Fresh-result operations. Operands are read only.
             ExprKind::BinaryOp { left, right, .. } => {
-                self.visit_reads(left);
-                self.visit_reads(right);
+                self.visit_reads(arena, left);
+                self.visit_reads(arena, right);
                 Taint::new()
             }
             ExprKind::UnaryOp { operand, .. } => {
-                self.visit_reads(operand);
+                self.visit_reads(arena, operand);
                 Taint::new()
             }
-            // `x |> f` and `x |> f(a)` lower to a REAL call with the piped
-            // value as ARGUMENT 0 (see expr/mod.rs's Pipe lowering, which
-            // builds `arg_vals = vec![left_val]` and then appends the RHS
-            // call's own args). Treating this like a binary op discarded the
-            // piped value's taint AND never consulted the callee's escape
-            // facts for it — so `u |> keep(c)`, where `keep` stores its first
-            // parameter into a model field, reported `u` captive.
             ExprKind::Pipe { left, right } => {
-                let (callee, rest): (&Expr, &[nsl_ast::expr::Arg]) = match &right.kind {
-                    ExprKind::Call { callee, args } => (callee.as_ref(), args.as_slice()),
-                    // `x |> f` — the RHS is the callee itself.
-                    _ => (right.as_ref(), &[]),
+                let (callee, rest): (ExprId, &[nsl_ast::expr::Arg]) = match *arena.expr_kind(right) {
+                    ExprKind::Call { callee, args } => (callee, arena.args(args)),
+                    _ => (right, &[]),
                 };
-                // A piped list is built like any other, which holds what is
-                // put in it: walk it as one, here and only here. Walking it
-                // again as an argument doubled the work at each level of
-                // `[[x] |> f] |> f`. A list aliases no parameter, so what
-                // stands for it as the argument need not either.
-                let piped = if matches!(left.kind, ExprKind::ListLiteral(_)) {
-                    self.visit_reads(left);
-                    Expr {
-                        kind: ExprKind::NoneLiteral,
-                        span: left.span,
-                        id: left.id,
-                    }
+                let first = if matches!(arena.expr_kind(left), ExprKind::ListLiteral(_)) {
+                    self.visit_reads(arena, left);
+                    CallArg::NoneLiteral
                 } else {
-                    (**left).clone()
+                    CallArg::Expr { name: None, value: left }
                 };
-                let mut args: Vec<nsl_ast::expr::Arg> = Vec::with_capacity(rest.len() + 1);
-                args.push(nsl_ast::expr::Arg {
-                    name: None,
-                    value: piped,
-                    span: left.span,
-                });
-                args.extend(rest.iter().cloned());
-                self.taint_of_call(callee, &args)
+                let mut args = Vec::with_capacity(rest.len() + 1);
+                args.push(first);
+                args.extend(rest.iter().map(CallArg::from_ast));
+                self.taint_of_call(arena, callee, &args)
             }
 
-            ExprKind::Call { callee, args } => self.taint_of_call(callee, args),
+            ExprKind::Call { callee, args } => {
+                let call_args: Vec<CallArg> =
+                    arena.args(args).iter().map(CallArg::from_ast).collect();
+                self.taint_of_call(arena, callee, &call_args)
+            }
 
             // Aggregates hold references that can outlive the call.
             ExprKind::ListLiteral(items) | ExprKind::TupleLiteral(items) => {
-                for it in items {
-                    let t = self.taint_of(it);
+                for &it in arena.exprs(items) {
+                    let t = self.taint_of(arena, it);
                     self.escape_all(&t);
                 }
                 Taint::new()
             }
             ExprKind::DictLiteral(pairs) => {
-                for (k, v) in pairs {
-                    let tk = self.taint_of(k);
+                for &(k, v) in arena.pair_exprs(pairs) {
+                    let tk = self.taint_of(arena, k);
                     self.escape_all(&tk);
-                    let tv = self.taint_of(v);
+                    let tv = self.taint_of(arena, v);
                     self.escape_all(&tv);
                 }
                 Taint::new()
@@ -1212,9 +1204,9 @@ impl<R: Fn(Symbol) -> String> Walker<'_, R> {
             // escapes, wherever in it that is.
             ExprKind::Lambda { body, .. } => {
                 let t = if self.strict {
-                    self.taint_of_mentions(body, true)
+                    self.taint_of_mentions(arena, body, true)
                 } else {
-                    self.mentioned_params_expr(body)
+                    self.mentioned_params_expr(arena, body)
                 };
                 self.escape_all(&t);
                 Taint::new()
@@ -1226,71 +1218,55 @@ impl<R: Fn(Symbol) -> String> Walker<'_, R> {
                 then_expr,
                 else_expr,
             } => {
-                self.visit_reads(condition);
-                let mut t = self.taint_of(then_expr);
-                t.extend(self.taint_of(else_expr));
+                self.visit_reads(arena, condition);
+                let mut t = self.taint_of(arena, then_expr);
+                t.extend(self.taint_of(arena, else_expr));
                 t
             }
 
-            // The RESULT of a match/block expression is whatever its arms
-            // produce. Returning an empty taint here lost a parameter handed
-            // straight back by one arm (`case 0 => t`), so a later
-            // `self.buf = v` recorded nothing.
+            ExprKind::BlockExpr(b) => self.block_result_taint(arena, &b),
 
-            ExprKind::BlockExpr(b) => self.block_result_taint(b),
-
-            // The list holds its elements, and everything an iterable or the
-            // element names counts as put into it. Strictly, each part is
-            // walked as well: a call in one of them may keep what it is given.
             ExprKind::ListComp {
                 element,
                 generators,
             } => {
-                for g in generators {
-                    // A `range` that only reads its bounds puts nothing in the
-                    // list and keeps nothing: it is judged as a `for` judges it.
-                    let t = if self.read_bounds && self.is_read_only_range(&g.iterable) {
-                        self.taint_of(&g.iterable)
+                for g in arena.comp_gens(generators) {
+                    let t = if self.read_bounds && self.is_read_only_range(arena, g.iterable) {
+                        self.taint_of(arena, g.iterable)
                     } else {
-                        self.taint_of_comprehended(&g.iterable)
+                        self.taint_of_comprehended(arena, g.iterable)
                     };
                     self.escape_all(&t);
                     if self.strict {
-                        for condition in &g.conditions {
-                            self.visit_reads(condition);
+                        for &condition in arena.exprs(g.conditions) {
+                            self.visit_reads(arena, condition);
                         }
                     }
                 }
-                let t = self.taint_of_comprehended(element);
+                let t = self.taint_of_comprehended(arena, element);
                 self.escape_all(&t);
                 Taint::new()
             }
 
             ExprKind::Range { start, end, .. } => {
                 if let Some(s) = start {
-                    self.visit_reads(s);
+                    self.visit_reads(arena, s);
                 }
                 if let Some(en) = end {
-                    self.visit_reads(en);
+                    self.visit_reads(arena, en);
                 }
                 Taint::new()
             }
 
-
             ExprKind::FString(parts) => {
-                for p in parts {
-                    if let nsl_ast::expr::FStringPart::Expr(ex) = p {
-                        self.visit_reads(ex);
+                for &p in arena.fstring_parts(parts) {
+                    if let FStringPart::Expr(ex) = p {
+                        self.visit_reads(arena, ex);
                     }
                 }
                 Taint::new()
             }
 
-            // Literals, SelfRef and Error carry no operands, so an empty
-            // taint is exact for them. Everything else that might be added to
-            // ExprKind later must fail CLOSED, matching the documented
-            // posture: over-approximate by treating every parameter the
-            // expression mentions as aliased AND escaping.
             ExprKind::IntLiteral(_)
             | ExprKind::FloatLiteral(_)
             | ExprKind::StringLiteral(_)
@@ -1298,28 +1274,34 @@ impl<R: Fn(Symbol) -> String> Walker<'_, R> {
             | ExprKind::NoneLiteral
             | ExprKind::Error => Taint::new(),
 
-            // `self` in a body parses as SelfRef, NOT as `Ident(self_sym)`, so
-            // a parameter spelled `self` would otherwise never be tainted.
+            ExprKind::TryPropagate(inner) => self.taint_of(arena, inner),
+            ExprKind::Catch { expr: inner, arms } => {
+                let mut t = self.taint_of(arena, inner);
+                for arm in arena.catch_arms(arms) {
+                    t.extend(self.taint_of(arena, arm.body));
+                }
+                t
+            }
+            ExprKind::Coalesce { lhs, rhs } => {
+                let mut t = self.taint_of(arena, lhs);
+                t.extend(self.taint_of(arena, rhs));
+                t
+            }
             ExprKind::SelfRef => self.taint_of_self(),
-            // NO catch-all arm, deliberately. This match is EXHAUSTIVE over
-            // `ExprKind`, so adding a variant is a COMPILE ERROR here rather
-            // than a silently missed escape — a stronger guarantee than the
-            // fail-closed default the module doc describes for the places
-            // exhaustiveness is not available. Do not add a `_` arm.
         }
     }
 
-    fn visit_subscript(&mut self, k: &SubscriptKind) {
-        match k {
-            SubscriptKind::Index(e) => self.visit_reads(e),
+    fn visit_subscript(&mut self, arena: &AstArena, k: SubscriptId) {
+        match *arena.subscript(k) {
+            SubscriptKind::Index(e) => self.visit_reads(arena, e),
             SubscriptKind::Slice { lower, upper, step } => {
                 for e in [lower, upper, step].into_iter().flatten() {
-                    self.visit_reads(e);
+                    self.visit_reads(arena, e);
                 }
             }
             SubscriptKind::MultiDim(parts) => {
-                for p in parts {
-                    self.visit_subscript(p);
+                for &p in arena.subscript_slice(parts) {
+                    self.visit_subscript(arena, p);
                 }
             }
         }
@@ -1354,11 +1336,11 @@ impl<R: Fn(Symbol) -> String> Walker<'_, R> {
 
     /// Whether `object` is reached from a name nothing in the walked body
     /// binds, such as a module alias.
-    fn is_outside_name(&self, object: &Expr) -> bool {
-        match &object.kind {
-            ExprKind::Ident(sym) => !self.is_value_name(*sym),
+    fn is_outside_name(&self, arena: &AstArena, object: ExprId) -> bool {
+        match *arena.expr_kind(object) {
+            ExprKind::Ident(sym) => !self.is_value_name(sym),
             ExprKind::Paren(inner) | ExprKind::MemberAccess { object: inner, .. } => {
-                self.is_outside_name(inner)
+                self.is_outside_name(arena, inner)
             }
             _ => false,
         }
@@ -1387,22 +1369,22 @@ impl<R: Fn(Symbol) -> String> Walker<'_, R> {
 
     /// The parameters behind the receivers of the `.to()` calls whose results
     /// `e` may evaluate to.
-    fn cast_receivers(&mut self, e: &Expr) -> Taint {
-        match &e.kind {
-            ExprKind::Paren(inner) => self.cast_receivers(inner),
+    fn cast_receivers(&mut self, arena: &AstArena, e: ExprId) -> Taint {
+        match *arena.expr_kind(e) {
+            ExprKind::Paren(inner) => self.cast_receivers(arena, inner),
             ExprKind::IfExpr { then_expr, else_expr, .. } => {
-                let mut t = self.cast_receivers(then_expr);
-                t.extend(self.cast_receivers(else_expr));
+                let mut t = self.cast_receivers(arena, then_expr);
+                t.extend(self.cast_receivers(arena, else_expr));
                 t
             }
-            ExprKind::BlockExpr(block) => match block.stmts.last().map(|s| &s.kind) {
-                Some(StmtKind::Expr(last)) => self.cast_receivers(last),
+            ExprKind::BlockExpr(block) => match arena.stmts(block.stmts).last().map(|&s| *arena.stmt_kind(s)) {
+                Some(StmtKind::Expr(last)) => self.cast_receivers(arena, last),
                 _ => Taint::new(),
             },
-            ExprKind::Call { callee, .. } => match &callee.kind {
-                ExprKind::MemberAccess { object, member } if (self.resolve)(*member) == "to" => {
-                    let mut t = self.taint_of(object);
-                    t.extend(self.cast_receivers(object));
+            ExprKind::Call { callee, .. } => match *arena.expr_kind(callee) {
+                ExprKind::MemberAccess { object, member } if (self.resolve)(member) == "to" => {
+                    let mut t = self.taint_of(arena, object);
+                    t.extend(self.cast_receivers(arena, object));
                     t
                 }
                 _ => Taint::new(),
@@ -1411,27 +1393,11 @@ impl<R: Fn(Symbol) -> String> Walker<'_, R> {
         }
     }
 
-    /// The body `object.m(..)` runs, if a method of that name can be the one,
-    /// whether the call may instead be to the function held in a field, and
-    /// whether the body is the one called for certain (a model's, by the
-    /// receiver's type, not taken by name).
-    ///
-    /// Only a model has methods. Where the receiver is not typed and no field
-    /// has the name, it is taken for the method only one model declares.
-    ///
-    /// Strictly, a known receiver runs its model's method however many others
-    /// declare the name (a model's name is unique in a program, and the
-    /// compiled call is picked by the same pair); an untyped one is not taken
-    /// for another model's method where the name may be a decorated imported
-    /// model's, or where it may be a module, whose function of that name is
-    /// another one. For a temporary a known receiver's method is taken only
-    /// where one model declares the name. For export no method is taken by
-    /// name.
-    fn method_call(&self, object: &Expr, m: &str) -> (Option<String>, bool, bool) {
-        let mut receiver = (self.receiver)(object);
+    fn method_call(&self, arena: &AstArena, object: ExprId, m: &str) -> (Option<String>, bool, bool) {
+        let mut receiver = (self.receiver)(arena, object);
         // The types of an imported body are not known, but `self` is.
         if receiver == Receiver::Unknown
-            && matches!(object.kind, ExprKind::SelfRef)
+            && matches!(arena.expr_kind(object), ExprKind::SelfRef)
             && !self.key.contains('%')
             && let Some((model, _)) = self.key.split_once("::")
         {
@@ -1465,7 +1431,7 @@ impl<R: Fn(Symbol) -> String> Walker<'_, R> {
             Receiver::Other => (None, false, false),
             Receiver::Unknown if stored => (None, true, false),
             Receiver::Unknown if self.closed => (None, false, false),
-            Receiver::Unknown if self.strict && self.is_outside_name(object) => {
+            Receiver::Unknown if self.strict && self.is_outside_name(arena, object) => {
                 (None, false, false)
             }
             Receiver::Unknown => (unique(), false, false),
@@ -1496,25 +1462,19 @@ impl<R: Fn(Symbol) -> String> Walker<'_, R> {
         key.or_else(bodiless).filter(|key| !self.closed || self.exportable(key))
     }
 
-    fn taint_of_call(&mut self, callee: &Expr, args: &[nsl_ast::expr::Arg]) -> Taint {
-        // Resolve the callee to an analysis key and, for method calls, to the
-        // receiver expression.
-        // For a plain call, `called` is the name as written and `key` the body
-        // it reaches, if analysed; `maybe_builtin` is false when an imported
-        // function of that name could be the callee.
+    fn taint_of_call(&mut self, arena: &AstArena, callee: ExprId, args: &[CallArg]) -> Taint {
         let mut called: Option<String> = None;
         let mut maybe_builtin = false;
         let mut field_call = false;
-        // Whether `key` is the body called for certain.
         let mut exact = false;
-        let (key, method_name, receiver): (Option<String>, Option<String>, Option<&Expr>) =
-            match &callee.kind {
+        let (key, method_name, receiver): (Option<String>, Option<String>, Option<ExprId>) =
+            match *arena.expr_kind(callee) {
                 ExprKind::Ident(sym) => {
-                    let name = (self.resolve)(*sym);
+                    let name = (self.resolve)(sym);
                     let (mut key, builtin) = self.modules.resolve_call(self.defs, self.key, &name);
                     maybe_builtin = builtin;
                     if self.strict {
-                        let named = self.named_callee(*sym, &name, key.clone());
+                        let named = self.named_callee(sym, &name, key.clone());
                         exact = named.is_some();
                         if self.closed {
                             key = named;
@@ -1526,26 +1486,26 @@ impl<R: Fn(Symbol) -> String> Walker<'_, R> {
                     (key, None, None)
                 }
                 ExprKind::MemberAccess { object, member } => {
-                    let m = (self.resolve)(*member);
+                    let m = (self.resolve)(member);
                     let key;
-                    (key, field_call, exact) = self.method_call(object, &m);
-                    (key, Some(m), Some(object.as_ref()))
+                    (key, field_call, exact) = self.method_call(arena, object, &m);
+                    (key, Some(m), Some(object))
                 }
                 // `make(p)(x)`, `fs[f(p)](x)`: the callee runs as well.
                 _ => {
                     if self.strict {
-                        self.visit_reads(callee);
+                        self.visit_reads(arena, callee);
                     }
                     (None, None, None)
                 }
             };
 
         // A function of this body named like a builtin is the one called.
-        let nested = match &callee.kind {
+        let nested = match *arena.expr_kind(callee) {
             ExprKind::Ident(sym)
                 if self.strict
-                    && !self.params.contains_key(sym)
-                    && !self.bound.contains(sym) =>
+                    && !self.params.contains_key(&sym)
+                    && !self.bound.contains(&sym) =>
             {
                 called.as_deref().and_then(|name| self.builtin_named(name))
             }
@@ -1555,7 +1515,7 @@ impl<R: Fn(Symbol) -> String> Walker<'_, R> {
 
         // The receiver is read; if the method is alias-preserving its taint
         // flows to the result.
-        let recv_taint = receiver.map(|r| self.taint_of(r)).unwrap_or_default();
+        let recv_taint = receiver.map(|r| self.taint_of(arena, r)).unwrap_or_default();
 
         let name_for_blacklist = method_name
             .clone()
@@ -1565,49 +1525,45 @@ impl<R: Fn(Symbol) -> String> Walker<'_, R> {
 
         // `map` and `filter` call the function they are given and drop it.
         // Elements of the list can end up in the result.
-        if let ExprKind::Ident(sym) = &callee.kind
+        if let ExprKind::Ident(sym) = *arena.expr_kind(callee)
             && maybe_builtin
             && nested.is_none()
-            && !self.hides_builtin(*sym)
+            && !self.hides_builtin(sym)
             && matches!(called.as_deref(), Some("map" | "filter"))
             && let [function, list] = args
         {
-            self.visit_reads(&function.value);
-            let t = self.taint_of(&list.value);
+            if let Some(val) = function.expr() {
+                self.visit_reads(arena, val);
+            }
+            let t = list.expr().map(|val| self.taint_of(arena, val)).unwrap_or_default();
             self.escape_all(&t);
             return Taint::new();
         }
 
-        // Some builtins only read their arguments, so none of them escapes
-        // through the call. Without this, `fn l(p): return mean(p)` made `p`
-        // escape, and every caller stranded the tensor it passed — one per
-        // training step for a loss written that way. The name must not be a
-        // function anywhere in reach (that one is the callee) or a value of
-        // the walked body (a lambda bound to `exp`, or a function defined
-        // there, is called instead of the builtin).
-        if let ExprKind::Ident(sym) = &callee.kind
+        if let ExprKind::Ident(sym) = *arena.expr_kind(callee)
             && maybe_builtin
             && nested.is_none()
             && !is_retaining
-            && !self.hides_builtin(*sym)
+            && !self.hides_builtin(sym)
             && let Some(effect) = called.as_deref().and_then(builtin_effect)
         {
-            // These copy from a list written as their argument, which is
-            // freed with the call: its items are only read.
             let copies =
-                self.strict && matches!(called.as_deref(), Some("stack" | "tensor_cat"));
+                self.strict && matches!(called.as_deref(), Some("stack" | "tensor_cat" | "cat"));
             let mut result = Taint::new();
             for (i, a) in args.iter().enumerate() {
+                let Some(val) = a.expr() else {
+                    continue;
+                };
                 if copies
                     && i == 0
-                    && let ExprKind::ListLiteral(items) = &a.value.kind
+                    && let ExprKind::ListLiteral(items) = *arena.expr_kind(val)
                 {
-                    for item in items {
-                        self.visit_reads(item);
+                    for &item in arena.exprs(items) {
+                        self.visit_reads(arena, item);
                     }
                     continue;
                 }
-                let t = self.taint_of(&a.value);
+                let t = self.taint_of(arena, val);
                 if effect == BuiltinEffect::MayReturnArgument {
                     result.extend(t);
                 }
@@ -1622,32 +1578,31 @@ impl<R: Fn(Symbol) -> String> Walker<'_, R> {
         let offset = known.map(|i| i.arg_offset).unwrap_or(0);
         let arity_ok = key
             .as_deref()
-            .and_then(|k| self.defs.get(k))
-            .is_some_and(|d| {
-                d.params.len() == args.len() + offset
-                    && !d.params.iter().any(|p| p.is_variadic)
+            .and_then(|k| self.defs.get(k).map(|d| (k, d)))
+            .is_some_and(|(k, d)| {
+                let callee_params = (self.arena_for)(k).params(d.params);
+                callee_params.len() == args.len() + offset
+                    && !callee_params.iter().any(|p| p.is_variadic)
             });
 
         // A function value: a parameter or local, a function defined in this
         // body, or whatever an expression such as `fs[0]` evaluates to.
-        let through_value = match &callee.kind {
-            ExprKind::Ident(sym) => nested.is_none() && self.is_value_name(*sym),
+        let through_value = match *arena.expr_kind(callee) {
+            ExprKind::Ident(sym) => nested.is_none() && self.is_value_name(sym),
             ExprKind::MemberAccess { .. } => field_call,
             _ => true,
         };
 
-        // What the module that compiled the callee proved, which stands for
-        // this compile's walk of its body, and what it did not.
         let named = key.as_deref().filter(|_| self.strict);
         let proven = named
             .filter(|_| exact && !through_value && !is_retaining)
-            .filter(|_| args.iter().all(|a| a.name.is_none()))
+            .filter(|_| args.iter().all(|a| a.is_unnamed()))
             .and_then(|k| self.proofs.imported.get(k))
             .filter(|reads| reads.len() == args.len());
         let refuted = named.and_then(|k| self.proofs.refuted.get(k));
 
         for (i, a) in args.iter().enumerate() {
-            let mut t = self.taint_of(&a.value);
+            let mut t = a.expr().map(|val| self.taint_of(arena, val)).unwrap_or_default();
             if proven.is_some_and(|reads| reads[i]) {
                 continue;
             }
@@ -1656,11 +1611,10 @@ impl<R: Fn(Symbol) -> String> Walker<'_, R> {
                     info.param_reaches_value.get(i + offset) == Some(&true)
                 });
             if reaches {
-                // A function value keeps what it likes without a reference,
-                // and `.to()` may hand it the receiver itself, so the
-                // receiver must not be released either.
-                let receivers = self.cast_receivers(&a.value);
-                t.extend(receivers);
+                if let Some(val) = a.expr() {
+                    let receivers = self.cast_receivers(arena, val);
+                    t.extend(receivers);
+                }
                 self.reaches_value.extend(t.iter().copied());
                 self.escape_all(&t);
             }
@@ -1701,15 +1655,15 @@ impl<R: Fn(Symbol) -> String> Walker<'_, R> {
 
     /// Whether `e` is the builtin `range` of bounds that only read what they
     /// name, or such a range expression.
-    fn is_read_only_range(&self, e: &Expr) -> bool {
-        match &e.kind {
-            ExprKind::Paren(inner) => self.is_read_only_range(inner),
+    fn is_read_only_range(&self, arena: &AstArena, e: ExprId) -> bool {
+        match *arena.expr_kind(e) {
+            ExprKind::Paren(inner) => self.is_read_only_range(arena, inner),
             ExprKind::Range { start, end, .. } => {
-                [start, end].into_iter().flatten().all(|bound| self.only_reads(bound))
+                [start, end].into_iter().flatten().all(|bound| self.only_reads(arena, bound))
             }
             ExprKind::Call { callee, args } => {
-                self.calls_builtin(callee, "range")
-                    && args.iter().all(|a| self.only_reads(&a.value))
+                self.calls_builtin(arena, callee, "range")
+                    && arena.args(args).iter().all(|a| self.only_reads(arena, a.value))
             }
             _ => false,
         }
@@ -1717,51 +1671,52 @@ impl<R: Fn(Symbol) -> String> Walker<'_, R> {
 
     /// Whether evaluating `e` can keep nothing it names: it runs no code of
     /// the program's.
-    fn only_reads(&self, e: &Expr) -> bool {
-        match &e.kind {
+    fn only_reads(&self, arena: &AstArena, e: ExprId) -> bool {
+        match *arena.expr_kind(e) {
             ExprKind::IntLiteral(_) | ExprKind::Ident(_) => true,
             ExprKind::Paren(inner)
             | ExprKind::UnaryOp { operand: inner, .. }
-            | ExprKind::MemberAccess { object: inner, .. } => self.only_reads(inner),
+            | ExprKind::MemberAccess { object: inner, .. } => self.only_reads(arena, inner),
             ExprKind::BinaryOp { left, right, .. } => {
-                self.only_reads(left) && self.only_reads(right)
+                self.only_reads(arena, left) && self.only_reads(arena, right)
             }
             ExprKind::Subscript { object, index } => {
-                matches!(index.as_ref(), SubscriptKind::Index(i) if self.only_reads(i))
-                    && self.only_reads(object)
+                matches!(*arena.subscript(index), SubscriptKind::Index(i) if self.only_reads(arena, i))
+                    && self.only_reads(arena, object)
             }
             ExprKind::Call { callee, args } => {
-                self.calls_builtin(callee, "len") && args.iter().all(|a| self.only_reads(&a.value))
+                self.calls_builtin(arena, callee, "len")
+                    && arena.args(args).iter().all(|a| self.only_reads(arena, a.value))
             }
             _ => false,
         }
     }
 
     /// Whether `callee` is certain to call the builtin `name`.
-    fn calls_builtin(&self, callee: &Expr, name: &str) -> bool {
-        matches!(&callee.kind, ExprKind::Ident(sym)
-            if (self.resolve)(*sym) == name
-                && !self.hides_builtin(*sym)
-                && !self.nested_fns.contains(sym)
+    fn calls_builtin(&self, arena: &AstArena, callee: ExprId, name: &str) -> bool {
+        matches!(*arena.expr_kind(callee), ExprKind::Ident(sym)
+            if (self.resolve)(sym) == name
+                && !self.hides_builtin(sym)
+                && !self.nested_fns.contains(&sym)
                 && self.builtin_named(name).is_none()
                 && self.modules.resolve_call(self.defs, self.key, name) == (None, true))
     }
 
     /// What a comprehension's iterable or element puts into its list.
-    fn taint_of_comprehended(&mut self, e: &Expr) -> Taint {
+    fn taint_of_comprehended(&mut self, arena: &AstArena, e: ExprId) -> Taint {
         if !self.strict {
-            return self.mentioned_params_expr(e);
+            return self.mentioned_params_expr(arena, e);
         }
-        let mut t = self.taint_of(e);
-        t.extend(self.taint_of_mentions(e, false));
+        let mut t = self.taint_of(arena, e);
+        t.extend(self.taint_of_mentions(arena, e, false));
         t
     }
 
     /// The parameters `e` mentions by their own names, in the places the rules
     /// for temporaries look.
-    fn mentioned_params_expr(&self, e: &Expr) -> Taint {
+    fn mentioned_params_expr(&self, arena: &AstArena, e: ExprId) -> Taint {
         let mut out = Taint::new();
-        collect_expr_idents(e, &mut |sym| {
+        collect_expr_idents(arena, e, &mut |sym| {
             if let Some(&i) = self.params.get(&sym) {
                 out.insert(i);
             }
@@ -1773,12 +1728,12 @@ impl<R: Fn(Symbol) -> String> Walker<'_, R> {
     /// lambda captures (`captured`), or what a comprehension may put into its
     /// list. An index or a condition there is only read, and the list is given
     /// neither; what a call in one keeps is found by the walk of each part.
-    fn taint_of_mentions(&self, e: &Expr, captured: bool) -> Taint {
+    fn taint_of_mentions(&self, arena: &AstArena, e: ExprId, captured: bool) -> Taint {
         let mut mentions = Mentions {
             captured,
             ..Mentions::default()
         };
-        mentions.visit_expr(e);
+        mentions.visit_expr(arena, e);
         if mentions.opaque {
             return self.params.values().copied().collect();
         }
@@ -1793,23 +1748,23 @@ impl<R: Fn(Symbol) -> String> Walker<'_, R> {
     }
 }
 
-fn collect_block_idents(b: &Block, f: &mut impl FnMut(Symbol)) {
-    for s in &b.stmts {
-        collect_stmt_idents(s, f);
+fn collect_block_idents(arena: &AstArena, b: &Block, f: &mut impl FnMut(Symbol)) {
+    for &s in arena.stmts(b.stmts) {
+        collect_stmt_idents(arena, s, f);
     }
 }
 
-fn collect_stmt_idents(s: &Stmt, f: &mut impl FnMut(Symbol)) {
-    match &s.kind {
+fn collect_stmt_idents(arena: &AstArena, s: StmtId, f: &mut impl FnMut(Symbol)) {
+    match *arena.stmt_kind(s) {
         StmtKind::VarDecl {
             value: Some(v), ..
-        } => collect_expr_idents(v, f),
+        } => collect_expr_idents(arena, v, f),
         StmtKind::Assign { target, value, .. } => {
-            collect_expr_idents(target, f);
-            collect_expr_idents(value, f);
+            collect_expr_idents(arena, target, f);
+            collect_expr_idents(arena, value, f);
         }
         StmtKind::Return(Some(e)) | StmtKind::Expr(e) => {
-            collect_expr_idents(e, f)
+            collect_expr_idents(arena, e, f)
         }
         StmtKind::If {
             condition,
@@ -1817,100 +1772,100 @@ fn collect_stmt_idents(s: &Stmt, f: &mut impl FnMut(Symbol)) {
             elif_clauses,
             else_block,
         } => {
-            collect_expr_idents(condition, f);
-            collect_block_idents(then_block, f);
-            for (c, b) in elif_clauses {
-                collect_expr_idents(c, f);
-                collect_block_idents(b, f);
+            collect_expr_idents(arena, condition, f);
+            collect_block_idents(arena, &then_block, f);
+            for &(c, b) in arena.elifs(elif_clauses) {
+                collect_expr_idents(arena, c, f);
+                collect_block_idents(arena, &b, f);
             }
             if let Some(b) = else_block {
-                collect_block_idents(b, f);
+                collect_block_idents(arena, &b, f);
             }
         }
         StmtKind::For { iterable, body, .. } => {
-            collect_expr_idents(iterable, f);
-            collect_block_idents(body, f);
+            collect_expr_idents(arena, iterable, f);
+            collect_block_idents(arena, &body, f);
         }
         StmtKind::While { condition, body } => {
-            collect_expr_idents(condition, f);
-            collect_block_idents(body, f);
+            collect_expr_idents(arena, condition, f);
+            collect_block_idents(arena, &body, f);
         }
         StmtKind::WhileLet { expr, body, .. } => {
-            collect_expr_idents(expr, f);
-            collect_block_idents(body, f);
+            collect_expr_idents(arena, expr, f);
+            collect_block_idents(arena, &body, f);
         }
         StmtKind::Match { subject, arms } => {
-            collect_expr_idents(subject, f);
-            for a in arms {
-                if let Some(g) = &a.guard {
-                    collect_expr_idents(g, f);
+            collect_expr_idents(arena, subject, f);
+            for a in arena.match_arms(arms) {
+                if let Some(g) = a.guard {
+                    collect_expr_idents(arena, g, f);
                 }
-                collect_block_idents(&a.body, f);
+                collect_block_idents(arena, &a.body, f);
             }
         }
-        StmtKind::Decorated { stmt, .. } => collect_stmt_idents(stmt, f),
+        StmtKind::Decorated { stmt, .. } => collect_stmt_idents(arena, stmt, f),
         _ => {}
     }
 }
 
-fn collect_expr_idents(e: &Expr, f: &mut impl FnMut(Symbol)) {
-    match &e.kind {
-        ExprKind::Ident(sym) => f(*sym),
+fn collect_expr_idents(arena: &AstArena, e: ExprId, f: &mut impl FnMut(Symbol)) {
+    match *arena.expr_kind(e) {
+        ExprKind::Ident(sym) => f(sym),
         ExprKind::Paren(i) | ExprKind::UnaryOp { operand: i, .. } => {
-            collect_expr_idents(i, f)
+            collect_expr_idents(arena, i, f)
         }
-        ExprKind::MemberAccess { object, .. } => collect_expr_idents(object, f),
-        ExprKind::Subscript { object, .. } => collect_expr_idents(object, f),
+        ExprKind::MemberAccess { object, .. } => collect_expr_idents(arena, object, f),
+        ExprKind::Subscript { object, .. } => collect_expr_idents(arena, object, f),
         ExprKind::BinaryOp { left, right, .. } | ExprKind::Pipe { left, right } => {
-            collect_expr_idents(left, f);
-            collect_expr_idents(right, f);
+            collect_expr_idents(arena, left, f);
+            collect_expr_idents(arena, right, f);
         }
         ExprKind::Call { callee, args } => {
-            collect_expr_idents(callee, f);
-            for a in args {
-                collect_expr_idents(&a.value, f);
+            collect_expr_idents(arena, callee, f);
+            for a in arena.args(args) {
+                collect_expr_idents(arena, a.value, f);
             }
         }
         ExprKind::ListLiteral(xs) | ExprKind::TupleLiteral(xs) => {
-            for x in xs {
-                collect_expr_idents(x, f);
+            for &x in arena.exprs(xs) {
+                collect_expr_idents(arena, x, f);
             }
         }
         ExprKind::DictLiteral(ps) => {
-            for (k, v) in ps {
-                collect_expr_idents(k, f);
-                collect_expr_idents(v, f);
+            for &(k, v) in arena.pair_exprs(ps) {
+                collect_expr_idents(arena, k, f);
+                collect_expr_idents(arena, v, f);
             }
         }
-        ExprKind::Lambda { body, .. } => collect_expr_idents(body, f),
-        ExprKind::BlockExpr(b) => collect_block_idents(b, f),
+        ExprKind::Lambda { body, .. } => collect_expr_idents(arena, body, f),
+        ExprKind::BlockExpr(b) => collect_block_idents(arena, &b, f),
         ExprKind::IfExpr {
             condition,
             then_expr,
             else_expr,
         } => {
-            collect_expr_idents(condition, f);
-            collect_expr_idents(then_expr, f);
-            collect_expr_idents(else_expr, f);
+            collect_expr_idents(arena, condition, f);
+            collect_expr_idents(arena, then_expr, f);
+            collect_expr_idents(arena, else_expr, f);
         }
         ExprKind::ListComp {
             element,
             generators,
         } => {
-            collect_expr_idents(element, f);
-            for g in generators {
-                collect_expr_idents(&g.iterable, f);
+            collect_expr_idents(arena, element, f);
+            for g in arena.comp_gens(generators) {
+                collect_expr_idents(arena, g.iterable, f);
             }
         }
         ExprKind::Range { start, end, .. } => {
             for x in [start, end].into_iter().flatten() {
-                collect_expr_idents(x, f);
+                collect_expr_idents(arena, x, f);
             }
         }
         ExprKind::FString(parts) => {
-            for p in parts {
-                if let nsl_ast::expr::FStringPart::Expr(ex) = p {
-                    collect_expr_idents(ex, f);
+            for &p in arena.fstring_parts(parts) {
+                if let FStringPart::Expr(ex) = p {
+                    collect_expr_idents(arena, ex, f);
                 }
             }
         }
@@ -1930,33 +1885,33 @@ struct Mentions {
 }
 
 impl Visitor for Mentions {
-    fn visit_stmt(&mut self, stmt: &Stmt) {
-        self.opaque |= matches!(stmt.kind, StmtKind::QuantBlock(_) | StmtKind::ServeBlock(_));
-        walk_stmt(self, stmt);
+    fn visit_stmt(&mut self, arena: &AstArena, stmt: StmtId) {
+        self.opaque |= matches!(arena.stmt_kind(stmt), StmtKind::QuantBlock(_) | StmtKind::ServeBlock(_));
+        walk_stmt(self, arena, stmt);
     }
 
-    fn visit_expr(&mut self, expr: &Expr) {
-        match &expr.kind {
+    fn visit_expr(&mut self, arena: &AstArena, expr: ExprId) {
+        match *arena.expr_kind(expr) {
             ExprKind::Ident(sym) => {
-                self.names.insert(*sym);
+                self.names.insert(sym);
             }
             ExprKind::SelfRef => self.self_ref = true,
-            ExprKind::Subscript { object, .. } if !self.captured => self.visit_expr(object),
+            ExprKind::Subscript { object, .. } if !self.captured => self.visit_expr(arena, object),
             ExprKind::ListComp {
                 element,
                 generators,
             } if !self.captured => {
-                self.visit_expr(element);
-                for g in generators {
-                    self.visit_expr(&g.iterable);
+                self.visit_expr(arena, element);
+                for g in arena.comp_gens(generators) {
+                    self.visit_expr(arena, g.iterable);
                 }
             }
             ExprKind::Lambda { body, .. } => {
                 let outer = std::mem::replace(&mut self.captured, true);
-                self.visit_expr(body);
+                self.visit_expr(arena, body);
                 self.captured = outer;
             }
-            _ => walk_expr(self, expr),
+            _ => walk_expr(self, arena, expr),
         }
     }
 }
@@ -1971,11 +1926,11 @@ mod tests {
     /// keying scheme `analyze` expects, then run the analysis.
     fn analyze_src(src: &str) -> EscapeAnalysis {
         let mut interner = Interner::new();
-        let defs = parse_defs(src, &mut interner);
+        let (arena, defs) = parse_defs(src, &mut interner);
         let resolve = |sym: Symbol| {
             interner.resolve(sym.0).unwrap_or("<unknown>").to_string()
         };
-        EscapeAnalysis::analyze(&defs, &resolve)
+        EscapeAnalysis::analyze(&arena, &defs, &resolve)
     }
 
     /// `main` compiled with the imported modules `deps`, keyed as
@@ -1988,13 +1943,16 @@ mod tests {
     /// without the analysis having their bodies.
     fn analyze_declaring(main: &str, deps: &[(&str, &str)], declared: &[&str]) -> EscapeAnalysis {
         let mut interner = Interner::new();
-        let mut defs = parse_defs(main, &mut interner);
+        let (main_arena, mut defs) = parse_defs(main, &mut interner);
+        let mut dep_arenas: HashMap<String, nsl_ast::AstArena> = HashMap::new();
         let mut modules = Modules {
             declared: declared.iter().map(|n| n.to_string()).collect(),
             ..Modules::default()
         };
         for (module, src) in deps {
-            for (name, def) in parse_defs(src, &mut interner) {
+            let (dep_arena, dep_defs) = parse_defs(src, &mut interner);
+            dep_arenas.insert((*module).to_string(), dep_arena);
+            for (name, def) in dep_defs {
                 let key = imported_key(module, &name);
                 modules
                     .declares
@@ -2013,10 +1971,18 @@ mod tests {
         let resolve = |sym: Symbol| {
             interner.resolve(sym.0).unwrap_or("<unknown>").to_string()
         };
-        EscapeAnalysis::analyze_in_modules(&defs, &modules, &resolve)
+        let arena_for = |key: &str| -> &nsl_ast::AstArena {
+            if let Some(module) = modules.module_of.get(key)
+                && let Some(arena) = dep_arenas.get(module)
+            {
+                return arena;
+            }
+            &main_arena
+        };
+        EscapeAnalysis::analyze_in_modules(&arena_for, &defs, &modules, &resolve)
     }
 
-    fn parse_defs(src: &str, interner: &mut Interner) -> HashMap<String, FnDef> {
+    fn parse_defs(src: &str, interner: &mut Interner) -> (nsl_ast::AstArena, HashMap<String, FnDef>) {
         let (tokens, lex_diags) = nsl_lexer::tokenize(src, nsl_errors::FileId(0), interner);
         assert!(
             !lex_diags
@@ -2034,26 +2000,27 @@ mod tests {
             parsed.diagnostics
         );
 
+        let arena = &parsed.module.arena;
         let mut defs: HashMap<String, FnDef> = HashMap::new();
-        for s in &parsed.module.stmts {
-            match &s.kind {
+        for &s in parsed.module.stmts() {
+            match *arena.stmt_kind(s) {
                 StmtKind::FnDef(f) => {
                     let name = interner.resolve(f.name.0).unwrap().to_string();
-                    defs.insert(name, f.clone());
+                    defs.insert(name, f);
                 }
                 StmtKind::ModelDef(md) => {
                     let model = interner.resolve(md.name.0).unwrap().to_string();
-                    for m in &md.members {
+                    for m in arena.model_members(md.members) {
                         if let nsl_ast::decl::ModelMember::Method(f, _) = m {
                             let meth = interner.resolve(f.name.0).unwrap().to_string();
-                            defs.insert(method_key(&model, &meth), f.clone());
+                            defs.insert(method_key(&model, &meth), *f);
                         }
                     }
                 }
                 _ => {}
             }
         }
-        defs
+        (parsed.module.arena, defs)
     }
 
     #[test]
@@ -2084,7 +2051,7 @@ mod tests {
     /// program declares the fields `fields`.
     fn analyze_receiving(src: &str, receiver: Receiver, fields: &[&str]) -> EscapeAnalysis {
         let mut interner = Interner::new();
-        let defs = parse_defs(src, &mut interner);
+        let (arena, defs) = parse_defs(src, &mut interner);
         let modules = Modules {
             fields: fields.iter().map(|f| f.to_string()).collect(),
             ..Modules::default()
@@ -2092,7 +2059,7 @@ mod tests {
         let resolve = |sym: Symbol| {
             interner.resolve(sym.0).unwrap_or("<unknown>").to_string()
         };
-        EscapeAnalysis::analyze_typed(&defs, &modules, &|_| receiver.clone(), &resolve)
+        EscapeAnalysis::analyze_typed(&|_| &arena, &defs, &modules, &|_, _| receiver.clone(), &resolve)
     }
 
     /// One model has a method `step` that keeps nothing.
@@ -2603,7 +2570,7 @@ mod tests {
         // A method of the name in an imported decorated model.
         let src = "fn f(m, p):\n    return m.step(p)\nmodel One:\n    fn step(self, x: Tensor) -> Tensor:\n        return x * 2.0\n";
         let mut interner = Interner::new();
-        let defs = parse_defs(src, &mut interner);
+        let (arena, defs) = parse_defs(src, &mut interner);
         let modules = Modules {
             decorated_methods: ["step".to_string()].into_iter().collect(),
             ..Modules::default()
@@ -2611,7 +2578,7 @@ mod tests {
         let resolve = |sym: Symbol| {
             interner.resolve(sym.0).unwrap_or("<unknown>").to_string()
         };
-        let a = EscapeAnalysis::analyze_in_modules(&defs, &modules, &resolve);
+        let a = EscapeAnalysis::analyze_in_modules(&|_| &arena, &defs, &modules, &resolve);
         assert!(a.param_is_captive("f", 1));
         assert!(!a.param_only_reads("f", 1));
     }
@@ -2738,7 +2705,7 @@ mod tests {
     /// and `go`. A value named `own` is a model `Lib`; no other has a type.
     fn analyze_proving(src: &str, export: &[&str], imported: &[(&str, &[bool])]) -> EscapeAnalysis {
         let mut interner = Interner::new();
-        let defs = parse_defs(src, &mut interner);
+        let (arena, defs) = parse_defs(src, &mut interner);
         let names = |keys: Vec<&str>| keys.into_iter().map(String::from).collect();
         let proofs = Proofs {
             imported: imported.iter().map(|(k, r)| (k.to_string(), r.to_vec())).collect(),
@@ -2751,11 +2718,11 @@ mod tests {
             ..Modules::default()
         };
         let resolve = |sym: Symbol| interner.resolve(sym.0).unwrap_or("<unknown>").to_string();
-        let receiver = |object: &Expr| match &object.kind {
-            ExprKind::Ident(sym) if resolve(*sym) == "own" => Receiver::Model("Lib".to_string()),
+        let receiver = |a: &AstArena, object: ExprId| match *a.expr_kind(object) {
+            ExprKind::Ident(sym) if resolve(sym) == "own" => Receiver::Model("Lib".to_string()),
             _ => Receiver::Unknown,
         };
-        EscapeAnalysis::analyze_with_proofs(&defs, &modules, &proofs, &receiver, &resolve)
+        EscapeAnalysis::analyze_with_proofs(&defs, &|_| &arena, &modules, &proofs, &receiver, &resolve)
     }
 
     #[test]

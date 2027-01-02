@@ -29,7 +29,7 @@ pub(crate) struct FaseHookLoweringInputs<'a> {
     /// Adjoint VarId → (param name, primal value, accumulation index).
     pub(crate) adj_vid_to_hook_entry: &'a std::collections::HashMap<crate::wengert::VarId, ParamHookEntry>,
     /// The final adjoint tape.
-    pub(crate) adjoint: &'a crate::wengert::WengertList,
+    pub(crate) adjoint: &'a crate::wengert::WengertTape,
     pub(crate) fase_plan: &'a crate::fase::FasePlan,
     pub(crate) full_vars: &'a crate::wengert_lower::VarMap,
     /// The P0.2 gradient-integrity live set, armed only for this lowering.

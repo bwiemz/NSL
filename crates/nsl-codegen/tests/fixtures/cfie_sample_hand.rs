@@ -48,7 +48,7 @@
 //! uses `rsqrt.approx` / `ex2.approx` where the CPU uses exact libm;
 //! exact GPU parity is verified in a later GPU cycle.
 
-use crate::cfie_fused_sample::{FusedSampleOp, FusedSampleProgram};
+use super::cfie_fused_sample::{FusedSampleOp, FusedSampleProgram};
 use std::fmt::Write;
 
 /// Threads per CTA == vocab tile width (thread t owns row tile_base+t).
@@ -244,7 +244,7 @@ pub fn emit(
     )
     .unwrap();
     writeln!(w, "//").unwrap();
-    writeln!(w, ".version {}", crate::gpu_specs::ptx_isa_for_sm(cfg.sm_version)).unwrap();
+    writeln!(w, ".version {}", super::gpu_specs::ptx_isa_for_sm(cfg.sm_version)).unwrap();
     writeln!(w, ".target sm_{}", cfg.sm_version).unwrap();
     writeln!(w, ".address_size 64").unwrap();
     writeln!(w).unwrap();

@@ -47,6 +47,33 @@
 //!   byte is unrepresentable merely because the training corpus lacked it.
 //!   Un-seeded, a byte absent from training is silently dropped at encode time.
 
+/// Cut text into relaxed chunks without applying any byte-level mapping.
+///
+/// This must reproduce `RE_LINE` exactly — a run of non-break characters
+/// followed by a *maximal* run of breaks, so consecutive blank lines form a
+/// single chunk. Splitting at every break instead would hand stage two chunks
+/// the encoder never produces, and it would optimise for a segmentation that
+/// cannot occur.
+pub(crate) fn split_relaxed(text: &str) -> Vec<&str> {
+    let bytes = text.as_bytes();
+    let is_break = |b: u8| b == b'\n' || b == b'\r';
+    let mut out = Vec::new();
+    let mut i = 0;
+    while i < bytes.len() {
+        let start = i;
+        while i < bytes.len() && !is_break(bytes[i]) {
+            i += 1;
+        }
+        while i < bytes.len() && is_break(bytes[i]) {
+            i += 1;
+        }
+        out.push(&text[start..i]);
+    }
+    out
+}
+
+#[cfg(feature = "tokenizer-onig")]
+mod onig_trainer {
 use std::cmp::Reverse;
 use std::collections::BinaryHeap;
 
@@ -60,6 +87,7 @@ use tokenizers::{
     AddedToken, OffsetReferential, OffsetType, PreTokenizedString, PreTokenizer,
     PreTokenizerWrapper, SplitDelimiterBehavior, Tokenizer,
 };
+use super::split_relaxed;
 
 // ---------------------------------------------------------------------------
 // Pre-tokenizer designs
@@ -607,37 +635,6 @@ where
     }
 }
 
-/// Cut text into relaxed chunks without applying any byte-level mapping.
-///
-/// This must reproduce [`RE_LINE`] exactly — a run of non-break characters
-/// followed by a *maximal* run of breaks, so consecutive blank lines form a
-/// single chunk. Splitting at every break instead would hand stage two chunks
-/// the encoder never produces, and it would optimise for a segmentation that
-/// cannot occur.
-///
-/// Borrows from `text` and scans bytes rather than collecting a `Vec<char>`:
-/// `train_from_file` passes an entire corpus as one string, where the `Vec<char>`
-/// alone was 4 bytes per character on top of the corpus and the chunks. `\n` and
-/// `\r` are single-byte and cannot occur inside a multi-byte UTF-8 sequence, so
-/// every index below is a character boundary and the slicing cannot panic.
-pub(crate) fn split_relaxed(text: &str) -> Vec<&str> {
-    let bytes = text.as_bytes();
-    let is_break = |b: u8| b == b'\n' || b == b'\r';
-    let mut out = Vec::new();
-    let mut i = 0;
-    while i < bytes.len() {
-        let start = i;
-        while i < bytes.len() && !is_break(bytes[i]) {
-            i += 1;
-        }
-        while i < bytes.len() && is_break(bytes[i]) {
-            i += 1;
-        }
-        out.push(&text[start..i]);
-    }
-    out
-}
-
 /// Wrap a trained vocabulary in a `Tokenizer` that round-trips.
 pub fn assemble(trained: &TrainedBpe, spec: &TrainSpec) -> Result<Tokenizer, String> {
     // Ship whichever boundary training actually optimised for, as REPORTED BY
@@ -651,7 +648,7 @@ pub fn assemble(trained: &TrainedBpe, spec: &TrainSpec) -> Result<Tokenizer, Str
     } else {
         spec.stage1
     };
-    let vocab: ahash::AHashMap<String, u32> = trained
+    let vocab: tokenizers::models::bpe::Vocab = trained
         .vocab
         .iter()
         .enumerate()
@@ -1141,4 +1138,7 @@ fn backward(self, g: Tensor) -> Tensor:
         }
     }
 }
+}
+#[cfg(feature = "tokenizer-onig")]
+pub use onig_trainer::*;
 

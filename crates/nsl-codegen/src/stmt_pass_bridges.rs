@@ -8,6 +8,7 @@
 //! `stmt_train/plan_wrga_cpdt.rs` and `stmt_train/plan_csha_prune.rs`.
 
 use crate::error::CodegenError;
+#[cfg(feature = "experimental-cpdt")]
 use crate::stmt::adamw_from_train_block;
 
 /// Task 4: WRGA bridge — build a `WrgaInput` from decorator configs stashed on
@@ -40,6 +41,7 @@ use crate::stmt::adamw_from_train_block;
 /// pre-plan-path re-arbitration and the weights-only re-check honor it,
 /// and a drifted parse between the two arms would make one refusal
 /// gate-testable and the other silently not.
+#[cfg(feature = "experimental-cpdt")]
 pub(crate) fn cpdt_forced_stale_plan() -> bool {
     std::env::var("NSL_CPDT_FORCE_STALE_PLAN")
         .map(|v| v == "1")
@@ -85,6 +87,18 @@ pub(crate) fn invoke_cpdt_if_enabled(
         );
         return Ok(());
     }
+    #[cfg(feature = "experimental-cpdt")]
+    {
+        return invoke_cpdt_if_enabled_impl(compiler, applied_plan, train_block);
+    }
+}
+
+#[cfg(feature = "experimental-cpdt")]
+fn invoke_cpdt_if_enabled_impl(
+    compiler: &mut crate::compiler::Compiler,
+    applied_plan: Option<&crate::wggo_apply::AppliedPlan>,
+    train_block: Option<&nsl_ast::block::TrainBlock>,
+) -> Result<(), CodegenError> {
     use crate::cpdt::{CpdtInput, CpdtMode, run as cpdt_run};
     use crate::cpdt_expert::ExpertConfig;
     use crate::cpdt_joint::JointConfig;
@@ -151,9 +165,9 @@ pub(crate) fn invoke_cpdt_if_enabled(
     // Micro-batches per optimizer step: the plan's compute times are per
     // micro-batch, and sharded parameters are gathered once per micro-batch.
     model.micro_batches_per_step = train_block
-        .and_then(|t| train_block_grad_accumulation(t, compiler.interner))
+        .and_then(|t| train_block_grad_accumulation(&compiler.arena, t, compiler.interner))
         .unwrap_or(1);
-    let adamw = adamw_from_train_block(train_block, compiler.interner);
+    let adamw = adamw_from_train_block(&compiler.arena, train_block, compiler.interner);
 
     // Phase 1 weight-aware CPDT: the compiler holds a WeightMap loaded from
     // the CLI's --weights flag. Thread it into the CpdtInput so plan_map
@@ -231,6 +245,7 @@ pub(crate) fn invoke_cpdt_if_enabled(
             // The header's `model = …`, not the whole block: the
             // refusal is about that model's weights.
             err = err.with_span(crate::wggo_prepass::model_arg_span(
+                &compiler.arena,
                 train,
                 compiler.interner,
             ));
@@ -354,6 +369,7 @@ pub(crate) fn invoke_cpdt_if_enabled(
 /// builds the runtime parameter list). When the model's type cannot be
 /// resolved here, the WGGO plan's layer names, which come from the same
 /// parameters, are used. `None` when neither names a block.
+#[cfg(feature = "experimental-cpdt")]
 fn train_block_layer_count(
     compiler: &crate::compiler::Compiler,
     train_block: Option<&nsl_ast::block::TrainBlock>,
@@ -379,46 +395,50 @@ fn train_block_layer_count(
 /// header, as `<model variable>.<field path>`: the walk that builds the
 /// runtime parameter list. `None` when the header's `model` is not a plain
 /// variable or its type cannot be resolved here.
+#[cfg(feature = "experimental-cpdt")]
 pub(crate) fn train_block_param_paths(
     compiler: &crate::compiler::Compiler,
     train: &nsl_ast::block::TrainBlock,
 ) -> Option<Vec<String>> {
     use nsl_semantic::types::Type;
-    let arg = train
-        .config
+    let arg = compiler
+        .arena
+        .args(train.config)
         .iter()
         .find(|a| a.name.is_some_and(|n| compiler.resolve_sym(n) == "model"))?;
-    let nsl_ast::expr::ExprKind::Ident(sym) = &arg.value.kind else {
+    let nsl_ast::expr::ExprKind::Ident(sym) = *compiler.arena.expr_kind(arg.value) else {
         return None;
     };
     let type_name = compiler
         .models
         .model_var_types
-        .get(sym)
+        .get(&sym)
         .cloned()
-        .or_else(|| match compiler.type_map.get(&arg.value.id) {
+        .or_else(|| match compiler.type_map.get(&compiler.arena.expr_id(arg.value)) {
             Some(Type::Model { name, .. }) | Some(Type::Struct { name, .. }) => {
                 Some(compiler.resolve_sym(*name).to_string())
             }
             _ => None,
         })?;
-    let var_name = compiler.resolve_sym(*sym).to_string();
+    let var_name = compiler.resolve_sym(sym).to_string();
     Some(compiler.enumerate_model_tensor_paths(&var_name, &type_name))
 }
 
 /// `grad_accumulation = N` from a train block's header, when it is an
 /// integer literal of at least 1.
+#[cfg(feature = "experimental-cpdt")]
 fn train_block_grad_accumulation(
+    arena: &nsl_ast::arena::AstArena,
     train: &nsl_ast::block::TrainBlock,
     interner: &nsl_lexer::Interner,
 ) -> Option<u32> {
-    train.config.iter().find_map(|arg| {
+    arena.args(train.config).iter().find_map(|arg| {
         let name = arg.name.and_then(|n| interner.resolve(n.0))?;
         if name != "grad_accumulation" {
             return None;
         }
-        match &arg.value.kind {
-            nsl_ast::expr::ExprKind::IntLiteral(n) if *n >= 1 => u32::try_from(*n).ok(),
+        match *arena.expr_kind(arg.value) {
+            nsl_ast::expr::ExprKind::IntLiteral(n) if n >= 1 => u32::try_from(n).ok(),
             _ => None,
         }
     })
@@ -426,7 +446,7 @@ fn train_block_grad_accumulation(
 
 pub(crate) fn invoke_wrga_if_enabled(
     compiler: &mut crate::compiler::Compiler,
-    list: &crate::wengert::WengertList,
+    list: &crate::wengert::WengertTape,
 ) -> Result<Option<crate::wrga::WrgaPlan>, CodegenError> {
     // Experimental subsystem (WRGA). Compiled in by default; a build that opts
     // out (`--no-default-features` without `experimental-wrga`) turns WRGA
@@ -436,6 +456,17 @@ pub(crate) fn invoke_wrga_if_enabled(
         let _ = (compiler, list);
         return Ok(None);
     }
+    #[cfg(feature = "experimental-wrga")]
+    {
+        return invoke_wrga_if_enabled_impl(compiler, list);
+    }
+}
+
+#[cfg(feature = "experimental-wrga")]
+fn invoke_wrga_if_enabled_impl(
+    compiler: &mut crate::compiler::Compiler,
+    list: &crate::wengert::WengertTape,
+) -> Result<Option<crate::wrga::WrgaPlan>, CodegenError> {
     let Some(inputs) = compiler.wrga_inputs.as_ref() else {
         return Ok(None);
     };
@@ -459,7 +490,7 @@ pub(crate) fn invoke_wrga_if_enabled(
         trainable_owned.push("*".to_string());
     } else {
         for op in &list.ops {
-            if let crate::wengert::PrimalOp::Param(name) = &op.op
+            if let crate::wengert::PrimalOp::Param(name) = op
                 && !compiler.is_frozen_param_path(name)
             {
                 trainable_owned.push(name.clone());
@@ -502,7 +533,7 @@ pub(crate) fn invoke_wrga_if_enabled(
     let mut declared_adapters = std::collections::BTreeMap::new();
     let mut param_shapes = std::collections::HashMap::new();
     for op in &list.ops {
-        let crate::wengert::PrimalOp::Param(name) = &op.op else {
+        let crate::wengert::PrimalOp::Param(name) = op else {
             continue;
         };
         let Some((class, field)) =
@@ -601,6 +632,7 @@ pub(crate) fn invoke_wrga_if_enabled(
 
 /// Head count of the nominal layer CSHA plans on when the model's attention
 /// shape is unknown.
+#[cfg(feature = "experimental-csha")]
 const NOMINAL_CSHA_HEADS: u32 = 8;
 
 /// CSHA driver bridge — mirrors `invoke_wrga_if_enabled` (Milestone C).
@@ -622,9 +654,26 @@ const NOMINAL_CSHA_HEADS: u32 = 8;
 /// (`ModelGeometry::uniform_attention`), `None` when the compiler could not
 /// determine it or the model's attention layers differ. The plan is made on
 /// it; without it the plan falls back to a nominal layer, and says so.
+#[cfg(feature = "experimental-csha")]
 pub(crate) fn invoke_csha_if_enabled(
     compiler: &mut crate::compiler::Compiler,
-    list: &crate::wengert::WengertList,
+    list: &crate::wengert::WengertTape,
+    model_type_name: &str,
+    attention: Option<crate::wggo_model_shape::AttentionGeometry>,
+) {
+    #[cfg(not(feature = "experimental-csha"))]
+    {
+        let _ = (compiler, list, model_type_name, attention);
+        return;
+    }
+    #[cfg(feature = "experimental-csha")]
+    invoke_csha_if_enabled_impl(compiler, list, model_type_name, attention);
+}
+
+#[cfg(feature = "experimental-csha")]
+fn invoke_csha_if_enabled_impl(
+    compiler: &mut crate::compiler::Compiler,
+    list: &crate::wengert::WengertTape,
     model_type_name: &str,
     attention: Option<crate::wggo_model_shape::AttentionGeometry>,
 ) {

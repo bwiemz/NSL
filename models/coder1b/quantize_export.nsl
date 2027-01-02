@@ -17,7 +17,7 @@ from model import NSLCoder
 from nsl.quant.ops import quantize, qtensor_memory_bytes, save_quantized_safetensors
 
 model QuantWrapper:
-    coder: NSLCoder = NSLCoder()
+    param coder: NSLCoder = NSLCoder()
 
     fn forward(self, input_ids: Tensor) -> Tensor:
         return self.coder.forward(input_ids)

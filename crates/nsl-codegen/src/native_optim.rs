@@ -22,10 +22,11 @@ use std::sync::OnceLock;
 use cranelift_codegen::ir::{Block, InstBuilder};
 use cranelift_frontend::FunctionBuilder;
 use cranelift_module::Module;
-use nsl_ast::expr::{Expr, ExprKind};
+use nsl_ast::arena::{AstArena, ExprId, StmtId};
+use nsl_ast::expr::ExprKind;
 use nsl_ast::operator::AssignOp;
 use nsl_ast::pattern::PatternKind;
-use nsl_ast::stmt::{Stmt, StmtKind};
+use nsl_ast::stmt::StmtKind;
 use nsl_ast::types::TypeExprKind;
 use nsl_ast::Symbol;
 use nsl_lexer::Interner;
@@ -65,9 +66,9 @@ const KERNELS: [(&str, &str); 2] =
     [(ADAM_STEP, "nsl_optim_adam_step"), (SGD_STEP, "nsl_optim_sgd_step")];
 
 /// The runtime kernel that computes the step `module` defines, if one does.
-pub(crate) fn kernel_for(module: &[Stmt], interner: &Interner) -> Option<&'static str> {
+pub(crate) fn kernel_for(arena: &AstArena, module: &[StmtId], interner: &Interner) -> Option<&'static str> {
     static CANONICAL: OnceLock<Vec<(Option<String>, &str)>> = OnceLock::new();
-    let written = render(module, interner)?;
+    let written = render(arena, module, interner)?;
     let canonical = CANONICAL.get_or_init(|| {
         KERNELS
             .iter()
@@ -75,7 +76,7 @@ pub(crate) fn kernel_for(module: &[Stmt], interner: &Interner) -> Option<&'stati
                 let mut interner = Interner::new();
                 let (tokens, _) = nsl_lexer::tokenize(source, nsl_errors::FileId(0), &mut interner);
                 let module = nsl_parser::parse(&tokens, &mut interner).module;
-                (render(&module.stmts, &interner), kernel)
+                (render(&module.arena, module.stmts(), &interner), kernel)
             })
             .collect()
     });
@@ -90,16 +91,19 @@ pub(crate) fn kernel_for(module: &[Stmt], interner: &Interner) -> Option<&'stati
 ///
 /// Only the constructs the programs above use are spelled. Anything else gives
 /// `None`, which matches nothing.
-fn render(module: &[Stmt], interner: &Interner) -> Option<String> {
-    let [Stmt { kind: StmtKind::FnDef(function), .. }] = module else {
+fn render(arena: &AstArena, module: &[StmtId], interner: &Interner) -> Option<String> {
+    let [stmt] = module else {
+        return None;
+    };
+    let StmtKind::FnDef(function) = *arena.stmt_kind(*stmt) else {
         return None;
     };
     if function.return_type.is_some() {
         return None;
     }
-    let mut spelling = Spelling { interner, out: String::new() };
-    for param in &function.params {
-        let TypeExprKind::Named(ty) = param.type_ann.as_ref()?.kind else {
+    let mut spelling = Spelling { arena, interner, out: String::new() };
+    for param in arena.params(function.params) {
+        let TypeExprKind::Named(ty) = *arena.type_kind(param.type_ann?) else {
             return None;
         };
         if param.default.is_some() || param.is_variadic {
@@ -110,11 +114,12 @@ fn render(module: &[Stmt], interner: &Interner) -> Option<String> {
         spelling.name(ty)?;
         spelling.out.push(',');
     }
-    spelling.block(&function.body.stmts)?;
+    spelling.block(arena.stmts(function.body.stmts))?;
     Some(spelling.out)
 }
 
 struct Spelling<'a> {
+    arena: &'a AstArena,
     interner: &'a Interner,
     out: String,
 }
@@ -125,9 +130,9 @@ impl Spelling<'_> {
         Some(())
     }
 
-    fn block(&mut self, stmts: &[Stmt]) -> Option<()> {
+    fn block(&mut self, stmts: &[StmtId]) -> Option<()> {
         self.out.push('{');
-        for stmt in stmts {
+        for &stmt in stmts {
             self.stmt(stmt)?;
             self.out.push(';');
         }
@@ -135,11 +140,11 @@ impl Spelling<'_> {
         Some(())
     }
 
-    fn stmt(&mut self, stmt: &Stmt) -> Option<()> {
-        match &stmt.kind {
+    fn stmt(&mut self, stmt: StmtId) -> Option<()> {
+        match *self.arena.stmt_kind(stmt) {
             StmtKind::Expr(expr) => self.expr(expr)?,
             StmtKind::VarDecl { is_const: false, pattern, type_ann: None, value: Some(value) } => {
-                let PatternKind::Ident(symbol) = pattern.kind else {
+                let PatternKind::Ident(symbol) = *self.arena.pattern_kind(pattern) else {
                     return None;
                 };
                 self.out.push_str("let ");
@@ -157,10 +162,10 @@ impl Spelling<'_> {
             {
                 self.out.push_str("if ");
                 self.expr(condition)?;
-                self.block(&then_block.stmts)?;
+                self.block(self.arena.stmts(then_block.stmts))?;
                 if let Some(block) = else_block {
                     self.out.push_str("else");
-                    self.block(&block.stmts)?;
+                    self.block(self.arena.stmts(block.stmts))?;
                 }
             }
             _ => return None,
@@ -168,9 +173,9 @@ impl Spelling<'_> {
         Some(())
     }
 
-    fn expr(&mut self, expr: &Expr) -> Option<()> {
-        match &expr.kind {
-            ExprKind::Ident(symbol) => self.name(*symbol)?,
+    fn expr(&mut self, expr: ExprId) -> Option<()> {
+        match *self.arena.expr_kind(expr) {
+            ExprKind::Ident(symbol) => self.name(symbol)?,
             // The bits, so that no two literals share a spelling.
             ExprKind::FloatLiteral(x) => write!(self.out, "#{:x}", x.to_bits()).ok()?,
             ExprKind::BinaryOp { left, op, right } => {
@@ -188,11 +193,11 @@ impl Spelling<'_> {
             ExprKind::Call { callee, args } => {
                 self.expr(callee)?;
                 self.out.push('[');
-                for arg in args {
+                for arg in self.arena.args(args) {
                     if arg.name.is_some() {
                         return None;
                     }
-                    self.expr(&arg.value)?;
+                    self.expr(arg.value)?;
                     self.out.push(',');
                 }
                 self.out.push(']');
@@ -207,12 +212,12 @@ impl Compiler<'_> {
     /// The kernel for a library module about to be compiled, unless the build
     /// asked to see every tensor op: a trace of them, or the plain reference
     /// path an optimised build is compared against.
-    pub(crate) fn native_step_kernel(&self, module: &[Stmt]) -> Option<&'static str> {
+    pub(crate) fn native_step_kernel(&self, module: &[StmtId]) -> Option<&'static str> {
         let diagnostics = &self.compile_options.diagnostics;
         if diagnostics.trace_ops || diagnostics.training_reference || diagnostics.debug_training {
             return None;
         }
-        kernel_for(module, self.interner)
+        kernel_for(&self.arena, module, self.interner)
     }
 
     /// At a step function's entry, hand its arguments to the kernel and return
@@ -256,7 +261,7 @@ mod tests {
         assert!(errors.is_empty(), "{errors:?}");
         let parsed = nsl_parser::parse(&tokens, &mut interner);
         assert!(parsed.diagnostics.is_empty(), "{:?}", parsed.diagnostics);
-        kernel_for(&parsed.module.stmts, &interner)
+        kernel_for(&parsed.module.arena, parsed.module.stmts(), &interner)
     }
 
     fn stdlib(name: &str) -> String {

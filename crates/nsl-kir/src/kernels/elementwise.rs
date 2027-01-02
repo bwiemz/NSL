@@ -170,6 +170,72 @@ pub fn binary_ptx_st(op: BinaryOp, ins: [Storage; 2], out: Storage) -> Vec<u8> {
     verified_ptx(build_binary_st(op, ins, out))
 }
 
+/// Vectorized 4-element-per-thread binary op (`n % 4 == 0 && a,b,c % 16 == 0`).
+pub fn build_binary_v4_st(op: BinaryOp, ins: [Storage; 2], out: Storage) -> KernelIR {
+    use AddressSpace::Global;
+    let name = format!("{}_v4", variant_name(op.kernel_name(), &ins, out));
+    let mut b = KirBuilder::new(&name);
+    let a = b.add_param("a", ins[0].ptr(), Global);
+    let bp = b.add_param("b", ins[1].ptr(), Global);
+    let c = b.add_param("c", out.ptr(), Global);
+    let n = b.add_param("n", KirType::U64, Global);
+
+    let entry = b.new_block();
+    let body = b.new_block();
+    let exit = b.new_block();
+
+    b.set_block(entry);
+    let i32_ = b.new_typed_var(KirType::U32);
+    b.emit(KirOp::GlobalId(i32_, 0));
+    let tid = b.new_typed_var(KirType::U64);
+    b.emit(KirOp::Cast(tid, i32_, KirType::U64));
+    let four = b.new_typed_var(KirType::U64);
+    b.emit(KirOp::Const(four, KirConst { ty: KirType::U64, value: ConstValue::U64(4) }));
+    let i = b.new_typed_var(KirType::U64);
+    b.emit(KirOp::Mul(i, tid, four));
+    let past = b.new_typed_var(KirType::Bool);
+    b.emit(KirOp::Cmp(past, i, n, CmpOp::Ge));
+    b.terminate(KirTerminator::CondBranch(past, KirEdge::to(exit), KirEdge::to(body)));
+
+    b.set_block(body);
+    let load4 = |b: &mut KirBuilder, base: VarId, s: Storage| -> Vec<VarId> {
+        let addr = b.new_typed_var(s.ptr());
+        b.emit(KirOp::PtrOffset(addr, base, i));
+        let raw: Vec<VarId> = (0..4).map(|_| b.new_typed_var(s.elem())).collect();
+        b.emit(KirOp::LoadVec { dsts: raw.clone(), ptr: addr, space: Global });
+        match s {
+            Storage::F32 => raw,
+            Storage::Bf16 => raw
+                .into_iter()
+                .map(|h| {
+                    let v = b.new_typed_var(KirType::F32);
+                    b.emit(KirOp::Cast(v, h, KirType::F32));
+                    v
+                })
+                .collect(),
+        }
+    };
+    let xs = load4(&mut b, a, ins[0]);
+    let ys = load4(&mut b, bp, ins[1]);
+    let mut zs = Vec::with_capacity(4);
+    for l in 0..4 {
+        let z = b.new_typed_var(KirType::F32);
+        b.emit((op.op())(z, xs[l], ys[l]));
+        match out {
+            Storage::F32 => zs.push(z),
+            Storage::Bf16 => {
+                let h = b.new_typed_var(KirType::Bf16);
+                b.emit(KirOp::Cast(h, z, KirType::Bf16));
+                zs.push(h);
+            }
+        }
+    }
+    let c_addr = b.new_typed_var(out.ptr());
+    b.emit(KirOp::PtrOffset(c_addr, c, i));
+    b.emit(KirOp::StoreVec { ptr: c_addr, vals: zs, space: Global });
+    finish(b, exit)
+}
+
 /// A scalar-operand kernel, `c[i] = a[i] op s`, with signature
 /// `(a, c, s, n)`: `s` is an `.f32` parameter, the rest `.u64`. `Div`
 /// divides with `div.approx.f32`, like [`BinaryOp::Div`].
@@ -1379,5 +1445,8 @@ mod tests {
             assert_eq!(text.matches(mnemonic).count(), 1, "{op:?}");
             assert!(text.contains(&format!(".visible .entry {}(", op.kernel_name())), "{op:?}");
         }
+        let v4_ir = build_binary_v4_st(BinaryOp::Add, [Storage::F32, Storage::Bf16], Storage::F32);
+        let v4_ptx = String::from_utf8(verified_ptx(v4_ir)).unwrap();
+        assert!(v4_ptx.contains("nsl_add_fb_f_v4("), "{v4_ptx}");
     }
 }

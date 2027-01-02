@@ -74,7 +74,8 @@ impl Compiler<'_> {
             builder.seal_block(entry);
             state.current_block = Some(entry);
 
-            for (i, param) in fn_def.params.iter().enumerate() {
+            let fn_params = self.arena.params(fn_def.params).to_vec();
+            for (i, param) in fn_params.iter().enumerate() {
                 let param_val = builder.block_params(entry)[i];
                 let cl_type = if i < sig.params.len() {
                     sig.params[i].value_type
@@ -95,11 +96,9 @@ impl Compiler<'_> {
             }
 
             // M28: emit runtime assertions for symbolic/bounded dimensions
-            for (i, param) in fn_def.params.iter().enumerate() {
-                let shape = match param.type_ann.as_ref().map(|t| &t.kind) {
-                    Some(TypeExprKind::Tensor { shape, .. })
-                    | Some(TypeExprKind::Param { shape, .. })
-                    | Some(TypeExprKind::Buffer { shape, .. }) => shape,
+            for (i, param) in fn_params.iter().enumerate() {
+                let shape = match param.type_ann.map(|t| *self.arena.type_kind(t)) {
+                    Some(TypeExprKind::Tensor { shape, .. }) => self.arena.dims(shape).to_vec(),
                     _ => continue,
                 };
                 let param_val = builder.block_params(entry)[i];
@@ -170,13 +169,14 @@ impl Compiler<'_> {
             state.use_counts = if self.compile_options.diagnostics.training_reference {
                 None
             } else {
-                Some(crate::use_count::analyze_use_counts(&fn_def.body))
+                Some(crate::use_count::analyze_use_counts(&self.arena, &fn_def.body))
             };
 
             // Dict-local tensor lifetime: arm the return sweep's
             // nsl_dict_free_tensor_values pass (and the loop-rebind clear)
             // for dict locals the usage scan proves safe (dict_lifetime.rs).
             let dict_plan = crate::dict_lifetime::collect_sweepable_dict_locals(
+                &self.arena,
                 &fn_def.body,
                 |id| self.node_type(id).clone(),
                 |s| self.resolve_sym(s).to_string(),
@@ -205,10 +205,11 @@ impl Compiler<'_> {
             }
 
             state.tuples.returns_tuple =
-                crate::tuple_ownership::declares_tuple(fn_def.return_type.as_ref());
+                crate::tuple_ownership::declares_tuple(&self.arena, fn_def.return_type);
             state.returns_tensor =
-                self.declares_tensor(fn_def.return_type.as_ref());
-            self.note_return_sources(&mut builder, &mut state, &fn_def.params, &fn_def.body.stmts);
+                self.declares_tensor(&self.arena, fn_def.return_type);
+            let body_stmts = self.arena.stmts(fn_def.body.stmts).to_vec();
+            self.note_return_sources(&mut builder, &mut state, &fn_params, &body_stmts);
 
             // A stdlib optimizer step: try the native kernel first. Such a
             // module is this one function, so there is no other to mistake
@@ -217,10 +218,10 @@ impl Compiler<'_> {
                 self.emit_native_step(&mut builder, &mut state, entry, kernel)?;
             }
 
-            self.open_owned_slots(&mut builder, &mut state, &fn_def.body.stmts);
-            state.number_names = self.number_names(&fn_def.params, &fn_def.body.stmts);
-            self.own_rebound_params(&mut builder, &mut state, &fn_def.params, &fn_def.body.stmts)?;
-            for stmt in &fn_def.body.stmts {
+            self.open_owned_slots(&mut builder, &mut state, &body_stmts);
+            state.number_names = self.number_names(&fn_params, &body_stmts);
+            self.own_rebound_params(&mut builder, &mut state, &fn_params, &body_stmts)?;
+            for &stmt in &body_stmts {
                 self.compile_stmt(&mut builder, &mut state, stmt)?;
             }
 

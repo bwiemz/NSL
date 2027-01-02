@@ -9,9 +9,12 @@ use cranelift_codegen::ir::types as cl_types;
 use cranelift_codegen::ir::{InstBuilder, StackSlot, StackSlotData, StackSlotKind, Value};
 use cranelift_frontend::{FunctionBuilder, Variable};
 use nsl_ast::Symbol;
+use nsl_ast::arena::AstArena;
 use nsl_ast::block::CallbackDef;
-use nsl_ast::expr::{Expr, ExprKind, SubscriptKind};
-use nsl_ast::stmt::{Block, Stmt, StmtKind};
+use nsl_ast::expr::{ExprKind, SubscriptKind};
+use nsl_ast::ExprId;
+use nsl_ast::stmt::{Block, StmtKind};
+use nsl_ast::StmtId;
 use nsl_ast::visitor::{Visitor, walk_expr, walk_stmt};
 
 use crate::compiler::Compiler;
@@ -51,13 +54,13 @@ struct Rebinds {
 }
 
 impl Visitor for Rebinds {
-    fn visit_stmt(&mut self, stmt: &Stmt) {
-        if let StmtKind::Assign { target, .. } = &stmt.kind
-            && matches!(target.kind, ExprKind::Ident(name) if name == self.sym)
+    fn visit_stmt(&mut self, arena: &AstArena, stmt_id: StmtId) {
+        if let StmtKind::Assign { target, .. } = arena.stmt_kind(stmt_id)
+            && matches!(arena.expr_kind(*target), ExprKind::Ident(name) if *name == self.sym)
         {
             self.found = true;
         }
-        walk_stmt(self, stmt);
+        walk_stmt(self, arena, stmt_id);
     }
 }
 
@@ -65,51 +68,51 @@ impl Visitor for Rebinds {
 /// whether there is any other.
 struct Names<'a, 'c> {
     compiler: &'a Compiler<'c>,
-    place: &'a Expr,
+    place: ExprId,
     place_read: bool,
     other: bool,
 }
 
 impl Visitor for Names<'_, '_> {
-    fn visit_expr(&mut self, expr: &Expr) {
-        if same_place(self.place, expr) {
+    fn visit_expr(&mut self, arena: &AstArena, expr_id: ExprId) {
+        if same_place(arena, self.place, expr_id) {
             self.place_read = true;
             return;
         }
         // A call names a function or a method, not a tensor of its own.
-        if let ExprKind::Call { callee, args } = &expr.kind {
-            if let ExprKind::MemberAccess { object, .. } = &callee.kind {
-                self.visit_expr(object);
+        if let ExprKind::Call { callee, args } = arena.expr_kind(expr_id) {
+            if let ExprKind::MemberAccess { object, .. } = arena.expr_kind(*callee) {
+                self.visit_expr(arena, *object);
             }
-            for arg in args {
-                self.visit_expr(&arg.value);
+            for arg in arena.args(*args) {
+                self.visit_expr(arena, arg.value);
             }
             return;
         }
-        if matches!(expr.kind, ExprKind::Ident(_) | ExprKind::MemberAccess { .. }) {
-            let ty = self.compiler.node_type(expr.id);
+        if matches!(arena.expr_kind(expr_id), ExprKind::Ident(_) | ExprKind::MemberAccess { .. }) {
+            let ty = self.compiler.node_type(arena.expr_id(expr_id));
             self.other |= ty.is_tensor() || ty.is_indeterminate();
         }
-        walk_expr(self, expr);
+        walk_expr(self, arena, expr_id);
     }
 }
 
 /// Whether two expressions name one field, by their shape: `m.blocks[0].w`.
-fn same_place(a: &Expr, b: &Expr) -> bool {
-    match (&a.kind, &b.kind) {
+fn same_place(arena: &AstArena, a: ExprId, b: ExprId) -> bool {
+    match (arena.expr_kind(a), arena.expr_kind(b)) {
         (ExprKind::Ident(a), ExprKind::Ident(b)) => a == b,
         (ExprKind::SelfRef, ExprKind::SelfRef) => true,
         (ExprKind::IntLiteral(a), ExprKind::IntLiteral(b)) => a == b,
         (
             ExprKind::MemberAccess { object: a, member: x },
             ExprKind::MemberAccess { object: b, member: y },
-        ) => x == y && same_place(a, b),
+        ) => x == y && same_place(arena, *a, *b),
         (
             ExprKind::Subscript { object: a, index: i },
             ExprKind::Subscript { object: b, index: j },
-        ) => match (i.as_ref(), j.as_ref()) {
+        ) => match (arena.subscript(*i), arena.subscript(*j)) {
             (SubscriptKind::Index(i), SubscriptKind::Index(j)) => {
-                same_place(a, b) && same_place(i, j)
+                same_place(arena, *a, *b) && same_place(arena, *i, *j)
             }
             _ => false,
         },
@@ -127,7 +130,7 @@ impl Compiler<'_> {
         model_sym: Symbol,
         param_paths: &[String],
         step_body: &Block,
-        callbacks: &[&CallbackDef],
+        callbacks: &[CallbackDef],
     ) -> bool {
         let field_assigned = param_paths.iter().any(|path| {
             let parts: Vec<&str> = path.split('.').skip(1).collect();
@@ -142,8 +145,8 @@ impl Compiler<'_> {
         });
         let mut rebinds = Rebinds { sym: model_sym, found: false };
         for block in std::iter::once(step_body).chain(callbacks.iter().map(|cb| &cb.body)) {
-            for stmt in &block.stmts {
-                rebinds.visit_stmt(stmt);
+            for &stmt_id in self.arena.stmts(block.stmts) {
+                rebinds.visit_stmt(&self.arena, stmt_id);
             }
         }
         !param_paths.is_empty() && (field_assigned || rebinds.found)
@@ -257,8 +260,8 @@ impl Compiler<'_> {
         builder: &mut FunctionBuilder,
         state: &FuncState,
         slot: Value,
-        target: &Expr,
-        value: &Expr,
+        target: ExprId,
+        value: ExprId,
         compound: bool,
     ) -> Result<(), CodegenError> {
         if !self.stored_refs.trains() {
@@ -269,7 +272,7 @@ impl Compiler<'_> {
         // An update computes the field's new value from its old one and no
         // other tensor: a clip or a decay, not an average with the weights.
         let mut names = Names { compiler: self, place: target, place_read: compound, other: false };
-        names.visit_expr(value);
+        names.visit_expr(&self.arena, value);
         let update = names.place_read && !names.other;
         // `nsl_runtime::train_params`: 1 by a method, 2 an update.
         let flags = i64::from(in_method) | (i64::from(update) << 1);

@@ -452,12 +452,13 @@ pub struct CshaSavePointers {
 /// directly unit-testable without constructing a full `Compiler`.
 pub fn collect_claimed_ops(
     plan: &CshaPlan,
-    wengert: &crate::wengert::WengertList,
+    wengert: &crate::wengert::WengertTape,
 ) -> std::collections::HashSet<u32> {
     let id_of = |pos: u32| -> u32 {
         wengert
-            .ops
+            .ids
             .get(pos as usize)
+            .copied()
             .unwrap_or_else(|| {
                 panic!(
                     "boundary-chain position {pos} is out of bounds for the \
@@ -466,7 +467,6 @@ pub fn collect_claimed_ops(
                     wengert.ops.len()
                 )
             })
-            .id
     };
     let mut out = std::collections::HashSet::new();
     for chain in &plan.boundary.chains {
@@ -532,7 +532,7 @@ pub fn collect_chain_dispatch_map(
 pub fn collect_chain_dispatch_map_with_wengert(
     plan: &CshaPlan,
     bridge_result: &BridgeResult,
-    wengert: Option<&crate::wengert::WengertList>,
+    wengert: Option<&crate::wengert::WengertTape>,
     training_config: Option<&FlashAttentionConfig>,
 ) -> (std::collections::HashMap<u32, usize>, Vec<FusionMark>) {
     let mut op_to_chain: std::collections::HashMap<u32, usize> = std::collections::HashMap::new();
@@ -598,8 +598,9 @@ pub fn collect_chain_dispatch_map_with_wengert(
             // fine as-is: they dereference the same list state the scan
             // captured positions from.)
             let id_of = |pos: u32| -> u32 {
-                w.ops
+                w.ids
                     .get(pos as usize)
+                    .copied()
                     .unwrap_or_else(|| {
                         panic!(
                             "boundary-chain position {pos} is out of bounds \
@@ -609,7 +610,6 @@ pub fn collect_chain_dispatch_map_with_wengert(
                             w.ops.len()
                         )
                     })
-                    .id
             };
 
             // Map SDPA first so it's the primary EmitFused target when
@@ -630,25 +630,24 @@ pub fn collect_chain_dispatch_map_with_wengert(
 
             // Resolve VarIds from the Wengert list.
             let resolve_weight_var = |param: &str| -> Option<u32> {
-                w.ops
-                    .iter()
-                    .find(|o| matches!(&o.op, crate::wengert::PrimalOp::Param(n) if n == param))
+                w.iter()
+                    .find(|o| matches!(o.op, crate::wengert::PrimalOp::Param(n) if n == param))
                     .map(|o| o.result)
             };
             let q_out_var = match qc.rope_op {
-                Some(ri) => w.ops.get(ri as usize).map(|o| o.result),
-                None => w.ops.get(qc.matmul_op as usize).map(|o| o.result),
+                Some(ri) => w.results.get(ri as usize).copied(),
+                None => w.results.get(qc.matmul_op as usize).copied(),
             };
             let k_out_var = match kc.rope_op {
-                Some(ri) => w.ops.get(ri as usize).map(|o| o.result),
-                None => w.ops.get(kc.matmul_op as usize).map(|o| o.result),
+                Some(ri) => w.results.get(ri as usize).copied(),
+                None => w.results.get(kc.matmul_op as usize).copied(),
             };
-            let v_out_var = w.ops.get(vc.matmul_op as usize).map(|o| o.result);
+            let v_out_var = w.results.get(vc.matmul_op as usize).copied();
             let wq_var = resolve_weight_var(&qc.weight_param);
             let wk_var = resolve_weight_var(&kc.weight_param);
             let wv_var = resolve_weight_var(&vc.weight_param);
-            let x_norm_var = w.ops.get(norm_op as usize).map(|o| o.result);
-            let sdpa_out_var = w.ops.get(sdpa_op as usize).map(|o| o.result);
+            let x_norm_var = w.results.get(norm_op as usize).copied();
+            let sdpa_out_var = w.results.get(sdpa_op as usize).copied();
 
             // Gap I.4: resolve the RMSNorm gamma's VarId when the chain's
             // RMSNorm has a trainable second input. The Wengert op lives
@@ -661,14 +660,11 @@ pub fn collect_chain_dispatch_map_with_wengert(
             // guard will skip the gamma gradient path (which is still
             // correct, since constants don't need gradients).
             let norm_weight_var: Option<u32> = w
-                .ops
-                .get(norm_op as usize)
+                .get_op(norm_op as usize)
                 .and_then(|norm_op_entry| norm_op_entry.inputs.get(1).copied())
                 .and_then(|gamma_var| {
-                    w.ops.iter().find_map(|o| {
-                        if o.result == gamma_var
-                            && matches!(&o.op, crate::wengert::PrimalOp::Param(_))
-                        {
+                    w.find_producer(gamma_var).and_then(|o| {
+                        if matches!(o.op, crate::wengert::PrimalOp::Param(_)) {
                             Some(o.result)
                         } else {
                             None
@@ -682,8 +678,8 @@ pub fn collect_chain_dispatch_map_with_wengert(
             // `x_norm_var` points at. The dgamma path is skipped when the
             // RMSNorm has no trainable gamma; the eps is captured either way,
             // because the fused launches pass it to the kernels.
-            let norm_entry = w.ops.get(norm_op as usize);
-            let rmsnorm_eps = norm_entry.and_then(|o| match &o.op {
+            let norm_entry = w.get_op(norm_op as usize);
+            let rmsnorm_eps = norm_entry.and_then(|o| match o.op {
                 crate::wengert::PrimalOp::RMSNorm { eps }
                 | crate::wengert::PrimalOp::LayerNorm { eps } => Some(*eps),
                 _ => None,
@@ -766,16 +762,16 @@ pub fn collect_chain_dispatch_map_with_wengert(
                 let key_of = |pos: u32| -> u32 {
                     match wengert {
                         Some(w) => w
-                            .ops
+                            .ids
                             .get(pos as usize)
+                            .copied()
                             .unwrap_or_else(|| {
                                 panic!(
                                     "boundary-chain position {pos} is out of \
                                      bounds for the scanned list ({} ops)",
                                     w.ops.len()
                                 )
-                            })
-                            .id,
+                            }),
                         None => pos,
                     }
                 };
@@ -993,9 +989,8 @@ mod tests {
     use super::*;
     use crate::csha::{run, CshaInput, CshaMode};
     use crate::csha_specialize::SpecConfig;
-    use crate::wengert::{PrimalOp, WengertList, WengertOp};
+    use crate::wengert::{PrimalOp, WengertTape, WengertOp};
     use crate::wggo_cost::LayerShape;
-    use std::collections::HashMap;
 
     /// The head count the forward launcher computes, as
     /// `nsl_flash_attention_csha` derives it from the tensor's head count
@@ -1093,7 +1088,7 @@ mod tests {
         }
     }
 
-    fn attn_wengert() -> WengertList {
+    fn attn_wengert() -> WengertTape {
         let ops = vec![
             op(0, 0, PrimalOp::Input("x".into()), vec![]),
             op(1, 1, PrimalOp::RMSNorm { eps: crate::wengert::NormEps::Const(1e-5) }, vec![0]),
@@ -1106,19 +1101,14 @@ mod tests {
             op(8, 8, PrimalOp::Param("blocks.0.attn.wv".into()), vec![]),
             op(9, 9, PrimalOp::Matmul, vec![1, 8]),
         ];
-        WengertList {
-            ops,
-            output: 9,
-            var_names: HashMap::new(),
-            var_types: HashMap::new(),
-        }
+        WengertTape::from_ops(ops, 9)
     }
 
     /// A.2.1c: single-class variant of `attn_wengert` — params use
     /// `Model.member` naming rather than `blocks.N.attn.member`. Before
     /// the A.2.1c fallback, `chain.layer` was None for these names and
     /// no `FusionMark`s were produced.
-    fn flat_attn_wengert() -> WengertList {
+    fn flat_attn_wengert() -> WengertTape {
         let ops = vec![
             op(0, 0, PrimalOp::Input("x".into()), vec![]),
             op(1, 1, PrimalOp::RMSNorm { eps: crate::wengert::NormEps::Const(1e-5) }, vec![0]),
@@ -1131,12 +1121,7 @@ mod tests {
             op(8, 8, PrimalOp::Param("TransformerBlock.wv".into()), vec![]),
             op(9, 9, PrimalOp::Matmul, vec![1, 8]),
         ];
-        WengertList {
-            ops,
-            output: 9,
-            var_names: HashMap::new(),
-            var_types: HashMap::new(),
-        }
+        WengertTape::from_ops(ops, 9)
     }
 
     fn toy_plan(mode: CshaMode) -> CshaPlan {

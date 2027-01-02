@@ -35,12 +35,13 @@ impl TypeChecker<'_> {
     /// value. `what` is "function" or "method"; `ret` is the resolved type.
     /// Called with the body's own scope current, after the body is checked.
     pub(crate) fn check_missing_return(&mut self, what: &str, name: &str, def: &FnDef, ret: &Type) {
-        let Some(annotation) = &def.return_type else { return };
+        let Some(annotation) = def.return_type else { return };
         // `Type::Error` has been reported already, and so has an empty body:
         // only a syntax error leaves one (`pass` is a statement).
+        let body_stmts = self.arena.stmts(def.body.stmts);
         if matches!(ret, Type::Void | Type::Error)
-            || def.body.stmts.is_empty()
-            || !self.stmts_flow(&def.body.stmts).falls
+            || body_stmts.is_empty()
+            || !self.stmts_flow(body_stmts).falls
         {
             return;
         }
@@ -53,13 +54,23 @@ impl TypeChecker<'_> {
             "{what} `{name}` is missing a `return`: it declares a return value ({ty}), but its \
              body can reach the end without one"
         ))
-        .with_label(annotation.span, "every path through the body must `return` one");
+        .with_label(
+            self.arena.type_span(annotation),
+            "every path through the body must `return` one",
+        );
         // `x * 2` on the last line: the habit of a block expression.
-        if let Some(StmtKind::Expr(last)) = def.body.stmts.last().map(|s| &s.kind)
-            && !matches!(last.kind, ExprKind::NoneLiteral)
-            && self.type_map.get(&last.id).is_some_and(|ty| *ty != Type::Void)
+        if let Some(&last_stmt) = body_stmts.last()
+            && let StmtKind::Expr(last) = *self.arena.stmt_kind(last_stmt)
+            && !matches!(self.arena.expr_kind(last), ExprKind::NoneLiteral)
+            && self
+                .type_map
+                .get(&self.arena.expr_id(last))
+                .is_some_and(|ty| *ty != Type::Void)
         {
-            error = error.with_label(last.span, "this value is discarded: write `return` before it");
+            error = error.with_label(
+                self.arena.expr_span(last),
+                "this value is discarded: write `return` before it",
+            );
         }
         self.diagnostics.push(error.with_note(
             "a path may also end in `exit(..)`, `assert(false, ..)` or a `while true` loop with no \
@@ -72,7 +83,9 @@ impl TypeChecker<'_> {
     pub(crate) fn note_diverging_call(&mut self, callee: NodeId, builtin: &str, args: &[Arg]) {
         let diverges = match builtin {
             "exit" => true,
-            "assert" => args.first().is_some_and(|a| constant_truth(&a.value) == Some(false)),
+            "assert" => args
+                .first()
+                .is_some_and(|a| constant_truth(self.arena, a.value) == Some(false)),
             _ => false,
         };
         if diverges {
@@ -80,9 +93,9 @@ impl TypeChecker<'_> {
         }
     }
 
-    fn stmts_flow(&self, stmts: &[Stmt]) -> Flow {
+    fn stmts_flow(&self, stmts: &[StmtId]) -> Flow {
         let mut breaks = false;
-        for stmt in stmts {
+        for &stmt in stmts {
             let flow = self.stmt_flow(stmt);
             breaks |= flow.breaks;
             // What follows is never reached.
@@ -93,21 +106,25 @@ impl TypeChecker<'_> {
         Flow { falls: true, breaks }
     }
 
-    fn stmt_flow(&self, stmt: &Stmt) -> Flow {
+    fn stmt_flow(&self, stmt: StmtId) -> Flow {
         let ends = Flow { falls: false, breaks: false };
         let carries_on = Flow { falls: true, breaks: false };
-        match &stmt.kind {
-            StmtKind::Return(_) | StmtKind::Continue => ends,
+        match *self.arena.stmt_kind(stmt) {
+            StmtKind::Return(_) | StmtKind::Continue | StmtKind::Fail(_) => ends,
+            StmtKind::Provide { body, .. } | StmtKind::WithGrad { body, .. } => {
+                self.stmts_flow(self.arena.stmts(body.stmts))
+            }
             StmtKind::Break => Flow { falls: false, breaks: true },
             StmtKind::Expr(expr) if self.is_diverging_call(expr) => ends,
             StmtKind::If { then_block, elif_clauses, else_block, .. } => {
-                let blocks = std::iter::once(then_block)
-                    .chain(elif_clauses.iter().map(|(_, block)| block))
-                    .chain(else_block.iter());
+                let blocks: Vec<Block> = std::iter::once(then_block)
+                    .chain(self.arena.elifs(elif_clauses).iter().map(|(_, block)| *block))
+                    .chain(else_block)
+                    .collect();
                 // Without an `else`, every condition may be false.
                 let mut all = Flow { falls: else_block.is_none(), breaks: false };
                 for block in blocks {
-                    let flow = self.stmts_flow(&block.stmts);
+                    let flow = self.stmts_flow(self.arena.stmts(block.stmts));
                     all.falls |= flow.falls;
                     all.breaks |= flow.breaks;
                 }
@@ -115,20 +132,22 @@ impl TypeChecker<'_> {
             }
             // Its `break`s are its own: they are what leaves a `while true`.
             StmtKind::While { condition, body } => Flow {
-                falls: constant_truth(condition) != Some(true)
-                    || self.stmts_flow(&body.stmts).breaks,
+                falls: constant_truth(self.arena, condition) != Some(true)
+                    || self.stmts_flow(self.arena.stmts(body.stmts)).breaks,
                 breaks: false,
             },
-            StmtKind::Match { subject, arms } => self.match_flow(subject, arms),
+            StmtKind::Match { subject, arms } => self.match_flow(subject, self.arena.match_arms(arms)),
             StmtKind::Decorated { stmt, .. } => self.stmt_flow(stmt),
             _ => carries_on,
         }
     }
 
-    fn is_diverging_call(&self, expr: &Expr) -> bool {
-        match &expr.kind {
+    fn is_diverging_call(&self, expr: ExprId) -> bool {
+        match *self.arena.expr_kind(expr) {
             ExprKind::Paren(inner) => self.is_diverging_call(inner),
-            ExprKind::Call { callee, .. } => self.diverging_calls.contains(&callee.id),
+            ExprKind::Call { callee, .. } => {
+                self.diverging_calls.contains(&self.arena.expr_id(callee))
+            }
             _ => false,
         }
     }
@@ -136,24 +155,25 @@ impl TypeChecker<'_> {
     /// A `match` carries on where an arm does, or where no arm accepts the
     /// subject: that is where neither a catch-all nor the unguarded cases
     /// together cover every value.
-    fn match_flow(&self, subject: &Expr, arms: &[MatchArm]) -> Flow {
+    fn match_flow(&self, subject: ExprId, arms: &[MatchArm]) -> Flow {
+        let subj_id = self.arena.expr_id(subject);
         let ty = self
             .type_map
-            .get(&subject.id)
+            .get(&subj_id)
             .map_or(&Type::Unknown, Type::strip_borrow);
         let typed = matches!(ty, Type::Enum { .. } | Type::Bool);
         let mut cases = Cases::default();
         let mut all = Flow::default();
         let mut exhaustive = false;
         for arm in arms {
-            let flow = self.stmts_flow(&arm.body.stmts);
+            let flow = self.stmts_flow(self.arena.stmts(arm.body.stmts));
             all.falls |= flow.falls;
             all.breaks |= flow.breaks;
             if arm.guard.is_some() {
                 continue;
             }
             // No later arm is reached after a catch-all.
-            if self.read_case(&arm.pattern, ty, &mut cases) {
+            if self.read_case(arm.pattern, ty, &mut cases) {
                 exhaustive = true;
                 break;
             }
@@ -198,21 +218,21 @@ impl TypeChecker<'_> {
 
     /// Read a pattern as `compile_pattern_test` in code generation does,
     /// noting what it tests for. True if it accepts everything.
-    fn read_case(&self, pattern: &Pattern, subject: &Type, cases: &mut Cases) -> bool {
-        match &pattern.kind {
+    fn read_case(&self, pattern: PatternId, subject: &Type, cases: &mut Cases) -> bool {
+        match *self.arena.pattern_kind(pattern) {
             PatternKind::Wildcard => return true,
             // A variant of the subject's enum, or else a name that binds it.
-            PatternKind::Ident(name) => return !self.read_bare(*name, subject, cases),
-            PatternKind::Constructor { path, .. } => match path.as_slice() {
+            PatternKind::Ident(name) => return !self.read_bare(name, subject, cases),
+            PatternKind::Constructor { path, .. } => match self.arena.symbols(path) {
                 // `Red()` binds nothing.
                 [name] => {
                     self.read_bare(*name, subject, cases);
                 }
-                [.., owner, variant] => {
+                path_syms @ [.., owner, variant] => {
                     // The tag is the written enum's, whatever the subject is.
                     let variants = match subject {
                         Type::Enum { name, .. } if name == owner => variants_of(subject),
-                        _ => self.named_enum(path),
+                        _ => self.named_enum(path_syms),
                     };
                     let Some(variants) = variants else {
                         cases.unseen = true;
@@ -226,13 +246,17 @@ impl TypeChecker<'_> {
                 [] => {}
             },
             PatternKind::Literal(literal) => {
-                if let ExprKind::BoolLiteral(value) = literal.kind {
+                if let ExprKind::BoolLiteral(value) = *self.arena.expr_kind(literal) {
                     cases.tags.insert(usize::from(value));
                     cases.named.push((2, Vec::new()));
                 }
             }
             PatternKind::Or(alternatives) => {
-                return alternatives.iter().any(|a| self.read_case(a, subject, cases));
+                return self
+                    .arena
+                    .patterns(alternatives)
+                    .iter()
+                    .any(|&a| self.read_case(a, subject, cases));
             }
             _ => {}
         }
@@ -296,11 +320,11 @@ fn variants_of(ty: &Type) -> Option<Vec<Symbol>> {
 }
 
 /// The truth of a condition written as a literal.
-fn constant_truth(expr: &Expr) -> Option<bool> {
-    match &expr.kind {
-        ExprKind::BoolLiteral(value) => Some(*value),
-        ExprKind::IntLiteral(value) => Some(*value != 0),
-        ExprKind::Paren(inner) => constant_truth(inner),
+fn constant_truth(arena: &AstArena, expr: ExprId) -> Option<bool> {
+    match *arena.expr_kind(expr) {
+        ExprKind::BoolLiteral(value) => Some(value),
+        ExprKind::IntLiteral(value) => Some(value != 0),
+        ExprKind::Paren(inner) => constant_truth(arena, inner),
         _ => None,
     }
 }

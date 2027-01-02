@@ -168,7 +168,7 @@ pub extern "C" fn nsl_hf_load(
     repo_id_len: i64,
     device: i64,
 ) -> i64 {
-    #[cfg(feature = "interop")]
+    #[cfg(feature = "interop-hub")]
     {
         use hf_hub::api::sync::ApiBuilder;
 
@@ -306,7 +306,7 @@ pub extern "C" fn nsl_hf_load(
         0 // success
     }
 
-    #[cfg(not(feature = "interop"))]
+    #[cfg(not(feature = "interop-hub"))]
     {
         let _ = (model_ptr, metadata_ptr, metadata_len, repo_id_ptr, repo_id_len, device);
         crate::nsl_log!(ERROR, "nsl", "[nsl] nsl_hf_load: requires 'interop' feature");

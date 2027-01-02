@@ -16,7 +16,7 @@ use crate::tensor::{
     NslTensor,
 };
 
-use super::{TapePause, TAPE};
+use super::TapePause;
 
 /// Create a tensor of ones with the same shape and device as the given tensor.
 pub(crate) fn ones_like(tensor_ptr: i64) -> i64 {
@@ -42,9 +42,9 @@ pub(crate) fn accumulate_grad(grads: &mut HashMap<i64, i64>, key: i64, grad_tens
     if let Some(existing) = grads.get(&key) {
         let old = *existing;
         // Pause recording to avoid taping gradient computation ops
-        TAPE.with(|t| t.borrow_mut().pause_depth += 1);
+        crate::context::with_tape_mut(|t| t.pause_depth += 1);
         let summed = tensor_add(old, grad_tensor, 0);
-        TAPE.with(|t| t.borrow_mut().pause_depth -= 1);
+        crate::context::with_tape_mut(|t| t.pause_depth -= 1);
         tensor_free(old);
         tensor_free(grad_tensor);
         grads.insert(key, summed);

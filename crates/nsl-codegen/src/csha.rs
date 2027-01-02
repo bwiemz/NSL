@@ -26,7 +26,7 @@ use crate::csha_specialize::{analyze as analyze_spec, SpecConfig, Specialization
 use crate::gpu_specs::{default_gpu, find_gpu, GpuSpec};
 use crate::pass_trace::{DeclineReason, PassDisposition};
 use crate::weight_aware::WeightMap;
-use crate::wengert::WengertList;
+use crate::wengert::WengertTape;
 use crate::wggo_cost::LayerShape;
 
 /// User-facing CSHA mode — maps to an initial fusion level that
@@ -83,7 +83,7 @@ impl CshaMode {
 pub struct CshaInput<'a> {
     pub mode: CshaMode,
     pub target: &'a str,
-    pub wengert: &'a WengertList,
+    pub wengert: &'a WengertTape,
     pub weights: Option<&'a WeightMap>,
     /// Layer shape used for cost modelling.  In practice `n_heads` is
     /// recovered from the weight shapes when available; this value is the
@@ -543,7 +543,7 @@ pub(crate) fn resolve_gpu_spec(target: &str) -> &'static GpuSpec {
         // The probe runs at compile time and needs the runtime linked; a
         // compiler built without `cuda` has no device to name (roadmap A3).
         #[cfg(feature = "cuda")]
-        let probed = nsl_runtime::cuda_device_name();
+        let probed = crate::gpu_specs::probe_cuda_device_name();
         #[cfg(not(feature = "cuda"))]
         let probed: Option<String> = None;
         let Some(name) = probed else {
@@ -795,7 +795,7 @@ pub fn run(input: CshaInput) -> CshaPlan {
 /// Convenience: run CSHA on a Wengert list with default shape / head
 /// count.  Used by the compile-pipeline integration point.
 pub fn run_on_wengert(
-    wengert: &WengertList,
+    wengert: &WengertTape,
     target: &str,
     mode_str: &str,
     weights: Option<&WeightMap>,
@@ -833,7 +833,6 @@ pub fn run_on_wengert(
 mod tests {
     use super::*;
     use crate::wengert::{PrimalOp, WengertOp};
-    use std::collections::HashMap;
 
     fn op(id: u32, result: u32, o: PrimalOp, inputs: Vec<u32>) -> WengertOp {
         WengertOp {
@@ -846,7 +845,7 @@ mod tests {
         }
     }
 
-    fn attn_block() -> WengertList {
+    fn attn_block() -> WengertTape {
         let ops = vec![
             op(0, 0, PrimalOp::Input("x".into()), vec![]),
             op(1, 1, PrimalOp::RMSNorm { eps: crate::wengert::NormEps::Const(1e-5) }, vec![0]),
@@ -859,15 +858,10 @@ mod tests {
             op(8, 8, PrimalOp::Param("blocks.0.attn.wv".into()), vec![]),
             op(9, 9, PrimalOp::Matmul, vec![1, 8]),
         ];
-        WengertList {
-            ops,
-            output: 9,
-            var_names: HashMap::new(),
-            var_types: HashMap::new(),
-        }
+        WengertTape::from_ops(ops, 9)
     }
 
-    fn toy_input<'a>(w: &'a WengertList, mode: CshaMode) -> CshaInput<'a> {
+    fn toy_input<'a>(w: &'a WengertTape, mode: CshaMode) -> CshaInput<'a> {
         CshaInput {
             mode,
             target: "H100",
@@ -1015,12 +1009,7 @@ mod tests {
             op(1, 1, PrimalOp::Param("blocks.0.ffn.w1".into()), vec![]),
             op(2, 2, PrimalOp::Matmul, vec![0, 1]),
         ];
-        let w = WengertList {
-            ops,
-            output: 2,
-            var_names: HashMap::new(),
-            var_types: HashMap::new(),
-        };
+        let w = WengertTape::from_ops(ops, 2);
         let plan = run(toy_input(&w, CshaMode::Auto));
         assert_eq!(plan.boundary.num_chains(), 0);
         assert!(plan.per_layer.is_empty());
@@ -1130,11 +1119,10 @@ mod override_tests {
     use crate::csha_pipeline::FusionLevel as PipelineLevel;
     use crate::wggo_overrides::{PerLayerOverride, WggoOverrides};
     use crate::wengert::{PrimalOp, WengertOp};
-    use std::collections::HashMap;
 
     /// Minimal Wengert list with a single attention block (reuses the
     /// attn_block() pattern from the parent test module).
-    fn attn_wengert() -> WengertList {
+    fn attn_wengert() -> WengertTape {
         let op = |id: u32, result: u32, o: PrimalOp, inputs: Vec<u32>| WengertOp {
             id, result, op: o, inputs,
             saved_for_backward: false, checkpointed: false,
@@ -1151,11 +1139,7 @@ mod override_tests {
             op(8, 8, PrimalOp::Param("blocks.0.attn.wv".into()), vec![]),
             op(9, 9, PrimalOp::Matmul, vec![1, 8]),
         ];
-        WengertList {
-            ops, output: 9,
-            var_names: HashMap::new(),
-            var_types: HashMap::new(),
-        }
+        WengertTape::from_ops(ops, 9)
     }
 
     /// Standard shape used by most tests (d_model=512 for general cases).
@@ -1202,7 +1186,7 @@ mod override_tests {
     }
 
     fn run_with(
-        wengert: &WengertList,
+        wengert: &WengertTape,
         target: &str,
         shape: LayerShape,
         n_heads: u32,

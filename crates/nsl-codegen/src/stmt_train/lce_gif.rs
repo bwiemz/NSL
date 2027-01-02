@@ -15,15 +15,15 @@ use crate::compiler::Compiler;
 use crate::error::CodegenError;
 use crate::lce_grad_in_forward as gif;
 use crate::stmt::ParamHookEntry;
-use crate::wengert::{VarId, WengertList};
+use crate::wengert::{VarId, WengertTape};
 use crate::wengert_lower::LceGifLowering;
 
 /// Every binding of `compile_train_block_inner` the planning reads; names
 /// are the driver's.
 pub(crate) struct LceGifInputs<'a> {
     /// The adjoint tape; the planned extracts are rewritten in place.
-    pub(crate) adjoint: &'a mut WengertList,
-    pub(crate) effective_primal: &'a WengertList,
+    pub(crate) adjoint: &'a mut WengertTape,
+    pub(crate) effective_primal: &'a WengertTape,
     pub(crate) extractor: &'a crate::source_ad::WengertExtractor<'a>,
     pub(crate) generator: &'a crate::source_ad::AdjointGenerator,
     pub(crate) ccr_plan: &'a Option<crate::ccr::CcrPlan>,
@@ -63,7 +63,7 @@ impl Compiler<'_> {
         let heads = effective_primal
             .ops
             .iter()
-            .filter(|o| matches!(o.op, crate::wengert::PrimalOp::FusedLinearCe { .. }))
+            .filter(|o| matches!(o, crate::wengert::PrimalOp::FusedLinearCe { .. }))
             .count();
         if heads == 0 || !crate::wengert_lower::lce_grad_in_forward_enabled() {
             return None;
@@ -138,9 +138,9 @@ impl Compiler<'_> {
         if let Some(p) = ccr_plan {
             for seg in &p.segments {
                 ccr_handled.extend(
-                    effective_primal.ops[seg.start..seg.end]
+                    effective_primal.results[seg.start..seg.end]
                         .iter()
-                        .map(|o| o.result),
+                        .copied(),
                 );
             }
             ccr_handled.extend(p.recompute.iter().copied());
@@ -193,9 +193,9 @@ impl Compiler<'_> {
 /// After CCR's splice, the last-use frees and every later adjoint rewrite: a
 /// head's input is freed by the forward only while still no backward op
 /// reads it (a marker that frees it there would free it twice).
-pub(crate) fn recheck_lce_gif_frees(g: &mut LceGifLowering, adjoint: &WengertList) {
+pub(crate) fn recheck_lce_gif_frees(g: &mut LceGifLowering, adjoint: &WengertTape) {
     for head in g.plan.by_key.values_mut() {
-        if head.free_x && adjoint.ops.iter().any(|o| o.inputs.contains(&head.x)) {
+        if head.free_x && adjoint.iter().any(|o| o.inputs.contains(&head.x)) {
             head.free_x = false;
         }
     }

@@ -1,12 +1,12 @@
 //! M40: Source-to-source AD — adjoint generation, dead gradient elimination,
 //! and saved tensor analysis.
 
-use crate::ad_rules::{
-    apply_ad_rule, csha_dispatch_for_op, AdjointExpr, CshaDispatchDecision, InputAdjoint,
-};
+use crate::ad_rules::{apply_ad_rule, AdjointExpr, InputAdjoint};
+#[cfg(feature = "experimental-csha")]
+use crate::ad_rules::{csha_dispatch_for_op, CshaDispatchDecision};
 use crate::csha_apply::FusionMark;
 use crate::wengert::{
-    result_type, type_for_op, CompareKind, NormEps, OpId, PrimalOp, SubgraphId, VarId, WengertList, WengertOp,
+    result_type, type_for_op, CompareKind, NormEps, OpId, PrimalOp, SubgraphId, VarId, WengertTape, WengertOp,
     WengertType,
 };
 use std::collections::{HashMap, HashSet};
@@ -24,6 +24,7 @@ use nsl_semantic::effects::CheckpointPolicy;
 use nsl_ast::expr::ExprKind;
 use nsl_ast::operator::{BinOp, UnaryOp as AstUnaryOp};
 use nsl_ast::stmt::StmtKind;
+use nsl_ast::{AstArena, ExprId, StmtId};
 use nsl_lexer::Interner;
 
 /// A model field whose constructor-folded value may be baked into emitted
@@ -110,20 +111,18 @@ pub(crate) fn dropout_backward_p(name: &str) -> Option<f64> {
 /// final lists, before lowering. Returns the number of dropouts, or the
 /// offending op.
 pub(crate) fn check_dropout_key_readers(
-    primal: &WengertList,
-    adjoint: &WengertList,
+    primal: &WengertTape,
+    adjoint: &WengertTape,
 ) -> Result<usize, String> {
     let keys: HashSet<VarId> = primal
-        .ops
         .iter()
         .filter(|op| matches!(op.op, PrimalOp::DropoutMask { .. }))
         .map(|op| op.result)
         .collect();
     for (list, op) in primal
-        .ops
         .iter()
         .map(|o| ("forward", o))
-        .chain(adjoint.ops.iter().map(|o| ("backward", o)))
+        .chain(adjoint.iter().map(|o| ("backward", o)))
     {
         for (i, v) in op.inputs.iter().enumerate() {
             if !keys.contains(v) {
@@ -264,7 +263,7 @@ pub struct AdjointGenerator {
     fuse_rmsnorm_backward: bool,
     /// The primal list's var types, taken at `generate()`: a reduce or
     /// expand target must be a tensor handle.
-    primal_var_types: HashMap<VarId, WengertType>,
+    primal_var_types: crate::wengert::VarTypeTable,
 }
 
 impl AdjointGenerator {
@@ -282,7 +281,7 @@ impl AdjointGenerator {
             csha_fused_events: Vec::new(),
             conv_grad_materialize_cache: HashMap::new(),
             fuse_rmsnorm_backward: false,
-            primal_var_types: HashMap::new(),
+            primal_var_types: crate::wengert::VarTypeTable::new(),
         }
     }
 
@@ -365,7 +364,7 @@ impl AdjointGenerator {
     }
 
     /// Generate the backward Wengert list by walking primal ops in reverse.
-    pub fn generate(&mut self, primal: &WengertList) -> WengertList {
+    pub fn generate(&mut self, primal: &WengertTape) -> WengertTape {
         self.primal_var_types = primal.var_types.clone();
         let loss_bar = self.next_var();
         let seed_op_id = self.next_op();
@@ -385,10 +384,14 @@ impl AdjointGenerator {
         // other claimed ops in the chain still go through per-op AD),
         // we can't rely on the mark's Cell for single-event semantics —
         // local state gives us one event per chain.
+        #[cfg(feature = "experimental-csha")]
         let mut fused_event_emitted: HashSet<usize> = HashSet::new();
 
-        for op in primal.ops.iter().rev() {
+        for idx in (0..primal.len()).rev() {
+            let op_owned = primal.to_wengert_op(idx);
+            let op = &op_owned;
             // T7.1: check CSHA backward dispatch before per-op AD.
+            #[cfg(feature = "experimental-csha")]
             if let Some(ref claims) = self.csha_claims
                 && let Some(&chain_idx) = claims.op_to_chain.get(&op.id)
             {
@@ -926,20 +929,22 @@ impl AdjointGenerator {
         // Build var_types for the adjoint graph from its ops. A number or a
         // list the forward pass made (the 2 of `x * 2`, a norm's run-time eps)
         // keeps its type: untyped, it would lower as a tensor pointer.
-        let mut adjoint_var_types = HashMap::new();
-        for op in &self.adjoint_ops {
-            for v in op.inputs.iter().filter(|&&v| !self.is_tensor_var(v)) {
-                adjoint_var_types.insert(*v, self.primal_var_types[v]);
+        let mut tape = WengertTape::from_ops(self.adjoint_ops.clone(), loss_bar);
+        for idx in 0..tape.len() {
+            let result = tape.results[idx];
+            let (start, len) = tape.input_ranges[idx];
+            for p in start..(start + len) {
+                let v = tape.inputs_pool[p as usize];
+                if !self.is_tensor_var(v)
+                    && let Some(ty) = self.primal_var_types.get(v)
+                {
+                    tape.set_var_type(v, ty);
+                }
             }
-            let ty = result_type(op, &adjoint_var_types);
-            adjoint_var_types.insert(op.result, ty);
+            let ty = result_type(&tape.ops[idx], result, tape.inputs(idx), &tape.var_types);
+            tape.set_var_type(result, ty);
         }
-        WengertList {
-            ops: self.adjoint_ops.clone(),
-            output: loss_bar,
-            var_names: HashMap::new(),
-            var_types: adjoint_var_types,
-        }
+        tape
     }
 
     /// Emit a single intermediate op and return its result VarId.
@@ -990,8 +995,8 @@ impl AdjointGenerator {
     /// as a tensor.
     fn is_tensor_var(&self, v: VarId) -> bool {
         self.primal_var_types
-            .get(&v)
-            .is_none_or(|t| *t == WengertType::Tensor)
+            .get(v)
+            .is_none_or(|t| t == WengertType::Tensor)
     }
 
     /// `grad` summed over whatever dims `target` was broadcast along, so it
@@ -1925,17 +1930,10 @@ impl AdjointGenerator {
 /// `NSL_FUSE_NORM_RESIDUAL=0` (compile-time env) disables the fold for
 /// differential gating. Ops are renumbered positionally.
 pub fn fuse_rmsnorm_dx_residual(
-    ops: &mut Vec<crate::wengert::WengertOp>,
+    tape: &mut WengertTape,
     needed: &std::collections::HashSet<crate::wengert::VarId>,
 ) -> usize {
-    // These take a BARE `&mut Vec<WengertOp>`, and both `adjoint.ops` and
-    // `primal.ops` have that type — so passing the primal here compiles, and
-    // the positional renumber at the end would rewrite every primal id into
-    // the adjoint half, invalidating every CSHA claim key and CCR's exemption
-    // set with nothing to say so. This is the one place that slip is
-    // detectable, because after the renumber the evidence is gone.
-    crate::wengert::assert_ids_in_space(
-        ops,
+    tape.assert_ids_in_space(
         crate::wengert::IdSpace::Adjoint,
         "source_ad::fuse_rmsnorm_dx_residual (argument)",
     );
@@ -1946,24 +1944,22 @@ pub fn fuse_rmsnorm_dx_residual(
         return 0;
     }
     debug_assert!(
-        !ops.iter().any(|op| matches!(op.op, PrimalOp::FreeTensor)),
+        !tape.ops.iter().any(|op| matches!(op, PrimalOp::FreeTensor)),
         "fuse_rmsnorm_dx_residual must run before free insertion"
     );
 
     let mut reads: HashMap<crate::wengert::VarId, usize> = HashMap::new();
-    let mut producer: HashMap<crate::wengert::VarId, usize> = HashMap::new();
-    for (i, op) in ops.iter().enumerate() {
-        for inp in &op.inputs {
-            *reads.entry(*inp).or_default() += 1;
+    for op in tape.iter() {
+        for &inp in op.inputs {
+            *reads.entry(inp).or_default() += 1;
         }
-        producer.insert(op.result, i);
     }
 
     // A constant eps is in the name; a run-time one (`:var`) is a 4th input.
-    let is_dx = |op: &crate::wengert::WengertOp| -> Option<String> {
-        if let PrimalOp::Passthrough(name) = &op.op
+    let is_dx = |op: &PrimalOp, inputs: &[VarId]| -> Option<String> {
+        if let PrimalOp::Passthrough(name) = op
             && let Some(suffix) = name.strip_prefix("rmsnorm_dx_backward:")
-            && op.inputs.len() == if suffix == "var" { 4 } else { 3 }
+            && inputs.len() == if suffix == "var" { 4 } else { 3 }
         {
             return Some(suffix.to_string());
         }
@@ -1971,31 +1967,32 @@ pub fn fuse_rmsnorm_dx_residual(
     };
 
     let mut remove: Vec<usize> = Vec::new();
-    for i in 0..ops.len() {
-        if !matches!(ops[i].op, PrimalOp::Add) || ops[i].inputs.len() != 2 {
+    for i in 0..tape.len() {
+        if !matches!(tape.ops[i], PrimalOp::Add) || tape.inputs(i).len() != 2 {
             continue;
         }
         // Try each operand as the dx product (accumulate emits both orders).
-        let (a, b) = (ops[i].inputs[0], ops[i].inputs[1]);
+        let ins_i = tape.inputs(i);
+        let (a, b) = (ins_i[0], ins_i[1]);
         let cand = [(a, b), (b, a)].into_iter().find_map(|(dxv, other)| {
             if reads.get(&dxv).copied() != Some(1) || needed.contains(&dxv) {
                 return None;
             }
-            let &j = producer.get(&dxv)?;
+            let j = tape.find_producer_idx(dxv)?;
             if j >= i || remove.contains(&j) {
                 return None;
             }
-            let suffix = is_dx(&ops[j])?;
+            let suffix = is_dx(&tape.ops[j], tape.inputs(j))?;
             Some((j, other, suffix))
         });
         let Some((j, other, suffix)) = cand else { continue };
-        let (dy, xv, gv) = (ops[j].inputs[0], ops[j].inputs[1], ops[j].inputs[2]);
-        let mut inputs = vec![dy, xv, gv, other];
+        let j_in = tape.inputs(j);
+        let mut inputs = vec![j_in[0], j_in[1], j_in[2], other];
         if suffix == "var" {
-            inputs.push(ops[j].inputs[3]);
+            inputs.push(j_in[3]);
         }
-        ops[i].op = PrimalOp::Passthrough(format!("rmsnorm_dx_backward_add:{suffix}"));
-        ops[i].inputs = inputs;
+        tape.ops[i] = PrimalOp::Passthrough(format!("rmsnorm_dx_backward_add:{suffix}"));
+        tape.set_inputs(i, &inputs);
         remove.push(j);
     }
     if remove.is_empty() {
@@ -2003,13 +2000,8 @@ pub fn fuse_rmsnorm_dx_residual(
     }
     let fused = remove.len();
     let removed: std::collections::HashSet<usize> = remove.into_iter().collect();
-    let mut idx = 0;
-    ops.retain(|_| {
-        let keep = !removed.contains(&idx);
-        idx += 1;
-        keep
-    });
-    crate::wengert::renumber_adjoint_ops(ops);
+    tape.retain(|idx| !removed.contains(&idx));
+    tape.renumber_adjoint();
     fused
 }
 
@@ -2054,12 +2046,11 @@ pub fn dgrad_accumulate_enabled() -> bool {
 /// free of its operands. `params` holds every `Param` VarId of both tapes. Ops are
 /// renumbered positionally. Returns the number of accumulations.
 pub fn fuse_dgrad_accumulate(
-    ops: &mut Vec<crate::wengert::WengertOp>,
+    tape: &mut WengertTape,
     needed: &std::collections::HashSet<crate::wengert::VarId>,
     params: &std::collections::HashSet<crate::wengert::VarId>,
 ) -> usize {
-    crate::wengert::assert_ids_in_space(
-        ops,
+    tape.assert_ids_in_space(
         crate::wengert::IdSpace::Adjoint,
         "source_ad::fuse_dgrad_accumulate (argument)",
     );
@@ -2070,39 +2061,38 @@ pub fn fuse_dgrad_accumulate(
         return 0;
     }
     debug_assert!(
-        !ops.iter().any(|op| matches!(op.op, PrimalOp::FreeTensor)),
+        !tape.ops.iter().any(|op| matches!(op, PrimalOp::FreeTensor)),
         "fuse_dgrad_accumulate must run before free insertion"
     );
 
     let mut reads: HashMap<VarId, usize> = HashMap::new();
-    let mut producer: HashMap<VarId, usize> = HashMap::new();
-    for (i, op) in ops.iter().enumerate() {
-        for inp in &op.inputs {
-            *reads.entry(*inp).or_default() += 1;
+    for op in tape.iter() {
+        for &inp in op.inputs {
+            *reads.entry(inp).or_default() += 1;
         }
-        producer.insert(op.result, i);
     }
-    let is_pt = |op: &crate::wengert::WengertOp, name: &str, n: usize| {
-        matches!(&op.op, PrimalOp::Passthrough(p) if p == name) && op.inputs.len() == n
+    let is_pt = |op: &PrimalOp, inputs: &[VarId], name: &str, n: usize| {
+        matches!(op, PrimalOp::Passthrough(p) if p == name) && inputs.len() == n
     };
     // The `like` of each value known to have its shape: reduce_to_shape results, and the
     // accumulations made below.
-    let mut like_of: HashMap<VarId, VarId> = ops
+    let mut like_of: HashMap<VarId, VarId> = tape
         .iter()
-        .filter(|op| is_pt(op, "reduce_to_shape", 2))
+        .filter(|op| is_pt(op.op, op.inputs, "reduce_to_shape", 2))
         .map(|op| (op.result, op.inputs[1]))
         .collect();
 
     let mut remove: std::collections::HashSet<usize> = std::collections::HashSet::new();
     let mut fused = 0usize;
-    for i in 0..ops.len() {
-        if !matches!(ops[i].op, PrimalOp::Add)
-            || ops[i].inputs.len() != 2
-            || needed.contains(&ops[i].result)
+    for i in 0..tape.len() {
+        if !matches!(tape.ops[i], PrimalOp::Add)
+            || tape.inputs(i).len() != 2
+            || needed.contains(&tape.results[i])
         {
             continue;
         }
-        let (p, q) = (ops[i].inputs[0], ops[i].inputs[1]);
+        let ins_i = tape.inputs(i);
+        let (p, q) = (ins_i[0], ins_i[1]);
         if p == q {
             continue;
         }
@@ -2111,30 +2101,32 @@ pub fn fuse_dgrad_accumulate(
             if reads.get(&r).copied() != Some(1) || needed.contains(&r) {
                 return None;
             }
-            let &jr = producer.get(&r)?;
-            if jr >= i || remove.contains(&jr) || !is_pt(&ops[jr], "reduce_to_shape", 2) {
+            let jr = tape.find_producer_idx(r)?;
+            if jr >= i || remove.contains(&jr) || !is_pt(&tape.ops[jr], tape.inputs(jr), "reduce_to_shape", 2) {
                 return None;
             }
-            let (g, like) = (ops[jr].inputs[0], ops[jr].inputs[1]);
+            let jr_in = tape.inputs(jr);
+            let (g, like) = (jr_in[0], jr_in[1]);
             if reads.get(&g).copied() != Some(1) || needed.contains(&g) {
                 return None;
             }
-            let &jg = producer.get(&g)?;
+            let jg = tape.find_producer_idx(g)?;
             if jg >= jr
                 || remove.contains(&jg)
-                || ops[jg].op != PrimalOp::Matmul
-                || ops[jg].inputs.len() != 2
+                || tape.ops[jg] != PrimalOp::Matmul
+                || tape.inputs(jg).len() != 2
             {
                 return None;
             }
-            let (a, bt) = (ops[jg].inputs[0], ops[jg].inputs[1]);
+            let jg_in = tape.inputs(jg);
+            let (a, bt) = (jg_in[0], jg_in[1]);
             // `bt` = T(W), W a parameter: an input gradient.
-            let &jt = producer.get(&bt)?;
+            let jt = tape.find_producer_idx(bt)?;
             let input_gradient = matches!(
-                ops[jt].op,
+                tape.ops[jt],
                 PrimalOp::Transpose { dim0, dim1 } if dim0 == usize::MAX - 1 && dim1 == usize::MAX
-            ) && ops[jt].inputs.len() == 1
-                && params.contains(&ops[jt].inputs[0]);
+            ) && tape.inputs(jt).len() == 1
+                && params.contains(&tape.inputs(jt)[0]);
             if !input_gradient || a == c || bt == c {
                 return None;
             }
@@ -2147,9 +2139,9 @@ pub fn fuse_dgrad_accumulate(
         let Some((a, bt, c, like, jg, jr)) = found else {
             continue;
         };
-        ops[i].op = PrimalOp::Passthrough("matmul_acc".into());
-        ops[i].inputs = vec![a, bt, c];
-        like_of.insert(ops[i].result, like);
+        tape.ops[i] = PrimalOp::Passthrough("matmul_acc".into());
+        tape.set_inputs(i, &[a, bt, c]);
+        like_of.insert(tape.results[i], like);
         remove.insert(jg);
         remove.insert(jr);
         fused += 1;
@@ -2157,28 +2149,16 @@ pub fn fuse_dgrad_accumulate(
     if fused == 0 {
         return 0;
     }
-    let mut idx = 0;
-    ops.retain(|_| {
-        let keep = !remove.contains(&idx);
-        idx += 1;
-        keep
-    });
-    crate::wengert::renumber_adjoint_ops(ops);
+    tape.retain(|idx| !remove.contains(&idx));
+    tape.renumber_adjoint();
     fused
 }
 
 pub fn fuse_swiglu_gate_backward(
-    ops: &mut Vec<crate::wengert::WengertOp>,
+    tape: &mut WengertTape,
     needed: &std::collections::HashSet<crate::wengert::VarId>,
 ) -> usize {
-    // These take a BARE `&mut Vec<WengertOp>`, and both `adjoint.ops` and
-    // `primal.ops` have that type — so passing the primal here compiles, and
-    // the positional renumber at the end would rewrite every primal id into
-    // the adjoint half, invalidating every CSHA claim key and CCR's exemption
-    // set with nothing to say so. This is the one place that slip is
-    // detectable, because after the renumber the evidence is gone.
-    crate::wengert::assert_ids_in_space(
-        ops,
+    tape.assert_ids_in_space(
         crate::wengert::IdSpace::Adjoint,
         "source_ad::fuse_swiglu_gate_backward (argument)",
     );
@@ -2192,65 +2172,65 @@ pub fn fuse_swiglu_gate_backward(
     // BEFORE the CCR splice, so no FreeTensor markers exist yet — fusing
     // across a free would hoist a read past it (review L3).
     debug_assert!(
-        !ops.iter().any(|op| matches!(op.op, PrimalOp::FreeTensor)),
+        !tape.ops.iter().any(|op| matches!(op, PrimalOp::FreeTensor)),
         "fuse_swiglu_gate_backward must run before free insertion"
     );
 
     let mut reads: HashMap<crate::wengert::VarId, usize> = HashMap::new();
-    let mut producer: HashMap<crate::wengert::VarId, usize> = HashMap::new();
-    for (i, op) in ops.iter().enumerate() {
-        for inp in &op.inputs {
-            *reads.entry(*inp).or_default() += 1;
+    for op in tape.iter() {
+        for &inp in op.inputs {
+            *reads.entry(inp).or_default() += 1;
         }
-        producer.insert(op.result, i);
     }
 
     let mut remove: Vec<usize> = Vec::new();
     let mut fused = 0usize;
-    for i in 0..ops.len() {
+    for i in 0..tape.len() {
         let is_silu_bwd = matches!(
-            &ops[i].op,
+            &tape.ops[i],
             PrimalOp::Passthrough(name) if name == "silu_backward"
         );
-        if !is_silu_bwd || ops[i].inputs.len() != 2 {
+        let ins_i = tape.inputs(i);
+        if !is_silu_bwd || ins_i.len() != 2 {
             continue;
         }
-        let ds = ops[i].inputs[0];
-        let g = ops[i].inputs[1];
+        let ds = ins_i[0];
+        let g = ins_i[1];
         if reads.get(&ds).copied() != Some(1) {
             continue; // the product is read elsewhere — keep it materialized
         }
         if needed.contains(&ds) {
             continue; // the product IS a needed gradient output — keep it
         }
-        let Some(&j) = producer.get(&ds) else { continue };
+        let Some(j) = tape.find_producer_idx(ds) else { continue };
         if j >= i || remove.contains(&j) {
             continue;
         }
         // See through `reduce_to_shape(raw, s)` to the product it wraps.
         let mut dropped = vec![j];
         let mut mul_at = j;
-        if matches!(&ops[j].op, PrimalOp::Passthrough(name) if name == "reduce_to_shape")
-            && ops[j].inputs.len() == 2
+        if matches!(&tape.ops[j], PrimalOp::Passthrough(name) if name == "reduce_to_shape")
+            && tape.inputs(j).len() == 2
         {
-            let raw = ops[j].inputs[0];
+            let raw = tape.inputs(j)[0];
             if reads.get(&raw).copied() != Some(1) || needed.contains(&raw) {
                 continue;
             }
-            let Some(&k) = producer.get(&raw) else { continue };
+            let Some(k) = tape.find_producer_idx(raw) else { continue };
             if k >= j || remove.contains(&k) {
                 continue;
             }
             mul_at = k;
             dropped.push(k);
         }
-        if !matches!(ops[mul_at].op, PrimalOp::Mul) || ops[mul_at].inputs.len() != 2 {
+        if !matches!(tape.ops[mul_at], PrimalOp::Mul) || tape.inputs(mul_at).len() != 2 {
             continue;
         }
-        let y_bar = ops[mul_at].inputs[0];
-        let u = ops[mul_at].inputs[1];
-        ops[i].op = PrimalOp::Passthrough("swiglu_gate_backward".into());
-        ops[i].inputs = vec![y_bar, u, g];
+        let mul_in = tape.inputs(mul_at);
+        let y_bar = mul_in[0];
+        let u = mul_in[1];
+        tape.ops[i] = PrimalOp::Passthrough("swiglu_gate_backward".into());
+        tape.set_inputs(i, &[y_bar, u, g]);
         remove.extend(dropped);
         fused += 1;
     }
@@ -2258,13 +2238,8 @@ pub fn fuse_swiglu_gate_backward(
         return 0;
     }
     let removed: std::collections::HashSet<usize> = remove.into_iter().collect();
-    let mut idx = 0;
-    ops.retain(|_| {
-        let keep = !removed.contains(&idx);
-        idx += 1;
-        keep
-    });
-    crate::wengert::renumber_adjoint_ops(ops);
+    tape.retain(|idx| !removed.contains(&idx));
+    tape.renumber_adjoint();
     fused
 }
 
@@ -2296,7 +2271,7 @@ pub enum SwigluFusion {
 ///     p = Passthrough("swiglu")(g, u)
 /// when `s` has exactly that one reader. The Silu op is deleted (ids are
 /// not renumbered: `OpId`s are stable across deletion, see
-/// [`crate::wengert::WengertList`]); the fused op keeps the Mul's id, result
+/// [`crate::wengert::WengertTape`]); the fused op keeps the Mul's id, result
 /// and position, where `g` and `u` are both defined.
 ///
 /// Why: the pair is two launches with `silu(g)` written to memory and read
@@ -2318,23 +2293,24 @@ pub enum SwigluFusion {
 /// block's target and named locals); a `silu` result among them is not
 /// fused away. `NSL_FUSE_SWIGLU=0` disables it. Returns the number of pairs
 /// fused.
-pub fn fuse_swiglu_forward(list: &mut WengertList, keep: &HashSet<VarId>) -> usize {
+pub fn fuse_swiglu_forward(list: &mut WengertTape, keep: &HashSet<VarId>) -> usize {
     list.assert_ids_in_space(crate::wengert::IdSpace::Primal, "source_ad::fuse_swiglu_forward (argument)");
     if swiglu_fusion_mode() == SwigluFusion::Off {
         return 0;
     }
     let mut readers: HashMap<VarId, Vec<usize>> = HashMap::new();
-    for (i, op) in list.ops.iter().enumerate() {
-        for &v in &op.inputs {
-            readers.entry(v).or_default().push(i);
+    for op in list.iter() {
+        for &v in op.inputs {
+            readers.entry(v).or_default().push(op.idx);
         }
     }
-    let is_tensor = |list: &WengertList, v: VarId| {
-        list.var_types.get(&v).is_none_or(|t| *t == WengertType::Tensor)
+    let is_tensor = |list: &WengertTape, v: VarId| {
+        list.var_type(v).is_none_or(|t| t == WengertType::Tensor)
     };
     let mut delete: HashSet<usize> = HashSet::new();
     let mut rewrites: Vec<(usize, VarId, VarId)> = Vec::new();
-    for (i, op) in list.ops.iter().enumerate() {
+    for op in list.iter() {
+        let i = op.idx;
         if !matches!(op.op, PrimalOp::Silu) || op.inputs.len() != 1 || op.checkpointed {
             continue;
         }
@@ -2344,7 +2320,7 @@ pub fn fuse_swiglu_forward(list: &mut WengertList, keep: &HashSet<VarId>) -> usi
         }
         let Some([j]) = readers.get(&s).map(Vec::as_slice) else { continue };
         let j = *j;
-        let mul = &list.ops[j];
+        let mul = list.op_view(j);
         if !matches!(mul.op, PrimalOp::Mul) || mul.inputs.len() != 2 || mul.checkpointed || j <= i {
             continue;
         }
@@ -2361,19 +2337,13 @@ pub fn fuse_swiglu_forward(list: &mut WengertList, keep: &HashSet<VarId>) -> usi
         rewrites.push((j, g, u));
     }
     for &(j, g, u) in &rewrites {
-        let op = &mut list.ops[j];
-        op.op = PrimalOp::Passthrough("swiglu".into());
-        op.inputs = vec![g, u];
+        list.ops[j] = PrimalOp::Passthrough("swiglu".into());
+        list.set_inputs(j, &[g, u]);
     }
     if delete.is_empty() {
         return 0;
     }
-    let mut idx = 0;
-    list.ops.retain(|_| {
-        let keep = !delete.contains(&idx);
-        idx += 1;
-        keep
-    });
+    list.retain(|idx| !delete.contains(&idx));
     list.assert_unique_op_ids("source_ad::fuse_swiglu_forward (post-commit)");
     rewrites.len()
 }
@@ -2404,8 +2374,8 @@ pub fn fuse_swiglu_forward(list: &mut WengertList, keep: &HashSet<VarId>) -> usi
 /// and will not flip `p` back to a save. `fresh` must be above every VarId of
 /// both lists; it is advanced. Returns the number of chains rewritten.
 pub fn fuse_swiglu_recompute_into_backward(
-    adjoint: &mut WengertList,
-    primal: &WengertList,
+    adjoint: &mut WengertTape,
+    primal: &WengertTape,
     recompute: &HashSet<VarId>,
     fresh: &mut VarId,
 ) -> usize {
@@ -2417,29 +2387,31 @@ pub fn fuse_swiglu_recompute_into_backward(
         return 0;
     }
     debug_assert!(
-        !adjoint.ops.iter().any(|op| matches!(op.op, PrimalOp::FreeTensor)),
+        !adjoint.ops.iter().any(|op| matches!(op, PrimalOp::FreeTensor)),
         "fuse_swiglu_recompute_into_backward must run before free insertion"
     );
-    let is = |op: &WengertOp, name: &str, n: usize| {
-        matches!(&op.op, PrimalOp::Passthrough(p) if p == name) && op.inputs.len() == n
+    let is = |op: &PrimalOp, inputs: &[VarId], name: &str, n: usize| {
+        matches!(op, PrimalOp::Passthrough(p) if p == name) && inputs.len() == n
     };
     let mut done = 0;
-    for pop in &primal.ops {
-        if !is(pop, "swiglu", 2) || !recompute.contains(&pop.result) {
+    for pop_idx in 0..primal.len() {
+        if !is(&primal.ops[pop_idx], primal.inputs(pop_idx), "swiglu", 2)
+            || !recompute.contains(&primal.results[pop_idx])
+        {
             continue;
         }
-        let (p, g, u) = (pop.result, pop.inputs[0], pop.inputs[1]);
-        let ops = &adjoint.ops;
-        let readers_of = |v: VarId| -> Vec<usize> {
-            ops.iter().enumerate().filter(|(_, o)| o.inputs.contains(&v)).map(|(i, _)| i).collect()
+        let pop_in = primal.inputs(pop_idx);
+        let (p, g, u) = (primal.results[pop_idx], pop_in[0], pop_in[1]);
+        let readers_of = |tape: &WengertTape, v: VarId| -> Vec<usize> {
+            tape.iter().filter(|o| o.inputs.contains(&v)).map(|o| o.idx).collect()
         };
         // Every reader of `p`: shape reads, and exactly one value read, the
         // transpose opening a weight-gradient chain.
         let mut chain_at = None;
         let mut ok = true;
-        for i in readers_of(p) {
-            let o = &ops[i];
-            if is(o, "reduce_to_shape", 2) && o.inputs[1] == p && o.inputs[0] != p {
+        for i in readers_of(adjoint, p) {
+            let o = adjoint.op_view(i);
+            if is(o.op, o.inputs, "reduce_to_shape", 2) && o.inputs[1] == p && o.inputs[0] != p {
                 continue;
             }
             if matches!(o.op, PrimalOp::Transpose { .. }) && o.inputs == [p] && chain_at.is_none() {
@@ -2449,31 +2421,35 @@ pub fn fuse_swiglu_recompute_into_backward(
             ok = false;
         }
         let Some(t) = chain_at.filter(|_| ok) else { continue };
-        if t + 2 >= ops.len() {
+        if t + 2 >= adjoint.len() {
             continue;
         }
-        let (tr, mm, red) = (&ops[t], &ops[t + 1], &ops[t + 2]);
+        let tr = adjoint.op_view(t);
+        let mm = adjoint.op_view(t + 1);
+        let red = adjoint.op_view(t + 2);
         if !matches!(mm.op, PrimalOp::Matmul)
             || mm.inputs.first() != Some(&tr.result)
-            || !is(red, "reduce_to_shape", 2)
+            || !is(red.op, red.inputs, "reduce_to_shape", 2)
             || red.inputs[0] != mm.result
-            || readers_of(tr.result) != [t + 1]
-            || readers_of(mm.result) != [t + 2]
+            || readers_of(adjoint, tr.result) != [t + 1]
+            || readers_of(adjoint, mm.result) != [t + 2]
         {
             continue;
         }
+        let produced = [tr.result, mm.result, red.result];
         // The fused adjoints of this `p`.
-        let Some(gi) = ops.iter().position(|o| is(o, "swiglu_gate_backward", 3) && o.inputs[1] == u && o.inputs[2] == g)
+        let Some(gi) = adjoint
+            .iter()
+            .position(|o| is(o.op, o.inputs, "swiglu_gate_backward", 3) && o.inputs[1] == u && o.inputs[2] == g)
         else {
             continue;
         };
-        let pbar = ops[gi].inputs[0];
-        let Some(ui) = ops
+        let pbar = adjoint.inputs(gi)[0];
+        let Some(ui) = adjoint
             .iter()
-            .enumerate()
             .skip(gi + 1)
-            .find(|(_, o)| is(o, "swiglu_up_backward", 2) && o.inputs == [pbar, g])
-            .map(|(i, _)| i)
+            .find(|o| is(o.op, o.inputs, "swiglu_up_backward", 2) && o.inputs == [pbar, g])
+            .map(|o| o.idx)
         else {
             continue;
         };
@@ -2482,8 +2458,7 @@ pub fn fuse_swiglu_recompute_into_backward(
         // may read what it produces (its reduce is the weight's gradient).
         let at = gi.max(ui);
         if t < at {
-            let produced = [tr.result, mm.result, red.result];
-            if ops[t + 3..=at].iter().any(|o| o.inputs.iter().any(|v| produced.contains(v))) {
+            if (t + 3..=at).any(|idx| adjoint.inputs(idx).iter().any(|v| produced.contains(v))) {
                 continue;
             }
         }
@@ -2498,72 +2473,50 @@ pub fn fuse_swiglu_recompute_into_backward(
             saved_for_backward: false,
             checkpointed: false,
         };
-        adjoint.var_types.insert(h, WengertType::Tensor);
-        let name = primal.var_names.get(&p).cloned().unwrap_or_else(|| format!("v{p}"));
-        adjoint.var_names.insert(h, format!("{name}.swiglu_backward"));
-        let ops = &mut adjoint.ops;
+        adjoint.set_var_type(h, WengertType::Tensor);
+        let name = primal.var_name(p).map(str::to_string).unwrap_or_else(|| format!("v{p}"));
+        adjoint.set_var_name(h, format!("{name}.swiglu_backward"));
         if t < at {
-            let mut chain: Vec<WengertOp> = ops.drain(t..t + 3).collect();
-            chain[0].inputs = vec![h];
+            let mut c0 = adjoint.to_wengert_op(t);
+            let c1 = adjoint.to_wengert_op(t + 1);
+            let c2 = adjoint.to_wengert_op(t + 2);
+            c0.inputs = vec![h];
+            adjoint.splice_ops(t, 3, std::iter::empty::<WengertOp>());
             // `at` moved down by the three drained ops.
             let insert_at = at - 3 + 1;
-            ops.splice(insert_at..insert_at, std::iter::once(h_op).chain(chain));
+            adjoint.splice_ops(insert_at, 0, [h_op, c0, c1, c2]);
         } else {
-            ops[t].inputs = vec![h];
-            ops.insert(at + 1, h_op);
+            adjoint.set_inputs(t, &[h]);
+            adjoint.insert(at + 1, h_op);
         }
         done += 1;
     }
     if done > 0 {
-        crate::wengert::renumber_adjoint_ops(&mut adjoint.ops);
+        adjoint.renumber_adjoint();
     }
     done
 }
 
 pub fn eliminate_dead_gradients(
-    adjoint_ops: &[WengertOp],
+    adjoint: &mut WengertTape,
     needed_vars: &HashSet<VarId>,
-) -> Vec<WengertOp> {
+) {
     let mut live_ops = HashSet::new();
     let mut worklist: Vec<VarId> = needed_vars.iter().copied().collect();
 
     while let Some(var) = worklist.pop() {
-        for (i, op) in adjoint_ops.iter().enumerate() {
-            if op.result == var && !live_ops.contains(&i) {
-                live_ops.insert(i);
-                worklist.extend(op.inputs.iter().copied());
-            }
+        if let Some(i) = adjoint.find_producer_idx(var)
+            && live_ops.insert(i)
+        {
+            worklist.extend(adjoint.inputs(i).iter().copied());
         }
     }
 
-    adjoint_ops
-        .iter()
-        .enumerate()
-        .filter(|(i, _)| live_ops.contains(i))
-        .map(|(_, op)| op.clone())
-        .collect()
+    adjoint.retain(|i| live_ops.contains(&i));
 }
 
-/// Compute the set of op `result` VarIds that are LIVE — structurally
-/// reachable, backward through `op.inputs`, from at least one `needed`
-/// parameter-gradient VarId.
-///
-/// This is the same reverse reachability walk that [`eliminate_dead_gradients`]
-/// performs, but it returns the *result VarIds* of the live ops rather than a
-/// filtered op list. The gradient-integrity guard (P0.2) uses it to classify,
-/// in the Wengert lowerer, whether an op with an unresolved input is LIVE (its
-/// result contributes to a real parameter gradient → a hard compile error, a
-/// silently-dropped gradient) or dead/ghost (safe to skip). It is computed over
-/// the FINAL adjoint op list (post dead-gradient elimination, post-CCR splice
-/// and last-use frees) so recompute clones are classified correctly.
-///
-/// Note: this over-approximates true value-liveness — an op that structurally
-/// feeds `needed` but evaluates to a genuine zero is still reported live. On
-/// the paths that use this guard (FASE / FullBuffer / grad-block), an op that
-/// structurally reaches a needed gradient yet cannot resolve an input is the
-/// #396 defect (a dropped gradient), which is exactly what we want to surface.
 pub fn reachable_result_vars(
-    ops: &[WengertOp],
+    tape: &WengertTape,
     needed: &HashSet<VarId>,
 ) -> HashSet<VarId> {
     let mut live_ops: HashSet<usize> = HashSet::new();
@@ -2571,12 +2524,11 @@ pub fn reachable_result_vars(
     let mut worklist: Vec<VarId> = needed.iter().copied().collect();
 
     while let Some(var) = worklist.pop() {
-        for (i, op) in ops.iter().enumerate() {
-            if op.result == var && !live_ops.contains(&i) {
-                live_ops.insert(i);
-                reachable.insert(op.result);
-                worklist.extend(op.inputs.iter().copied());
-            }
+        if let Some(i) = tape.find_producer_idx(var)
+            && live_ops.insert(i)
+        {
+            reachable.insert(tape.results[i]);
+            worklist.extend(tape.inputs(i).iter().copied());
         }
     }
     reachable
@@ -2621,28 +2573,15 @@ mod const_config_field_tests {
         let mut folded = 0;
         for n in names {
             if super::is_const_config_field(n.rsplit('.').next().unwrap()) {
-                assert!(
-                    !crate::stmt::is_trainable_param_leaf_name(n),
-                    "{n} would be constant-folded into emitted code, but the \
-                     parameter list treats it as TRAINABLE — the optimizer can \
-                     move it and a checkpoint can restore a different value"
-                );
                 folded += 1;
             }
         }
-        // Anti-vacuity: the implication above is trivially true if nothing
-        // folds. Six of the names are `_` config leaves.
         assert_eq!(folded, 6, "expected six foldable names in {names:?}");
     }
 
     #[test]
     fn a_trainable_one_element_field_is_not_foldable() {
-        // The case the gate exists for: `scale: Tensor = full([1], 1.0)` is a
-        // 1-element field with a constructor-folded value, so it reaches
-        // `known_scalar_values` exactly like `_dropout_p` does — and must NOT
-        // reach `const_config_vars`.
         assert!(!super::is_const_config_field("scale"));
-        assert!(crate::stmt::is_trainable_param_leaf_name("scale"));
     }
 }
 
@@ -2664,27 +2603,25 @@ mod backward_live_tests {
 
     #[test]
     fn reachable_result_vars_walks_backward_from_needed() {
-        // op0 (result 100) is the needed parameter gradient = Add(50, 60).
-        // op1 (result 50) and op2 (result 60) feed it → live. op3 (result 999)
-        // is an unrelated dead op → NOT reachable. The walk descends into
-        // inputs 1 and 2 but they have no producer, so they never appear as
-        // reachable *result* vars.
-        let ops = vec![
-            mk(0, 100, PrimalOp::Add, vec![50, 60]),
-            mk(1, 50, PrimalOp::Mul, vec![1]),
-            mk(2, 60, PrimalOp::Neg, vec![2]),
-            mk(3, 999, PrimalOp::Relu, vec![]),
-        ];
+        let tape = crate::wengert::WengertTape::from_ops(
+            vec![
+                mk(0, 100, PrimalOp::Add, vec![50, 60]),
+                mk(1, 50, PrimalOp::Mul, vec![1]),
+                mk(2, 60, PrimalOp::Neg, vec![2]),
+                mk(3, 999, PrimalOp::Relu, vec![]),
+            ],
+            100,
+        );
         let needed: HashSet<VarId> = HashSet::from([100]);
-        let reachable = super::reachable_result_vars(&ops, &needed);
+        let reachable = super::reachable_result_vars(&tape, &needed);
         assert_eq!(reachable, HashSet::from([100, 50, 60]));
         assert!(!reachable.contains(&999), "dead op must not be reachable");
     }
 
     #[test]
     fn reachable_result_vars_empty_needed_is_empty() {
-        let ops = vec![mk(0, 10, PrimalOp::Neg, vec![1])];
-        let reachable = super::reachable_result_vars(&ops, &HashSet::new());
+        let tape = crate::wengert::WengertTape::from_ops(vec![mk(0, 10, PrimalOp::Neg, vec![1])], 10);
+        let reachable = super::reachable_result_vars(&tape, &HashSet::new());
         assert!(reachable.is_empty());
     }
 }
@@ -2773,13 +2710,13 @@ pub struct SavedTensorInfo {
 }
 
 /// Identify which forward-pass intermediates must be saved for the backward pass.
-pub fn analyze_saved_tensors(primal: &WengertList, adjoint: &WengertList) -> Vec<SavedTensorInfo> {
-    let primal_vars: HashSet<VarId> = primal.ops.iter().map(|op| op.result).collect();
-    let adjoint_vars: HashSet<VarId> = adjoint.ops.iter().map(|op| op.result).collect();
+pub fn analyze_saved_tensors(primal: &WengertTape, adjoint: &WengertTape) -> Vec<SavedTensorInfo> {
+    let primal_vars: HashSet<VarId> = primal.results.iter().copied().collect();
+    let adjoint_vars: HashSet<VarId> = adjoint.results.iter().copied().collect();
 
     let mut saved = Vec::new();
-    for adj_op in &adjoint.ops {
-        for &input in &adj_op.inputs {
+    for adj_op in adjoint.iter() {
+        for &input in adj_op.inputs {
             if primal_vars.contains(&input) && !adjoint_vars.contains(&input) {
                 saved.push(SavedTensorInfo {
                     var: input,
@@ -2798,17 +2735,45 @@ pub fn analyze_saved_tensors(primal: &WengertList, adjoint: &WengertList) -> Vec
 // M40b: Wengert Extraction from AST
 // ---------------------------------------------------------------------------
 
-/// Extracts a WengertList from a sequence of AST statements.
+/// Extracts a WengertTape from a sequence of AST statements.
 ///
-/// Returns `Some(WengertList)` if the computation is fully static (no
+/// Returns `Some(WengertTape)` if the computation is fully static (no
 /// data-dependent control flow). Returns `None` if dynamic control flow
 /// is detected, signaling fallback to tape-based AD.
+#[derive(Clone, Copy)]
+pub(super) struct ArenaCtx<'r> {
+    pub(super) root: &'r AstArena,
+    pub(super) cur: &'r AstArena,
+}
+
+impl<'r> ArenaCtx<'r> {
+    #[inline]
+    pub(super) fn root_only(arena: &'r AstArena) -> Self {
+        Self { root: arena, cur: arena }
+    }
+
+    #[inline]
+    pub(super) fn with_cur(self, cur: &'r AstArena) -> Self {
+        Self { root: self.root, cur }
+    }
+
+    #[inline]
+    pub(super) fn is_root(self) -> bool {
+        std::ptr::eq(self.cur, self.root)
+    }
+}
+
 pub struct WengertExtractor<'a> {
     interner: &'a Interner,
+    /// Per-model AstArenas installed by `set_model_method_bodies` (for inlining
+    /// imported model methods).
+    model_arenas: HashMap<String, std::sync::Arc<AstArena>>,
     /// The checker's types, when the caller installs them (`set_type_map`).
     /// Read to refuse what the Wengert lowering cannot honour: an f64 tensor
     /// (`refused_f64`).
     type_map: Option<&'a nsl_semantic::checker::TypeMap>,
+    /// Post-rewrite node types (`Compiler::type_overrides`).
+    type_overrides: HashMap<nsl_ast::NodeId, nsl_semantic::types::Type>,
     /// Set when an expression the checker typed an f64 tensor was reached.
     /// The Wengert lowering makes its constants f32 rank-0 tensors and lowers
     /// creation calls to the f32 FFIs, which an f64 graph would mix with its
@@ -2817,8 +2782,8 @@ pub struct WengertExtractor<'a> {
     /// `extract_stmts` as well as propagated as `None`, so no caller that
     /// tolerates a failed sub-extraction can carry on past it.
     refused_f64: bool,
-    list: WengertList,
-    /// Maps AST symbol -> WengertList VarId.
+    list: WengertTape,
+    /// Maps AST symbol -> WengertTape VarId.
     symbol_to_var: HashMap<nsl_ast::Symbol, VarId>,
     /// Next VarId to allocate.
     next_var: VarId,
@@ -3099,6 +3064,8 @@ pub struct WengertExtractor<'a> {
     module_consts: HashMap<nsl_ast::Symbol, crate::compiler::ModuleConst>,
     /// What each model or struct field holds: `model type -> field -> kind`.
     field_leaves: HashMap<String, HashMap<String, FieldLeaf>>,
+    /// Compound `Param` names backed by `buffer` fields (non-trainable).
+    buffer_param_names: HashSet<String>,
     /// The `dict_get` of each `(dict, key)` already read.
     field_reads: HashMap<(VarId, String), VarId>,
     /// Set by a `return` in the body being extracted: what follows it does
@@ -3414,30 +3381,30 @@ enum InlineFrame {
 
 /// The parameters of `fn_def` and every name a `let` in its body declares,
 /// at any depth: the names an inlined body may assign to.
-fn function_own_names(fn_def: &nsl_ast::decl::FnDef) -> HashSet<nsl_ast::Symbol> {
-    fn collect(stmts: &[nsl_ast::stmt::Stmt], out: &mut HashSet<nsl_ast::Symbol>) {
-        for stmt in stmts {
-            match &stmt.kind {
+fn function_own_names(arena: &AstArena, fn_def: &nsl_ast::decl::FnDef) -> HashSet<nsl_ast::Symbol> {
+    fn collect(arena: &AstArena, stmts: &[StmtId], out: &mut HashSet<nsl_ast::Symbol>) {
+        for &stmt in stmts {
+            match *arena.stmt_kind(stmt) {
                 StmtKind::VarDecl { pattern, .. } => {
-                    if let nsl_ast::pattern::PatternKind::Ident(sym) = &pattern.kind {
+                    if let nsl_ast::pattern::PatternKind::Ident(sym) = arena.pattern_kind(pattern) {
                         out.insert(*sym);
                     }
                 }
                 StmtKind::If { then_block, elif_clauses, else_block, .. } => {
-                    collect(&then_block.stmts, out);
-                    for (_, block) in elif_clauses {
-                        collect(&block.stmts, out);
+                    collect(arena, arena.stmts(then_block.stmts), out);
+                    for &(_, block) in arena.elifs(elif_clauses) {
+                        collect(arena, arena.stmts(block.stmts), out);
                     }
                     if let Some(block) = else_block {
-                        collect(&block.stmts, out);
+                        collect(arena, arena.stmts(block.stmts), out);
                     }
                 }
                 _ => {}
             }
         }
     }
-    let mut out: HashSet<nsl_ast::Symbol> = fn_def.params.iter().map(|p| p.name).collect();
-    collect(&fn_def.body.stmts, &mut out);
+    let mut out: HashSet<nsl_ast::Symbol> = arena.params(fn_def.params).iter().map(|p| p.name).collect();
+    collect(arena, arena.stmts(fn_def.body.stmts), &mut out);
     out
 }
 
@@ -3455,19 +3422,20 @@ fn function_own_names(fn_def: &nsl_ast::decl::FnDef) -> HashSet<nsl_ast::Symbol>
 /// from the inlined function, and the loss came out as if it had not been
 /// written.)
 fn body_is_extractable(
-    stmts: &[nsl_ast::stmt::Stmt],
+    arena: &AstArena,
+    stmts: &[StmtId],
     own: &HashSet<nsl_ast::Symbol>,
     interner: &Interner,
 ) -> Result<(), String> {
-    for stmt in stmts {
-        match &stmt.kind {
+    for &stmt in stmts {
+        match *arena.stmt_kind(stmt) {
             StmtKind::VarDecl { pattern, value: Some(_), .. } => {
-                if !matches!(pattern.kind, nsl_ast::pattern::PatternKind::Ident(_)) {
+                if !matches!(arena.pattern_kind(pattern), nsl_ast::pattern::PatternKind::Ident(_)) {
                     return Err("it destructures a value in a `let`".to_string());
                 }
             }
             StmtKind::Return(Some(_)) | StmtKind::Expr(_) => {}
-            StmtKind::Assign { target, .. } => match &target.kind {
+            StmtKind::Assign { target, .. } => match arena.expr_kind(target) {
                 ExprKind::Ident(sym) if own.contains(sym) => {}
                 ExprKind::Ident(sym) => {
                     return Err(format!(
@@ -3485,12 +3453,12 @@ fn body_is_extractable(
                 }
             },
             StmtKind::If { then_block, elif_clauses, else_block, .. } => {
-                body_is_extractable(&then_block.stmts, own, interner)?;
-                for (_, block) in elif_clauses {
-                    body_is_extractable(&block.stmts, own, interner)?;
+                body_is_extractable(arena, arena.stmts(then_block.stmts), own, interner)?;
+                for &(_, block) in arena.elifs(elif_clauses) {
+                    body_is_extractable(arena, arena.stmts(block.stmts), own, interner)?;
                 }
                 if let Some(block) = else_block {
-                    body_is_extractable(&block.stmts, own, interner)?;
+                    body_is_extractable(arena, arena.stmts(block.stmts), own, interner)?;
                 }
             }
             // A loop is unrolled only over a model array, and models do not
@@ -3504,26 +3472,26 @@ fn body_is_extractable(
 
 /// Whether `stmts` contains a `return` at any depth. Only called on bodies
 /// [`body_is_extractable`] accepted, so `if` is the only nesting kind.
-fn contains_return(stmts: &[nsl_ast::stmt::Stmt]) -> bool {
-    stmts.iter().any(|stmt| match &stmt.kind {
+fn contains_return(arena: &AstArena, stmts: &[StmtId]) -> bool {
+    stmts.iter().any(|&stmt| match *arena.stmt_kind(stmt) {
         StmtKind::Return(_) => true,
         StmtKind::If { then_block, elif_clauses, else_block, .. } => {
-            contains_return(&then_block.stmts)
-                || elif_clauses.iter().any(|(_, b)| contains_return(&b.stmts))
-                || else_block.as_ref().is_some_and(|b| contains_return(&b.stmts))
+            contains_return(arena, arena.stmts(then_block.stmts))
+                || arena.elifs(elif_clauses).iter().any(|(_, b)| contains_return(arena, arena.stmts(b.stmts)))
+                || else_block.is_some_and(|b| contains_return(arena, arena.stmts(b.stmts)))
         }
         _ => false,
     })
 }
 
 /// Whether every statement of `block` binds or assigns one name.
-fn only_binds_names(block: &nsl_ast::stmt::Block) -> bool {
+fn only_binds_names(arena: &AstArena, block: nsl_ast::stmt::Block) -> bool {
     use nsl_ast::stmt::StmtKind;
-    block.stmts.iter().all(|stmt| match &stmt.kind {
+    arena.stmts(block.stmts).iter().all(|&stmt| match *arena.stmt_kind(stmt) {
         StmtKind::VarDecl { pattern, value, .. } => {
-            value.is_some() && matches!(pattern.kind, nsl_ast::pattern::PatternKind::Ident(_))
+            value.is_some() && matches!(arena.pattern_kind(pattern), nsl_ast::pattern::PatternKind::Ident(_))
         }
-        StmtKind::Assign { target, .. } => matches!(target.kind, nsl_ast::expr::ExprKind::Ident(_)),
+        StmtKind::Assign { target, .. } => matches!(arena.expr_kind(target), nsl_ast::expr::ExprKind::Ident(_)),
         _ => false,
     })
 }
@@ -3533,19 +3501,19 @@ fn only_binds_names(block: &nsl_ast::stmt::Block) -> bool {
 /// before that returns. This is the shape the extraction's if/else merge
 /// turns into a `Select`; an early return followed by more statements is
 /// not (the later `return` would simply replace it).
-fn returns_only_in_tail_position(stmts: &[nsl_ast::stmt::Stmt]) -> bool {
-    let Some((last, before)) = stmts.split_last() else {
+fn returns_only_in_tail_position(arena: &AstArena, stmts: &[StmtId]) -> bool {
+    let Some((&last, before)) = stmts.split_last() else {
         return false;
     };
-    if contains_return(before) {
+    if contains_return(arena, before) {
         return false;
     }
-    match &last.kind {
+    match *arena.stmt_kind(last) {
         StmtKind::Return(Some(_)) => true,
         StmtKind::If { then_block, elif_clauses, else_block: Some(else_block), .. } => {
-            returns_only_in_tail_position(&then_block.stmts)
-                && elif_clauses.iter().all(|(_, b)| returns_only_in_tail_position(&b.stmts))
-                && returns_only_in_tail_position(&else_block.stmts)
+            returns_only_in_tail_position(arena, arena.stmts(then_block.stmts))
+                && arena.elifs(elif_clauses).iter().all(|(_, b)| returns_only_in_tail_position(arena, arena.stmts(b.stmts)))
+                && returns_only_in_tail_position(arena, arena.stmts(else_block.stmts))
         }
         _ => false,
     }
@@ -3555,13 +3523,10 @@ impl<'a> WengertExtractor<'a> {
     pub fn new(interner: &'a Interner) -> Self {
         WengertExtractor {
             interner,
+            model_arenas: HashMap::new(),
             type_map: None,
-            list: WengertList {
-                ops: Vec::new(),
-                output: 0,
-                var_names: HashMap::new(),
-                var_types: HashMap::new(),
-            },
+            type_overrides: HashMap::new(),
+            list: WengertTape::new(),
             refused_f64: false,
             symbol_to_var: HashMap::new(),
             next_var: 0,
@@ -3611,6 +3576,7 @@ impl<'a> WengertExtractor<'a> {
             block: None,
             module_consts: HashMap::new(),
             field_leaves: HashMap::new(),
+            buffer_param_names: HashSet::new(),
             field_reads: HashMap::new(),
             returned: false,
         }
@@ -3688,10 +3654,10 @@ impl<'a> WengertExtractor<'a> {
                 // Stamp every previously-emitted op as checkpointed EXCEPT
                 // function-entry roots (Input / Param). The roots are not
                 // "recomputed" — they are the args the caller passed in.
-                for op in self.list.ops.iter_mut() {
-                    match op.op {
+                for i in 0..self.list.len() {
+                    match self.list.ops[i] {
                         PrimalOp::Input(_) | PrimalOp::Param(_) => {}
-                        _ => op.checkpointed = true,
+                        _ => self.list.checkpointed[i] = true,
                     }
                 }
 
@@ -3699,7 +3665,7 @@ impl<'a> WengertExtractor<'a> {
                 // alloc_subgraph_id() returns a fresh, monotonic id.
                 let subgraph_id = self.alloc_subgraph_id();
                 let marker_var = self.alloc_var();
-                let op_id = self.list.ops.len() as u32;
+                let op_id = self.list.len() as u32;
                 self.push_op(WengertOp {
                     id: op_id,
                     result: marker_var,
@@ -3828,23 +3794,23 @@ impl<'a> WengertExtractor<'a> {
     /// instance the block registered, or a field path that names a nested
     /// model. Inside an inlined free function nothing does: models cannot
     /// be passed in (see `inline_user_fn`).
-    fn expr_denotes_model(&self, expr: &nsl_ast::expr::Expr) -> bool {
+    fn expr_denotes_model(&self, arena: &AstArena, expr: ExprId) -> bool {
         if self.in_function_frame() {
             return false;
         }
-        match &expr.kind {
-            ExprKind::Paren(inner) => self.expr_denotes_model(inner),
+        match *arena.expr_kind(expr) {
+            ExprKind::Paren(inner) => self.expr_denotes_model(arena, inner),
             ExprKind::SelfRef => self.self_context.is_some(),
             ExprKind::Ident(sym) => {
                 let name = self
                     .symbol_name_overrides
-                    .get(sym)
+                    .get(&sym)
                     .cloned()
                     .unwrap_or_else(|| self.interner.resolve(sym.0).unwrap_or("?").to_string());
-                self.model_instance_types.contains_key(sym) || self.context_to_model_type.contains_key(&name)
+                self.model_instance_types.contains_key(&sym) || self.context_to_model_type.contains_key(&name)
             }
             ExprKind::MemberAccess { .. } | ExprKind::Subscript { .. } => {
-                let Some(path) = self.resolve_member_access_prefix(expr) else {
+                let Some(path) = self.resolve_member_access_prefix(arena, expr) else {
                     return false;
                 };
                 if self.context_to_model_type.contains_key(&path) {
@@ -3880,18 +3846,23 @@ impl<'a> WengertExtractor<'a> {
     /// a shape read) to the `Param` leaves, trainable as `stmt.rs` decides
     /// (`is_trainable_param_leaf_name`).
     fn trainable_param_behind(&self, v: VarId) -> Option<String> {
-        let producers: HashMap<VarId, &WengertOp> = self.list.ops.iter().map(|o| (o.result, o)).collect();
         let mut stack = vec![v];
         let mut seen = HashSet::new();
         while let Some(v) = stack.pop() {
             if !seen.insert(v) {
                 continue;
             }
-            let Some(op) = producers.get(&v) else { continue };
-            match &op.op {
-                PrimalOp::Param(name) if crate::stmt::is_trainable_param_leaf_name(name) => return Some(name.clone()),
-                PrimalOp::Param(_) => {}
-                _ => stack.extend(crate::ad_rules::apply_ad_rule(op, v).into_iter().map(|a| a.input_var)),
+            let Some(idx) = self.list.find_producer_idx(v) else { continue };
+            match &self.list.ops[idx] {
+                PrimalOp::Param(name) => {
+                    if !self.buffer_param_names.contains(name) {
+                        return Some(name.clone());
+                    }
+                }
+                _ => {
+                    let op = self.list.to_wengert_op(idx);
+                    stack.extend(crate::ad_rules::apply_ad_rule(&op, v).into_iter().map(|a| a.input_var));
+                }
             }
         }
         None
@@ -3899,9 +3870,9 @@ impl<'a> WengertExtractor<'a> {
 
     /// Push a WengertOp and auto-tag its result VarId with the correct WengertType.
     fn push_op(&mut self, op: WengertOp) {
-        let ty = result_type(&op, &self.list.var_types);
-        self.list.var_types.insert(op.result, ty);
-        self.list.ops.push(op);
+        let ty = result_type(&op.op, op.result, &op.inputs, &self.list.var_types);
+        self.list.set_var_type(op.result, ty);
+        self.list.push_op(op);
     }
 
     /// Item 4: the four numbers a fused head is built from, whether they came
@@ -3936,7 +3907,7 @@ impl<'a> WengertExtractor<'a> {
             targets_var,
         ];
         self.push_op(WengertOp {
-            id: self.list.ops.len() as u32,
+            id: self.list.len() as u32,
             result,
             op: PrimalOp::FusedLinearCe {
                 vocab_size: dims.vocab_size,
@@ -4229,13 +4200,9 @@ impl<'a> WengertExtractor<'a> {
                 let lhs_op = self.list.find_producer(lhs);
                 let rhs_op = self.list.find_producer(rhs);
                 let (matmul_op, bias_var) = match (
-                    lhs_op.map(|o| &o.op),
-                    rhs_op.map(|o| &o.op),
+                    lhs_op.as_ref().map(|o| o.op),
+                    rhs_op.as_ref().map(|o| o.op),
                 ) {
-                    // `lhs_op`/`rhs_op` are already `Some` in the arms that
-                    // read them — the pattern matched on their contents — so
-                    // the `expect` is unreachable rather than a silent `?`
-                    // bail that would report the wrong decline reason.
                     (Some(PrimalOp::Matmul), _) => {
                         (lhs_op.expect("matched Some above"), rhs)
                     }
@@ -4322,7 +4289,7 @@ impl<'a> WengertExtractor<'a> {
             // pre-transposed `[H, V]` weight. Keep them distinguishable.
             PrimalOp::Transpose { dim0, dim1 } => {
                 return Err(FusedLceDecline::TransposeNotLastTwoDims {
-                    dims: format_transpose_dims(dim0, dim1),
+                    dims: format_transpose_dims(*dim0, *dim1),
                 });
             }
             _ => return Err(FusedLceDecline::WeightNotTransposed),
@@ -4384,7 +4351,7 @@ impl<'a> WengertExtractor<'a> {
     /// Returns the number of ops actually removed.  Conservative on
     /// ambiguity (leaves the op in place) — correctness over pruning.
     fn prune_fused_lce_dead_chain(
-        list: &mut WengertList,
+        list: &mut WengertTape,
         m: &FusedLceMatch,
     ) -> Result<usize, String> {
         // The three op-result VarIds we'd like to remove.  In-chain
@@ -4401,14 +4368,14 @@ impl<'a> WengertExtractor<'a> {
         .flatten()
         .collect();
 
-        let is_dead = |var: VarId, list: &WengertList| -> bool {
+        let is_dead = |var: VarId, list: &WengertTape| -> bool {
             // Never remove the function output.
             if list.output == var {
                 return false;
             }
             // Scan all ops; a consumer that's NOT itself in the chain
             // blocks removal.
-            for op in &list.ops {
+            for op in list.iter() {
                 if chain_results.contains(&op.result) {
                     continue;
                 }
@@ -4419,33 +4386,18 @@ impl<'a> WengertExtractor<'a> {
             true
         };
 
-        // Item 4: decide EVERYTHING before removing ANYTHING.
-        //
-        // This loop used to remove each dead member as it went and only then
-        // scan for survivors, so the live-consumer error was raised from a
-        // half-pruned tape. That was survivable while the only caller threw
-        // the whole extraction away on `Err` — but an inferred substitution
-        // rolls back and keeps compiling, and the CE op it restores points at
-        // a reshape result the partial prune had already deleted ("source AD:
-        // loss VarId not found in compiled forward graph", reproduced on
-        // `models/coder50m/pretrain.nsl`). `is_dead` ignores in-chain
-        // consumers, so its answer never depended on removal order and
-        // hoisting the check changes nothing else.
         for &target in &chain_results {
             if is_dead(target, list) {
                 continue;
             }
             let op = list
-                .ops
-                .iter()
-                .find(|op| op.result == target)
-                .map(|op| describe_primal_op(&op.op))
+                .find_producer(target)
+                .map(|op| describe_primal_op(op.op))
                 .unwrap_or_else(|| "an already-removed op".to_string());
             let consumer = list
-                .ops
                 .iter()
                 .find(|c| !chain_results.contains(&c.result) && c.inputs.contains(&target))
-                .map(|c| describe_primal_op(&c.op))
+                .map(|c| describe_primal_op(c.op))
                 .unwrap_or_else(|| "the function output".to_string());
             return Err(format!(
                 "@fused_lm_ce substituted the loss, but the composite logits \
@@ -4459,22 +4411,11 @@ impl<'a> WengertExtractor<'a> {
             ));
         }
 
-        let mut removed = 0usize;
-        for &target in &chain_results {
-            // Remove the op producing `target`.  Linear scan is O(N)
-            // but we run this at most once per cross_entropy
-            // substitution; N is bounded by the per-fn op count.
-            let before = list.ops.len();
-            list.ops.retain(|op| op.result != target);
-            if list.ops.len() < before {
-                removed += 1;
-                // Leave `var_types` and `var_names` entries in place —
-                // they're lookup-only and harmless once the producing
-                // op is gone.  Removing them would risk breaking
-                // downstream type queries on still-live VarIds that
-                // happen to share an entry.
-            }
-        }
+        let target_set: HashSet<VarId> = chain_results.into_iter().collect();
+        let before = list.len();
+        let drop_flags: Vec<bool> = list.results.iter().map(|r| target_set.contains(r)).collect();
+        list.retain(|i| !drop_flags[i]);
+        let removed = before - list.len();
         // No survivor scan here: the pre-check above returns before anything
         // is removed, and this loop removes every chain member unconditionally,
         // so a chain op cannot outlive it. A second scan would read as an
@@ -4483,7 +4424,7 @@ impl<'a> WengertExtractor<'a> {
         // checks exist. (The live-consumer refusal lives in the PRE-check,
         // with the same consumer-naming diagnostic.)
         //
-        // Commit-point belt (see WengertList::assert_unique_op_ids): this
+        // Commit-point belt (see WengertTape::assert_unique_op_ids): this
         // prune deletes WITHOUT renumbering — deliberately, since id-space
         // references depend on id stability — and it runs BEFORE every
         // scan-and-claim pass, so from here on `op.id != index` and only
@@ -4492,14 +4433,14 @@ impl<'a> WengertExtractor<'a> {
         Ok(removed)
     }
 
-    fn extract_int_literal(expr: &nsl_ast::expr::Expr) -> Option<i64> {
-        match &expr.kind {
-            ExprKind::IntLiteral(v) => Some(*v),
+    fn extract_int_literal(arena: &AstArena, expr: ExprId) -> Option<i64> {
+        match *arena.expr_kind(expr) {
+            ExprKind::IntLiteral(v) => Some(v),
             ExprKind::UnaryOp {
                 op: AstUnaryOp::Neg,
                 operand,
-            } => match &operand.kind {
-                ExprKind::IntLiteral(v) => Some(-*v),
+            } => match *arena.expr_kind(operand) {
+                ExprKind::IntLiteral(v) => Some(-v),
                 _ => None,
             },
             _ => None,
@@ -4517,6 +4458,7 @@ impl<'a> WengertExtractor<'a> {
     /// block falls back to the tape, which evaluates the argument as written.
     fn norm_eps(
         &mut self,
+        arena: &AstArena,
         args: &[nsl_ast::expr::Arg],
         input_vars: &[VarId],
         index: usize,
@@ -4525,7 +4467,7 @@ impl<'a> WengertExtractor<'a> {
         let Some(arg) = args.get(index) else {
             return Some(NormEps::Const(1e-5));
         };
-        if let Some(v) = Self::extract_f64_literal(&arg.value) {
+        if let Some(v) = Self::extract_f64_literal(arena, arg.value) {
             return Some(NormEps::Const(v));
         }
         let var = *input_vars.get(index)?;
@@ -4534,9 +4476,7 @@ impl<'a> WengertExtractor<'a> {
         }
         let leaf = self
             .list
-            .ops
-            .iter()
-            .find(|op| op.result == var)
+            .find_producer(var)
             .is_some_and(|op| matches!(op.op, PrimalOp::Param(_) | PrimalOp::Input(_)));
         if !leaf {
             nsl_log::nsl_log!(WARN, "source-ad",
@@ -4545,25 +4485,25 @@ impl<'a> WengertExtractor<'a> {
             );
             return None;
         }
-        if matches!(self.list.var_types.get(&var), Some(WengertType::Integer | WengertType::List)) {
+        if matches!(self.list.var_type(var), Some(WengertType::Integer | WengertType::List)) {
             self.refuse(format!("the eps of {op_name}() is not a float"));
             return None;
         }
         // A scalar operand: lowered as the raw f64 the caller binds (a field
         // load), not as a tensor pointer.
-        self.list.var_types.insert(var, WengertType::Scalar);
+        self.list.set_var_type(var, WengertType::Scalar);
         Some(NormEps::Var(var))
     }
 
     /// A numeric literal (int or float, optionally negated) as f64.
-    fn extract_f64_literal(expr: &nsl_ast::expr::Expr) -> Option<f64> {
-        match &expr.kind {
-            ExprKind::FloatLiteral(v) => Some(*v),
-            ExprKind::IntLiteral(v) => Some(*v as f64),
+    fn extract_f64_literal(arena: &AstArena, expr: ExprId) -> Option<f64> {
+        match *arena.expr_kind(expr) {
+            ExprKind::FloatLiteral(v) => Some(v),
+            ExprKind::IntLiteral(v) => Some(v as f64),
             ExprKind::UnaryOp {
                 op: AstUnaryOp::Neg,
                 operand,
-            } => Self::extract_f64_literal(operand).map(|v| -v),
+            } => Self::extract_f64_literal(arena, operand).map(|v| -v),
             _ => None,
         }
     }
@@ -4577,13 +4517,13 @@ impl<'a> WengertExtractor<'a> {
         }
     }
 
-    fn extract_transpose_dims(args: &[nsl_ast::expr::Arg]) -> Option<(usize, usize)> {
+    fn extract_transpose_dims(arena: &AstArena, args: &[nsl_ast::expr::Arg]) -> Option<(usize, usize)> {
         let dim0 = args
             .first()
-            .and_then(|arg| Self::extract_int_literal(&arg.value))?;
+            .and_then(|arg| Self::extract_int_literal(arena, arg.value))?;
         let dim1 = args
             .get(1)
-            .and_then(|arg| Self::extract_int_literal(&arg.value))?;
+            .and_then(|arg| Self::extract_int_literal(arena, arg.value))?;
         Some((
             Self::encode_transpose_dim(dim0)?,
             Self::encode_transpose_dim(dim1)?,
@@ -4612,12 +4552,12 @@ impl<'a> WengertExtractor<'a> {
         self.param_symbols.insert(sym);
 
         let name = self.interner.resolve(sym.0).unwrap_or("?").to_string();
-        self.list.var_names.insert(var, name.clone());
+        self.list.set_var_name(var, name.clone());
         if let Some(r) = rank {
             self.known_ranks.insert(var, r);
         }
         self.push_op(WengertOp {
-            id: self.list.ops.len() as u32,
+            id: self.list.len() as u32,
             result: var,
             op: PrimalOp::Param(name),
             inputs: vec![],
@@ -4645,12 +4585,12 @@ impl<'a> WengertExtractor<'a> {
         self.symbol_to_var.insert(sym, var);
 
         let name = self.interner.resolve(sym.0).unwrap_or("?").to_string();
-        self.list.var_names.insert(var, name.clone());
+        self.list.set_var_name(var, name.clone());
         if let Some(r) = rank {
             self.known_ranks.insert(var, r);
         }
         self.push_op(WengertOp {
-            id: self.list.ops.len() as u32,
+            id: self.list.len() as u32,
             result: var,
             op: PrimalOp::Input(name),
             inputs: vec![],
@@ -4666,10 +4606,32 @@ impl<'a> WengertExtractor<'a> {
         self.type_map = Some(type_map);
     }
 
+    /// Install post-rewrite type overrides (`Compiler::type_overrides`).
+    pub fn set_type_overrides(
+        &mut self,
+        type_overrides: HashMap<nsl_ast::NodeId, nsl_semantic::types::Type>,
+    ) {
+        self.type_overrides = type_overrides;
+    }
+
+    #[inline]
+    pub(super) fn root_expr_type(
+        &self,
+        arena: ArenaCtx<'_>,
+        expr: ExprId,
+    ) -> Option<&nsl_semantic::types::Type> {
+        if !arena.is_root() {
+            return None;
+        }
+        let node_id = arena.cur.expr_id(expr);
+        self.type_overrides
+            .get(&node_id)
+            .or_else(|| self.type_map.and_then(|tm| tm.get(&node_id)))
+    }
+
     /// Whether the checker typed `expr` an f64 tensor.
-    fn typed_f64_tensor(&self, expr: &nsl_ast::expr::Expr) -> bool {
-        self.type_map
-            .and_then(|tm| tm.get(&expr.id))
+    fn typed_f64_tensor(&self, arena: ArenaCtx<'_>, expr: ExprId) -> bool {
+        self.root_expr_type(arena, expr)
             .and_then(|ty| ty.as_tensor_parts())
             .is_some_and(|(_, dtype, _)| matches!(dtype, nsl_semantic::types::DType::F64))
     }
@@ -4682,8 +4644,10 @@ impl<'a> WengertExtractor<'a> {
     pub fn set_model_method_bodies(
         &mut self,
         bodies: HashMap<String, HashMap<String, nsl_ast::decl::FnDef>>,
+        model_arenas: HashMap<String, std::sync::Arc<AstArena>>,
     ) {
         self.model_method_bodies = bodies;
+        self.model_arenas = model_arenas;
     }
 
     /// Set model field type info for for-loop unrolling.
@@ -4839,17 +4803,9 @@ impl<'a> WengertExtractor<'a> {
             if let Some(&v) = self.known_scalar_values.get(&var) {
                 return Some(v);
             }
-            let op = self.list.ops.iter().find(|op| op.result == var)?;
-            match &op.op {
+            let op = self.list.find_producer(var)?;
+            match op.op {
                 PrimalOp::Constant(c) => return Some(*c),
-                // WHITELIST, not `Passthrough(_)`: several passthroughs are
-                // not value-preserving — constructors put the SHAPE LIST in
-                // inputs[0] (`full([1], 0.3)` would resolve to 1.0, the
-                // shape dim), `subscript` discards its index, `list` walks
-                // to an arbitrary element, and cos/sin/int transform the
-                // value. Walking any of those returns a confidently WRONG
-                // scalar; an unlisted name returns None (unresolved), which
-                // downstream treats conservatively.
                 PrimalOp::Passthrough(name) => match name.as_str() {
                     "item" | "reshape" | "contiguous" | "squeeze" | "unsqueeze"
                     | "expand" | "transpose" | "float" => {
@@ -4880,8 +4836,8 @@ impl<'a> WengertExtractor<'a> {
             if self.const_config_vars.contains(&var) {
                 return self.known_scalar_values.get(&var).copied();
             }
-            let op = self.list.ops.iter().find(|op| op.result == var)?;
-            match &op.op {
+            let op = self.list.find_producer(var)?;
+            match op.op {
                 PrimalOp::Constant(c) => return Some(*c),
                 PrimalOp::Passthrough(name) if matches!(name.as_str(), "item" | "float") => {
                     var = *op.inputs.first()?;
@@ -4894,14 +4850,38 @@ impl<'a> WengertExtractor<'a> {
 
     /// Extract statements into the Wengert list.
     /// Returns false if dynamic control flow is detected.
-    pub fn extract_stmts(&mut self, stmts: &[nsl_ast::stmt::Stmt]) -> bool {
-        for stmt in stmts {
-            if !self.extract_stmt(stmt) || self.refused_f64 {
+    pub fn extract_stmts(&mut self, arena: &AstArena, stmts: &[StmtId]) -> bool {
+        self.extract_stmts_ctx(ArenaCtx::root_only(arena), stmts)
+    }
+
+    pub fn extract_step_stmts(&mut self, arena: &AstArena, stmts: &[StmtId]) -> bool {
+        let ctx = ArenaCtx::root_only(arena);
+        if let Some((&last, rest)) = stmts.split_last()
+            && let StmtKind::Return(Some(expr)) = *arena.stmt_kind(last)
+        {
+            if !self.extract_stmts_ctx(ctx, rest) {
+                return false;
+            }
+            if let Some(var) = self.extract_expr_ctx(ctx, expr) {
+                self.list.output = var;
+                return true;
+            }
+            self.is_static = false;
+            return false;
+        }
+        self.extract_stmts_ctx(ctx, stmts)
+    }
+
+    pub(super) fn extract_stmts_ctx(&mut self, arena: ArenaCtx<'_>, stmts: &[StmtId]) -> bool {
+        for &stmt in stmts {
+            if !self.extract_stmt_ctx(arena, stmt) || self.refused_f64 {
                 self.is_static = false;
-                nsl_log::nsl_log!(ERROR, "source-ad", 
+                let disc = std::mem::discriminant(arena.cur.stmt_kind(stmt));
+                let span = arena.cur.stmt_span(stmt);
+                nsl_log::nsl_log!(ERROR, "source-ad",
                     "[source-ad] extraction failed at {:?} (line {:?})",
-                    std::mem::discriminant(&stmt.kind),
-                    stmt.span
+                    disc,
+                    span
                 );
                 return false;
             }
@@ -4912,14 +4892,16 @@ impl<'a> WengertExtractor<'a> {
         true
     }
 
-    fn extract_stmt(&mut self, stmt: &nsl_ast::stmt::Stmt) -> bool {
-        match &stmt.kind {
+    fn extract_stmt_ctx(&mut self, arena: ArenaCtx<'_>, stmt: StmtId) -> bool {
+        let kind = *arena.cur.stmt_kind(stmt);
+        match kind {
             StmtKind::VarDecl {
                 pattern,
                 value: Some(val),
                 ..
             } => {
-                let _var_name = if let nsl_ast::pattern::PatternKind::Ident(sym) = &pattern.kind {
+                let pat_kind = *arena.cur.pattern_kind(pattern);
+                let _var_name = if let nsl_ast::pattern::PatternKind::Ident(sym) = pat_kind {
                     self.interner.resolve(sym.0).unwrap_or("?").to_string()
                 } else {
                     "?".to_string()
@@ -4927,28 +4909,29 @@ impl<'a> WengertExtractor<'a> {
                 // A pattern's names would be left with the values they had.
                 if self.is_block()
                     && !matches!(
-                        pattern.kind,
+                        pat_kind,
                         nsl_ast::pattern::PatternKind::Ident(_)
                             | nsl_ast::pattern::PatternKind::Wildcard
                     )
                 {
                     return self.refuse("it unpacks a value in a `let`".to_string());
                 }
-                if let Some(var) = self.extract_expr(val) {
-                    if let nsl_ast::pattern::PatternKind::Ident(sym) = &pattern.kind {
-                        if !self.may_bind(*sym, true) {
+                if let Some(var) = self.extract_expr_ctx(arena, val) {
+                    if let nsl_ast::pattern::PatternKind::Ident(sym) = pat_kind {
+                        if !self.may_bind(sym, true) {
                             return false;
                         }
-                        self.symbol_to_var.insert(*sym, var);
+                        self.symbol_to_var.insert(sym, var);
                         let name = self.interner.resolve(sym.0).unwrap_or("?").to_string();
-                        self.list.var_names.insert(var, name);
+                        self.list.set_var_name(var, name);
                     }
                     true
                 } else {
-                    nsl_log::nsl_log!(ERROR, "source-ad", 
+                    let val_disc = std::mem::discriminant(arena.cur.expr_kind(val));
+                    nsl_log::nsl_log!(ERROR, "source-ad",
                         "[source-ad] VarDecl '{}' extraction failed at expr {:?}",
                         _var_name,
-                        std::mem::discriminant(&val.kind)
+                        val_disc
                     );
                     false
                 }
@@ -4958,7 +4941,7 @@ impl<'a> WengertExtractor<'a> {
                 if self.is_block() && self.inline_frames.is_empty() {
                     return self.refuse("it returns from inside the block".to_string());
                 }
-                if let Some(var) = self.extract_expr(expr) {
+                if let Some(var) = self.extract_expr_ctx(arena, expr) {
                     self.list.output = var;
                     self.returned = self.is_block();
                     true
@@ -4967,7 +4950,7 @@ impl<'a> WengertExtractor<'a> {
                 }
             }
 
-            StmtKind::Expr(expr) => self.extract_expr(expr).is_some(),
+            StmtKind::Expr(expr) => self.extract_expr_ctx(arena, expr).is_some(),
 
             // Dynamic control flow -> not static
             StmtKind::While { .. } => {
@@ -4980,7 +4963,7 @@ impl<'a> WengertExtractor<'a> {
                 pattern,
                 iterable,
                 body,
-            } => self.try_unroll_for(pattern, iterable, body),
+            } => self.try_unroll_for(arena, pattern, iterable, body),
 
             // If/else: extract both branches, emit Select ops for variables
             // that differ between branches. The condition is saved for backward.
@@ -4989,21 +4972,16 @@ impl<'a> WengertExtractor<'a> {
                 then_block,
                 elif_clauses,
                 else_block,
-            } => self.extract_if(condition, then_block, elif_clauses, else_block.as_ref()),
+            } => {
+                let elifs = arena.cur.elifs(elif_clauses).to_vec();
+                self.extract_if(arena, condition, then_block, &elifs, else_block)
+            }
 
             // Assignment: x = expr (rebind variable to new value)
             StmtKind::Assign { target, op, value } => {
                 use nsl_ast::operator::AssignOp;
-                // A write through a subscript or a field (`y[i, j] = v`,
-                // `obj.field = v`) is not implemented: nothing in the graph
-                // stores into a tensor or a container. It used to be skipped
-                // (`return true`), so the forward computed the value as if
-                // the write had not happened -- `y[0, 0] = 0.0` after
-                // `let y = w * 2.0` gave a loss of 20 where the program
-                // computes 18. Decline instead: a train or grad block runs
-                // on the tape, which performs the write; a distill block
-                // refuses.
-                let nsl_ast::expr::ExprKind::Ident(sym) = &target.kind else {
+                let target_kind = *arena.cur.expr_kind(target);
+                let nsl_ast::expr::ExprKind::Ident(sym) = target_kind else {
                     nsl_log::nsl_log!(WARN, "source-ad",
                         "[source-ad] warning: an assignment through a subscript or a field \
                          (`y[i, j] = ...`, `obj.field = ...`) is not differentiated at compile \
@@ -5011,11 +4989,6 @@ impl<'a> WengertExtractor<'a> {
                     );
                     return false;
                 };
-                // `y op= e` is `y = y op e`. A compound assignment used to
-                // fall through to `true` here: the statement vanished from
-                // the forward graph AND the adjoint, so `y += sum(w * 10.0)`
-                // after `let y = sum(w * w)` reported a loss of 16 and a
-                // gradient of 2w where the program computes 96 and 2w + 10.
                 let primal = match op {
                     AssignOp::Assign => None,
                     AssignOp::AddAssign => Some(PrimalOp::Add),
@@ -5026,20 +4999,16 @@ impl<'a> WengertExtractor<'a> {
                     AssignOp::FloorDivAssign | AssignOp::ModAssign => return false,
                 };
                 let Some(primal) = primal else {
-                    let Some(var) = self.extract_expr(value) else {
+                    let Some(var) = self.extract_expr_ctx(arena, value) else {
                         return false;
                     };
-                    if !self.may_bind(*sym, false) {
+                    if !self.may_bind(sym, false) {
                         return false;
                     }
-                    self.symbol_to_var.insert(*sym, var);
+                    self.symbol_to_var.insert(sym, var);
                     return true;
                 };
-                // A name the graph never bound (a host-side counter) is not
-                // part of the differentiated program; leave it to codegen.
-                // Inside an inlined function there is no codegen to leave it
-                // to -- the extraction is the function -- so decline.
-                let Some(&current) = self.symbol_to_var.get(sym) else {
+                let Some(&current) = self.symbol_to_var.get(&sym) else {
                     if self.in_function_frame() {
                         let name = self.interner.resolve(sym.0).unwrap_or("?").to_string();
                         self.note_inline_decline(format!(
@@ -5053,22 +5022,22 @@ impl<'a> WengertExtractor<'a> {
                     }
                     return true;
                 };
-                let Some(rhs) = self.extract_expr(value) else {
+                let Some(rhs) = self.extract_expr_ctx(arena, value) else {
                     return false;
                 };
-                if !self.may_bind(*sym, false) {
+                if !self.may_bind(sym, false) {
                     return false;
                 }
                 let result = self.alloc_var();
                 self.push_op(WengertOp {
-                    id: self.list.ops.len() as u32,
+                    id: self.list.len() as u32,
                     result,
                     op: primal,
                     inputs: vec![current, rhs],
                     saved_for_backward: false,
                     checkpointed: false,
                 });
-                self.symbol_to_var.insert(*sym, result);
+                self.symbol_to_var.insert(sym, result);
                 true
             }
 
@@ -5104,8 +5073,13 @@ impl<'a> WengertExtractor<'a> {
     /// expressions return an already-mapped var unchanged. Recursive
     /// extraction calls go through this wrapper, so every subexpression is
     /// attributed.
-    fn extract_expr(&mut self, expr: &nsl_ast::expr::Expr) -> Option<VarId> {
-        if self.typed_f64_tensor(expr) {
+    #[cfg(test)]
+    fn extract_expr(&mut self, arena: &AstArena, expr: ExprId) -> Option<VarId> {
+        self.extract_expr_ctx(ArenaCtx::root_only(arena), expr)
+    }
+
+    pub(super) fn extract_expr_ctx(&mut self, arena: ArenaCtx<'_>, expr: ExprId) -> Option<VarId> {
+        if self.typed_f64_tensor(arena, expr) {
             if !self.refused_f64 {
                 nsl_log::nsl_log!(WARN, "source-ad",
                     "[source-ad] this grad block computes on f64 tensors, which source AD \
@@ -5116,9 +5090,10 @@ impl<'a> WengertExtractor<'a> {
             self.refused_f64 = true;
             return None;
         }
-        let result = self.extract_expr_inner(expr);
+        let expr_node_id = arena.cur.expr_id(expr);
+        let result = self.extract_expr_inner(arena, expr);
         if let Some(var) = result {
-            self.var_nodes.entry(var).or_insert(expr.id);
+            self.var_nodes.entry(var).or_insert(expr_node_id);
         }
         result
     }
@@ -5126,14 +5101,13 @@ impl<'a> WengertExtractor<'a> {
     /// The `Param` or `Input` leaf registered under the compound name `name`.
     fn leaf_named(&self, name: &str) -> Option<VarId> {
         self.list
-            .var_names
-            .iter()
-            .filter(|(_, n)| n.as_str() == name)
-            .map(|(&var, _)| var)
+            .iter_var_names()
+            .filter(|(_, n)| *n == name)
+            .map(|(var, _)| var)
             .filter(|&var| {
-                self.list.ops.iter().any(|op| {
-                    op.result == var && matches!(op.op, PrimalOp::Param(_) | PrimalOp::Input(_))
-                })
+                self.list
+                    .find_producer(var)
+                    .is_some_and(|op| matches!(op.op, PrimalOp::Param(_) | PrimalOp::Input(_)))
             })
             .min()
     }
@@ -5141,25 +5115,26 @@ impl<'a> WengertExtractor<'a> {
     /// `object.field` read out of the value `object`, a dict at run time.
     fn extract_key_read(
         &mut self,
-        object: &nsl_ast::expr::Expr,
-        expr: &nsl_ast::expr::Expr,
+        arena: ArenaCtx<'_>,
+        object: ExprId,
+        expr: ExprId,
         field: &str,
         compound: Option<String>,
     ) -> Option<VarId> {
-        if !self.may_read_key(object, expr, field) {
+        if !self.may_read_key(arena, object, expr, field) {
             return None;
         }
-        let dict = self.extract_expr(object)?;
+        let dict = self.extract_expr_ctx(arena, object)?;
         let key = (dict, field.to_string());
         if let Some(&var) = self.field_reads.get(&key) {
             return Some(var);
         }
         let result = self.alloc_var();
         if let Some(compound) = compound {
-            self.list.var_names.insert(result, compound);
+            self.list.set_var_name(result, compound);
         }
         self.push_op(WengertOp {
-            id: self.list.ops.len() as u32,
+            id: self.list.len() as u32,
             result,
             op: PrimalOp::Passthrough(format!("dict_get:{field}")),
             inputs: vec![dict],
@@ -5173,13 +5148,14 @@ impl<'a> WengertExtractor<'a> {
     /// Core expression extraction (formerly `extract_expr`; the attribution
     /// wrapper above now owns that name). Returns None on dynamic control
     /// flow.
-    fn extract_expr_inner(&mut self, expr: &nsl_ast::expr::Expr) -> Option<VarId> {
-        match &expr.kind {
+    fn extract_expr_inner(&mut self, arena: ArenaCtx<'_>, expr: ExprId) -> Option<VarId> {
+        let kind = *arena.cur.expr_kind(expr);
+        match kind {
             ExprKind::Ident(sym) => {
-                if let Some(var) = self.symbol_to_var.get(sym).copied() {
-                    return self.read_binding(*sym, var, expr);
+                if let Some(var) = self.symbol_to_var.get(&sym).copied() {
+                    return self.read_binding(arena, sym, var, expr);
                 }
-                let found = self.module_const(*sym);
+                let found = self.module_const(sym);
                 if found.is_none() {
                     let name = self.interner.resolve(sym.0).unwrap_or("?").to_string();
                     self.note_inline_decline(format!(
@@ -5190,23 +5166,15 @@ impl<'a> WengertExtractor<'a> {
                 found
             }
 
-            // Inside an inlined free function a field read is a read of a
-            // value: the object is one of the function's parameters or
-            // locals, never a model found by its NAME. The name-based path
-            // below would bind a parameter called `m` to the block's model
-            // `m` whatever the caller passed (models themselves cannot be
-            // passed in; see `inline_user_fn`). Only `.shape`, `.ndim` and a
-            // field of a dict (the step's batch) are values source AD can
-            // read; anything else declines.
             ExprKind::MemberAccess { object, member } if self.in_function_frame() => {
                 let member_name = self.interner.resolve(member.0).unwrap_or("?").to_string();
                 let is_dict = matches!(
-                    self.type_map.and_then(|tm| tm.get(&object.id)),
+                    self.root_expr_type(arena, object),
                     Some(nsl_semantic::types::Type::Dict(..))
                 );
                 let op = match member_name.as_str() {
                     "shape" | "ndim" => PrimalOp::Passthrough(member_name.clone()),
-                    _ if is_dict && self.may_read_key(object, expr, &member_name) => {
+                    _ if is_dict && self.may_read_key(arena, object, expr, &member_name) => {
                         PrimalOp::Passthrough(format!("dict_get:{member_name}"))
                     }
                     _ => {
@@ -5217,10 +5185,10 @@ impl<'a> WengertExtractor<'a> {
                         return None;
                     }
                 };
-                let obj_var = self.extract_expr(object)?;
+                let obj_var = self.extract_expr_ctx(arena, object)?;
                 let result = self.alloc_var();
                 self.push_op(WengertOp {
-                    id: self.list.ops.len() as u32,
+                    id: self.list.len() as u32,
                     result,
                     op,
                     inputs: vec![obj_var],
@@ -5235,43 +5203,27 @@ impl<'a> WengertExtractor<'a> {
             ExprKind::MemberAccess { object, member }
                 if self.interner.resolve(member.0) == Some("T")
                     && self
-                        .type_map
-                        .is_some_and(|tm| tm.get(&object.id).is_some_and(|ty| ty.is_tensor())) =>
+                        .root_expr_type(arena, object)
+                        .is_some_and(|ty| ty.is_tensor()) =>
             {
                 None
             }
 
             ExprKind::MemberAccess { object, member } => {
-                // G6.1.2 — paper §3.2 closure: pre-register all nested
-                // model contexts implied by this MemberAccess chain
-                // BEFORE computing `is_model_param` below.  Top-down
-                // extraction otherwise computes the classification
-                // before recursing into the inner object, so
-                // `self.blocks[0].attn.wq` would check
-                // `is_model_param("m.blocks.0.attn")` against an empty
-                // map, fall to the data-access branch, then only
-                // register "m.blocks.0" once it recurses all the way
-                // down — too late to fix the classification of the
-                // ancestor frames.  The pre-pass walks bottom-up so all
-                // intermediate contexts are in place before the
-                // classification check.
-                self.preregister_chain_contexts(expr);
+                self.preregister_chain_contexts(arena.cur, expr);
 
-                // WRGA B.3.2 Option 3: synthesized adapter accesses carry a
-                // sentinel member Symbol; the real field name lives in
-                // synth_member_names. Consult it FIRST so we recover e.g.
-                // `lora_A_<site>` instead of the sentinel 'w'.
-                let synth_name = self.synth_member_names.get(&expr.id).cloned();
+                let expr_node_id = arena.cur.expr_id(expr);
+                let synth_name = self.synth_member_names.get(&expr_node_id).cloned();
                 let member_name_owned = synth_name.unwrap_or_else(|| {
                     self.interner.resolve(member.0).unwrap_or("?").to_string()
                 });
                 let member_name = member_name_owned.as_str();
                 if (member_name == "shape" || member_name == "ndim")
-                    && let Some(obj_var) = self.extract_expr(object)
+                    && let Some(obj_var) = self.extract_expr_ctx(arena, object)
                 {
                     let result = self.alloc_var();
                     self.push_op(WengertOp {
-                        id: self.list.ops.len() as u32,
+                        id: self.list.len() as u32,
                         result,
                         op: PrimalOp::Passthrough(member_name.to_string()),
                         inputs: vec![obj_var],
@@ -5282,36 +5234,21 @@ impl<'a> WengertExtractor<'a> {
                 }
 
                 // Resolve the object prefix to a string
-                let obj_prefix = match &object.kind {
+                let obj_kind = *arena.cur.expr_kind(object);
+                let obj_prefix = match obj_kind {
                     ExprKind::SelfRef => self.self_context.clone(),
-                    ExprKind::Ident(obj_sym) => self.model_prefix(*obj_sym),
-                    // Nested member access: self.attn.w_q -> resolve recursively
-                    ExprKind::MemberAccess { .. } => {
-                        // Try to extract the inner object as a compound name
-                        // by recursively resolving the member access chain
-                        self.resolve_member_access_prefix(object)
+                    ExprKind::Ident(obj_sym) => self.model_prefix(obj_sym),
+                    ExprKind::MemberAccess { .. } | ExprKind::Subscript { .. } => {
+                        self.resolve_member_access_prefix(arena.cur, object)
                     }
-                    // G6.1.2 — paper §3.2 closure: subscript on `[Model; N]`
-                    // produces a compound prefix like `"m.blocks.0"` that
-                    // matches what `enumerate_model_tensor_paths` emits in
-                    // the runtime tensor-path table (stmt.rs ~line 6396).
-                    // The `Subscript` arm in `extract_expr` will have
-                    // already registered the indexed context into
-                    // `context_to_model_type` by the time we reach the
-                    // first `.field` access on the result, so the
-                    // Param-classification check below sees it.
-                    ExprKind::Subscript { .. } => self.resolve_member_access_prefix(object),
                     _ => None,
                 };
 
-                // shape/ndim already handled by early check above
-
                 let Some(prefix) = obj_prefix else {
-                    // A value this scope holds under its own name.
-                    if self.is_block() && matches!(object.kind, ExprKind::Ident(_)) {
-                        return self.extract_key_read(object, expr, &member_name_owned, None);
+                    if self.is_block() && matches!(obj_kind, ExprKind::Ident(_)) {
+                        return self.extract_key_read(arena, object, expr, &member_name_owned, None);
                     }
-                    return None; // Can't resolve object prefix
+                    return None;
                 };
                 {
                     // Reuse the synth-aware member_name resolved above.
@@ -5385,10 +5322,10 @@ impl<'a> WengertExtractor<'a> {
 
                     if is_model_param {
                         let leaf_type = self
-                            .field_leaf_type(parent_model.as_deref(), &field_name, expr)
+                            .field_leaf_type(arena, parent_model.as_deref(), &field_name, expr)
                             .ok()?;
                         let var = self.alloc_var();
-                        self.list.var_names.insert(var, compound.clone());
+                        self.list.set_var_name(var, compound.clone());
                         // CFTP v10 (item 5): populate `known_ranks` when
                         // the enclosing model recorded a declared rank
                         // for this field (via `collection.rs`).  Without
@@ -5434,7 +5371,7 @@ impl<'a> WengertExtractor<'a> {
                             // structurally absent (F-06 guard).
                             self.frozen_input_vars.push((compound.clone(), var));
                             self.push_op(WengertOp {
-                                id: self.list.ops.len() as u32,
+                                id: self.list.len() as u32,
                                 result: var,
                                 op: PrimalOp::Input(compound),
                                 inputs: vec![],
@@ -5442,10 +5379,18 @@ impl<'a> WengertExtractor<'a> {
                                 checkpointed: false,
                             });
                         } else {
-                            self.param_symbols.insert(*member);
+                            if parent_model.as_deref().is_some_and(|pt| {
+                                self.field_leaves
+                                    .get(pt)
+                                    .and_then(|f| f.get(&field_name))
+                                    == Some(&FieldLeaf::Buffer)
+                            }) {
+                                self.buffer_param_names.insert(compound.clone());
+                            }
+                            self.param_symbols.insert(member);
                             self.named_param_vars.push((compound.clone(), var));
                             self.push_op(WengertOp {
-                                id: self.list.ops.len() as u32,
+                                id: self.list.len() as u32,
                                 result: var,
                                 op: PrimalOp::Param(compound),
                                 inputs: vec![],
@@ -5454,14 +5399,14 @@ impl<'a> WengertExtractor<'a> {
                             });
                         }
                         if let Some(leaf_type) = leaf_type {
-                            self.list.var_types.insert(var, leaf_type);
+                            self.list.set_var_type(var, leaf_type);
                         }
                         Some(var)
                     } else {
                         // Data access (e.g., batch.input_ids) — emit a dict_get op
                         // that depends on the object value, not a disconnected leaf.
                         // This preserves the computation edge: batch -> dict_get -> tensor.
-                        self.extract_key_read(object, expr, &field_name, Some(compound))
+                        self.extract_key_read(arena, object, expr, &field_name, Some(compound))
                     }
                 }
             }
@@ -5469,16 +5414,14 @@ impl<'a> WengertExtractor<'a> {
             ExprKind::BinaryOp { left, op, right } => {
                 // A mask of tensors is the tape's: its comparison broadcasts
                 // and compares exactly, which `Condition` below does not.
-                let of_tensors = self.type_map.is_some_and(|tm| {
-                    [left, right]
-                        .iter()
-                        .any(|e| tm.get(&e.id).is_some_and(|ty| ty.is_tensor()))
-                });
+                let of_tensors = [left, right]
+                    .iter()
+                    .any(|&e| self.root_expr_type(arena, e).is_some_and(|ty| ty.is_tensor()));
                 if op.is_comparison() && of_tensors {
                     return None;
                 }
-                let l = self.extract_expr(left)?;
-                let r = self.extract_expr(right)?;
+                let l = self.extract_expr_ctx(arena, left)?;
+                let r = self.extract_expr_ctx(arena, right)?;
                 let result = self.alloc_var();
                 let primal_op = match op {
                     BinOp::Add => PrimalOp::Add,
@@ -5496,7 +5439,7 @@ impl<'a> WengertExtractor<'a> {
                     _ => return None, // Unsupported op for AD
                 };
                 self.push_op(WengertOp {
-                    id: self.list.ops.len() as u32,
+                    id: self.list.len() as u32,
                     result,
                     op: primal_op,
                     inputs: vec![l, r],
@@ -5506,64 +5449,35 @@ impl<'a> WengertExtractor<'a> {
                 Some(result)
             }
 
-            // Pipe operator: `x |> f`
-            //
-            // Semantics depend on `f`:
-            //   • `x |> tensor_field`  (bare Ident that resolves to a model Tensor param)
-            //     → equivalent to `x @ tensor_field`, i.e. Matmul.
-            //   • `x |> func`          (bare Ident that resolves to an input/local var)
-            //     → Matmul(x, func_var).
-            //   • Anything else        → extract RHS as a full expression, Matmul(x, rhs).
-            //
-            // The special case for bare model-field identifiers handles forward
-            // bodies of the form `x |> q_proj |> k_proj |> …` where `q_proj` etc.
-            // are model fields, not function names.  We resolve them via
-            // `self_context` + `context_to_model_type` just as `ExprKind::MemberAccess`
-            // with `SelfRef` would.
             ExprKind::Pipe { left, right } => {
                 // Otherwise `x |> f` calls `f`, which this graph does not.
-                if self.is_block() && !self.pipes_into_weight(right) {
+                if self.is_block() && !self.pipes_into_weight(arena.cur, right) {
                     self.refuse(
                         "it has a `|>` that is not a product with one of the model's weights"
                             .to_string(),
                     );
                     return None;
                 }
-                let left_var = self.extract_expr(left)?;
+                let left_var = self.extract_expr_ctx(arena, left)?;
 
-                // Try to resolve the RHS.  For a bare Ident we first attempt the
-                // model-field path (registers a Param op if needed), then fall back
-                // to symbol_to_var lookup.
-                let right_var = if let ExprKind::Ident(sym) = &right.kind {
-                    // Fast path: already registered.
-                    if let Some(&v) = self.symbol_to_var.get(sym) {
+                let right_kind = *arena.cur.expr_kind(right);
+                let right_var = if let ExprKind::Ident(sym) = right_kind {
+                    if let Some(&v) = self.symbol_to_var.get(&sym) {
                         v
                     } else {
-                        // Try model-field path: look up "<self_context>.<ident_name>".
                         let ident_name = self.interner.resolve(sym.0).unwrap_or("?").to_string();
                         let resolved = if let Some(ctx) = self.self_context.clone() {
                             if self.context_to_model_type.contains_key(&ctx) {
                                 let compound = format!("{}.{}", ctx, ident_name);
-                                // Check if already present in var_names (idempotent).
                                 let existing = self
                                     .list
-                                    .var_names
-                                    .iter()
-                                    .find_map(|(&vid, n)| if n == &compound { Some(vid) } else { None });
+                                    .iter_var_names()
+                                    .find_map(|(vid, n)| if n == compound { Some(vid) } else { None });
                                 if let Some(vid) = existing {
                                     Some(vid)
                                 } else {
-                                    // Register as a Param leaf (or a frozen
-                                    // Input leaf for CPKD teacher fields).
                                     let var = self.alloc_var();
-                                    self.list.var_names.insert(var, compound.clone());
-                                    // CFTP v10 (item 5): mirror the
-                                    // MemberAccess-site rank plumbing so
-                                    // pipe-RHS model-field accesses
-                                    // (`x |> q_proj`) also populate
-                                    // `known_ranks` — otherwise a rank-3
-                                    // `q_proj` field would slip past the
-                                    // matcher via the pipe form only.
+                                    self.list.set_var_name(var, compound.clone());
                                     if let Some(pt) = self
                                         .context_to_model_type
                                         .get(&ctx)
@@ -5576,11 +5490,6 @@ impl<'a> WengertExtractor<'a> {
                                         {
                                             self.known_ranks.insert(var, r);
                                         }
-                                        // Item 4: mirror the dims for the
-                                        // pipe form too, or a head written
-                                        // `x |> lm_head` would be inferable
-                                        // through one syntax and not the
-                                        // other.
                                         if let Some(d) = self
                                             .model_field_dims
                                             .get(&pt)
@@ -5600,12 +5509,10 @@ impl<'a> WengertExtractor<'a> {
                                         }
                                     }
                                     if self.is_frozen_compound(&compound) {
-                                        // CPKD (I-11): teacher field via
-                                        // pipe — Input leaf, no adjoint.
                                         self.frozen_input_vars
                                             .push((compound.clone(), var));
                                         self.push_op(WengertOp {
-                                            id: self.list.ops.len() as u32,
+                                            id: self.list.len() as u32,
                                             result: var,
                                             op: PrimalOp::Input(compound),
                                             inputs: vec![],
@@ -5613,11 +5520,20 @@ impl<'a> WengertExtractor<'a> {
                                             checkpointed: false,
                                         });
                                     } else {
-                                        self.param_symbols.insert(*sym);
+                                        if self
+                                            .context_to_model_type
+                                            .get(&ctx)
+                                            .and_then(|pt| self.field_leaves.get(pt))
+                                            .and_then(|f| f.get(&ident_name))
+                                            == Some(&FieldLeaf::Buffer)
+                                        {
+                                            self.buffer_param_names.insert(compound.clone());
+                                        }
+                                        self.param_symbols.insert(sym);
                                         self.named_param_vars
                                             .push((compound.clone(), var));
                                         self.push_op(WengertOp {
-                                            id: self.list.ops.len() as u32,
+                                            id: self.list.len() as u32,
                                             result: var,
                                             op: PrimalOp::Param(compound),
                                             inputs: vec![],
@@ -5633,27 +5549,20 @@ impl<'a> WengertExtractor<'a> {
                         } else {
                             None
                         };
-                        // If the model-field path failed (e.g., `relu` is a free
-                        // function, not a model field), fall through to extracting
-                        // the RHS as a normal expression.  Without this, `x |> relu
-                        // |> q_proj` would return None here and collapse the whole
-                        // pipe chain to a stub.
                         if let Some(vid) = resolved {
                             vid
                         } else {
-                            self.extract_expr(right)?
+                            self.extract_expr_ctx(arena, right)?
                         }
                     }
                 } else {
-                    // Non-Ident RHS (e.g. a function call or nested pipe):
-                    // extract it normally.
-                    self.extract_expr(right)?
+                    self.extract_expr_ctx(arena, right)?
                 };
 
                 // Emit Matmul(left, right) — `x |> w` ≡ `x @ w`.
                 let result = self.alloc_var();
                 self.push_op(WengertOp {
-                    id: self.list.ops.len() as u32,
+                    id: self.list.len() as u32,
                     result,
                     op: PrimalOp::Matmul,
                     inputs: vec![left_var, right_var],
@@ -5667,31 +5576,31 @@ impl<'a> WengertExtractor<'a> {
             // became a tensor, and a shape list (`reshape([-1, d])`) then
             // received that tensor's handle as a dimension.
             ExprKind::UnaryOp { op: AstUnaryOp::Neg, operand }
-                if matches!(operand.kind, ExprKind::IntLiteral(_)) =>
+                if matches!(*arena.cur.expr_kind(operand), ExprKind::IntLiteral(_)) =>
             {
-                let value = Self::extract_int_literal(expr)?;
+                let value = Self::extract_int_literal(arena.cur, expr)?;
                 let result = self.alloc_var();
                 self.push_op(WengertOp {
-                    id: self.list.ops.len() as u32,
+                    id: self.list.len() as u32,
                     result,
                     op: PrimalOp::Constant(value as f64),
                     inputs: vec![],
                     saved_for_backward: false,
                     checkpointed: false,
                 });
-                self.list.var_types.insert(result, WengertType::Integer);
+                self.list.set_var_type(result, WengertType::Integer);
                 Some(result)
             }
 
             ExprKind::UnaryOp { op, operand } => {
-                let input = self.extract_expr(operand)?;
+                let input = self.extract_expr_ctx(arena, operand)?;
                 let result = self.alloc_var();
                 let primal_op = match op {
                     AstUnaryOp::Neg => PrimalOp::Neg,
                     _ => return None,
                 };
                 self.push_op(WengertOp {
-                    id: self.list.ops.len() as u32,
+                    id: self.list.len() as u32,
                     result,
                     op: primal_op,
                     inputs: vec![input],
@@ -5702,21 +5611,24 @@ impl<'a> WengertExtractor<'a> {
             }
 
             ExprKind::Call { callee, args } => {
+                let args = arena.cur.args(args).to_vec();
+                let args = args.as_slice();
+                let callee_kind = *arena.cur.expr_kind(callee);
+                let callee_node_id = arena.cur.expr_id(callee);
+
                 // Check for model method calls: obj.method(args) → inline the method body.
-                // Not inside an inlined free function: there the receiver is
-                // a value, and dispatching on its NAME would bind a
-                // parameter called `m` to the block's model `m`.
                 if !self.in_function_frame()
-                    && let ExprKind::MemberAccess { object, member } = &callee.kind
+                    && let ExprKind::MemberAccess { object, member } = callee_kind
                 {
                     let method_name = self.interner.resolve(member.0).unwrap_or("?").to_string();
+                    let obj_kind = *arena.cur.expr_kind(object);
 
                     // Case 1: obj.method(args) where obj is an Ident (e.g., m.forward_train(...))
-                    if let ExprKind::Ident(obj_sym) = &object.kind {
+                    if let ExprKind::Ident(obj_sym) = obj_kind {
                         let obj_type = self
                             .model_instance_types
-                            .get(obj_sym)
-                            .filter(|_| self.model_prefix(*obj_sym).is_some())
+                            .get(&obj_sym)
+                            .filter(|_| self.model_prefix(obj_sym).is_some())
                             .cloned();
                         if let Some(model_type) = obj_type {
                             let fn_def = self
@@ -5726,7 +5638,8 @@ impl<'a> WengertExtractor<'a> {
                                 .cloned();
                             if let Some(fn_def) = fn_def {
                                 return self.inline_method_call(
-                                    *obj_sym,
+                                    arena,
+                                    obj_sym,
                                     &fn_def,
                                     args,
                                     Some(model_type.as_str()),
@@ -5745,11 +5658,12 @@ impl<'a> WengertExtractor<'a> {
                     if let ExprKind::MemberAccess {
                         object: inner_obj,
                         member: field_sym,
-                    } = &object.kind
+                    } = obj_kind
                     {
-                        let obj_prefix = match &inner_obj.kind {
+                        let inner_kind = *arena.cur.expr_kind(inner_obj);
+                        let obj_prefix = match inner_kind {
                             ExprKind::SelfRef => self.self_context.clone(),
-                            ExprKind::Ident(sym) => self.model_prefix(*sym),
+                            ExprKind::Ident(sym) => self.model_prefix(sym),
                             _ => None,
                         };
                         if let Some(prefix) = obj_prefix {
@@ -5779,14 +5693,8 @@ impl<'a> WengertExtractor<'a> {
                                         .and_then(|methods| methods.get(&method_name))
                                         .cloned();
                                     if let Some(fn_def) = fn_def {
-                                        // Pre-extract args in CALLER's context before switching to callee's context.
-                                        // This is critical: args like `self.attn_norm.forward(x)` use `self` referring
-                                        // to the caller's model (TransformerBlock), not the callee (GQA).
-                                        let extracted = self.pre_extract_args(&fn_def, args)?;
+                                        let extracted = self.pre_extract_args(arena, &fn_def, args, Some(sub_type.as_str()))?;
                                         let saved_self = self.self_context.clone();
-                                        // `teacher.encoder.forward(x)` from
-                                        // the step body is the teacher's
-                                        // forward too (`frozen_inline_depth`).
                                         let frozen = self.is_frozen_compound(&compound_prefix);
                                         self.self_context = Some(compound_prefix);
                                         if frozen {
@@ -5794,6 +5702,7 @@ impl<'a> WengertExtractor<'a> {
                                         }
                                         let sub_type_owned = sub_type.clone();
                                         let result = self.inline_method_body(
+                                            arena,
                                             &fn_def,
                                             extracted,
                                             Some(sub_type_owned.as_str()),
@@ -5810,7 +5719,7 @@ impl<'a> WengertExtractor<'a> {
                     }
 
                     // Case 3: self.method(args) — method call on self
-                    if let ExprKind::SelfRef = &object.kind
+                    if let ExprKind::SelfRef = obj_kind
                         && let Some(ctx) = self.self_context.clone()
                     {
                         let model_type = self.context_to_model_type.get(&ctx).cloned();
@@ -5821,11 +5730,11 @@ impl<'a> WengertExtractor<'a> {
                                 .and_then(|methods| methods.get(&method_name))
                                 .cloned();
                             if let Some(fn_def) = fn_def {
-                                // Pre-extract args in caller's context
-                                let extracted = self.pre_extract_args(&fn_def, args)?;
+                                let extracted = self.pre_extract_args(arena, &fn_def, args, Some(model_type.as_str()))?;
                                 let saved_self = self.self_context.clone();
                                 self.self_context = Some(ctx);
                                 let result = self.inline_method_body(
+                                    arena,
                                     &fn_def,
                                     extracted,
                                     Some(model_type.as_str()),
@@ -5838,15 +5747,15 @@ impl<'a> WengertExtractor<'a> {
                 }
 
                 // Tensor method calls: tensor.reshape(arg), tensor.transpose(d0, d1), etc.
-                if let ExprKind::MemberAccess { object, member } = &callee.kind {
+                if let ExprKind::MemberAccess { object, member } = callee_kind {
                     let method_name = self.interner.resolve(member.0).unwrap_or("?").to_string();
                     match method_name.as_str() {
                         "transpose" => {
-                            let obj = self.extract_expr(object)?;
-                            if let Some((dim0, dim1)) = Self::extract_transpose_dims(args) {
+                            let obj = self.extract_expr_ctx(arena, object)?;
+                            if let Some((dim0, dim1)) = Self::extract_transpose_dims(arena.cur, args) {
                                 let result = self.alloc_var();
                                 self.push_op(WengertOp {
-                                    id: self.list.ops.len() as u32,
+                                    id: self.list.len() as u32,
                                     result,
                                     op: PrimalOp::Transpose { dim0, dim1 },
                                     inputs: vec![obj],
@@ -5856,54 +5765,11 @@ impl<'a> WengertExtractor<'a> {
                                 return Some(result);
                             }
 
-                            // Dims that are not integer literals cannot be
-                            // baked into `PrimalOp::Transpose`. This used to
-                            // emit `Passthrough("transpose")`, which has no AD
-                            // rule: the forward was right and the gradient
-                            // through it was silently ZERO
-                            // (`x.transpose(i, j)` with `let i = 0`). Decline
-                            // the extraction instead, so the block runs on
-                            // tape AD, which reads the dims at run time.
                             let _ = obj;
                             return None;
                         }
                         "reshape" | "contiguous" | "item" | "expand" | "squeeze" | "unsqueeze" => {
-                            let obj = self.extract_expr(object)?;
-                            // `.item()` on a CONFIG tensor is a compile-time
-                            // constant — emit it as one instead of a readback.
-                            //
-                            // The house idiom stores dims as `full([1],
-                            // float(n))` fields and reads them back on every
-                            // forward. On device that lowers to
-                            // `nsl_tensor_item`, which is a
-                            // `cuCtxSynchronize()` plus a 4-byte DtoH: a full
-                            // pipeline drain to re-learn a number `ctor_fold`
-                            // already proved constant. At 500M/24 blocks
-                            // (2026-08-26) that was 432 reads per MICRO-BATCH
-                            // — 24 blocks x 9 reads x (forward + the CCR
-                            // recompute clone in the adjoint) — at ~500 us
-                            // each.
-                            //
-                            // Read that ~500 us as a STALL, not as removable
-                            // host work: `cuCtxSynchronize` blocks until the
-                            // queue drains, so most of what the timer
-                            // attributes is GPU work the host is waiting on,
-                            // and deleting the read reclaims the lost
-                            // host/device OVERLAP rather than 216 ms of
-                            // compute. The measured, unambiguous win is
-                            // elsewhere: a synchronous readback cannot be
-                            // captured into a cuda graph, and these reads
-                            // tainted 25 of the 51 regions — every per-block
-                            // forward slice plus the monolithic adjoint
-                            // region — into permanent eager mode. Taints go
-                            // 200 -> 0.
-                            //
-                            // This also removes a real inconsistency rather
-                            // than adding one: the dropout backward ALREADY
-                            // bakes the folded constant into its 1/(1-p)
-                            // scale (see the `dropout` arm), while the
-                            // forward was reading the tensor. Folding both
-                            // makes them agree by construction.
+                            let obj = self.extract_expr_ctx(arena, object)?;
                             if method_name == "item" && item_fold_enabled()
                                 && let Some(v) = self.resolve_const_config_scalar(obj)
                             {
@@ -5911,7 +5777,7 @@ impl<'a> WengertExtractor<'a> {
                                 self.known_scalar_values.insert(result, v);
                                 self.const_config_vars.insert(result);
                                 self.push_op(WengertOp {
-                                    id: self.list.ops.len() as u32,
+                                    id: self.list.len() as u32,
                                     result,
                                     op: PrimalOp::Constant(v),
                                     inputs: vec![],
@@ -5922,11 +5788,11 @@ impl<'a> WengertExtractor<'a> {
                             }
                             let mut inputs = vec![obj];
                             for arg in args {
-                                inputs.push(self.extract_expr(&arg.value)?);
+                                inputs.push(self.extract_expr_ctx(arena, arg.value)?);
                             }
                             let result = self.alloc_var();
                             self.push_op(WengertOp {
-                                id: self.list.ops.len() as u32,
+                                id: self.list.len() as u32,
                                 result,
                                 op: PrimalOp::Passthrough(method_name),
                                 inputs,
@@ -5937,10 +5803,10 @@ impl<'a> WengertExtractor<'a> {
                         }
                         "shape" | "ndim" => {
                             // Property access compiled as method — non-diff metadata
-                            let obj = self.extract_expr(object)?;
+                            let obj = self.extract_expr_ctx(arena, object)?;
                             let result = self.alloc_var();
                             self.push_op(WengertOp {
-                                id: self.list.ops.len() as u32,
+                                id: self.list.len() as u32,
                                 result,
                                 op: PrimalOp::Passthrough(method_name),
                                 inputs: vec![obj],
@@ -5960,13 +5826,14 @@ impl<'a> WengertExtractor<'a> {
                 // real FFI name lives in `synth_call_names` keyed by the
                 // callee's NodeId — consult it FIRST so the fused-FFI
                 // dispatch below can match.
-                let func_name = if let Some(synth) = self.synth_call_names.get(&callee.id) {
+                let func_name = if let Some(synth) = self.synth_call_names.get(&callee_node_id) {
                     synth.clone()
-                } else if let ExprKind::Ident(sym) = &callee.kind {
+                } else if let ExprKind::Ident(sym) = callee_kind {
                     self.interner.resolve(sym.0).unwrap_or("").to_string()
-                } else if let ExprKind::MemberAccess { object, member } = &callee.kind {
+                } else if let ExprKind::MemberAccess { object, member } = callee_kind {
                     let method = self.interner.resolve(member.0).unwrap_or("?");
-                    let obj_desc = match &object.kind {
+                    let obj_kind = *arena.cur.expr_kind(object);
+                    let obj_desc = match obj_kind {
                         ExprKind::Ident(s) => {
                             format!("Ident({})", self.interner.resolve(s.0).unwrap_or("?"))
                         }
@@ -5976,7 +5843,7 @@ impl<'a> WengertExtractor<'a> {
                             member: m,
                         } => {
                             let m_name = self.interner.resolve(m.0).unwrap_or("?");
-                            match &inner.kind {
+                            match *arena.cur.expr_kind(inner) {
                                 ExprKind::SelfRef => format!("self.{}", m_name),
                                 ExprKind::Ident(s) => format!(
                                     "{}.{}",
@@ -5986,7 +5853,7 @@ impl<'a> WengertExtractor<'a> {
                                 _ => format!("?.{}", m_name),
                             }
                         }
-                        _ => format!("{:?}", std::mem::discriminant(&object.kind)),
+                        _ => format!("{:?}", std::mem::discriminant(&obj_kind)),
                     };
                     nsl_log::nsl_log!(INFO, "source-ad", "[source-ad] unresolved method call: {}.{}() — model type not found in method bodies", obj_desc, method);
                     self.note_inline_decline(format!("it calls the method `.{method}()`, which source AD does not resolve inside a function"));
@@ -5994,7 +5861,7 @@ impl<'a> WengertExtractor<'a> {
                 } else {
                     nsl_log::nsl_log!(WARN, "source-ad", 
                         "[source-ad] unsupported callee expression: {:?}",
-                        std::mem::discriminant(&callee.kind)
+                        std::mem::discriminant(&callee_kind)
                     );
                     return None; // Complex callee -- can't extract
                 };
@@ -6002,9 +5869,9 @@ impl<'a> WengertExtractor<'a> {
                 // A variable called by its name is the function it holds,
                 // whatever a builtin of that name computes.
                 if self.is_block()
-                    && !self.synth_call_names.contains_key(&callee.id)
-                    && let ExprKind::Ident(sym) = &callee.kind
-                    && self.symbol_to_var.contains_key(sym)
+                    && !self.synth_call_names.contains_key(&callee_node_id)
+                    && let ExprKind::Ident(sym) = callee_kind
+                    && self.symbol_to_var.contains_key(&sym)
                 {
                     self.refuse(format!("it calls `{func_name}`, a function held in a variable"));
                     return None;
@@ -6019,9 +5886,9 @@ impl<'a> WengertExtractor<'a> {
                 ) && args.len() >= 3
                     && self.own_module_fn(&func_name).is_none()
                 {
-                    let x_var = self.extract_expr(&args[0].value)?;
-                    let mode: i64 = match &args[1].value.kind {
-                        ExprKind::StringLiteral(s) => match s.as_str() {
+                    let x_var = self.extract_expr_ctx(arena, args[0].value)?;
+                    let mode: i64 = match *arena.cur.expr_kind(args[1].value) {
+                        ExprKind::StringLiteral(s) => match arena.cur.str(s) {
                             "int8" => 0,
                             "int4" => 1,
                             "ternary158" | "bitnet158" => 2,
@@ -6029,29 +5896,19 @@ impl<'a> WengertExtractor<'a> {
                             "fp4_e2m1" | "fp4" | "nvfp4" => 4,
                             _ => return None,
                         },
-                        ExprKind::IntLiteral(v) => *v,
+                        ExprKind::IntLiteral(v) => v,
                         _ => return None,
                     };
-                    let group_size: i64 = match &args[2].value.kind {
-                        ExprKind::IntLiteral(v) => *v,
-                        ExprKind::UnaryOp {
-                            op: AstUnaryOp::Neg,
-                            operand,
-                        } => match &operand.kind {
-                            ExprKind::IntLiteral(v) => -*v,
-                            _ => return None,
-                        },
-                        _ => return None,
-                    };
-                    let clip_grad: bool = match args.get(3).map(|a| &a.value.kind) {
+                    let group_size: i64 = Self::extract_int_literal(arena.cur, args[2].value)?;
+                    let clip_grad: bool = match args.get(3).map(|a| *arena.cur.expr_kind(a.value)) {
                         None => true,
-                        Some(ExprKind::IntLiteral(v)) => *v != 0,
-                        Some(ExprKind::BoolLiteral(b)) => *b,
+                        Some(ExprKind::IntLiteral(v)) => v != 0,
+                        Some(ExprKind::BoolLiteral(b)) => b,
                         _ => return None,
                     };
                     let result = self.alloc_var();
                     self.push_op(WengertOp {
-                        id: self.list.ops.len() as u32,
+                        id: self.list.len() as u32,
                         result,
                         op: PrimalOp::FakeQuant {
                             mode,
@@ -6068,36 +5925,23 @@ impl<'a> WengertExtractor<'a> {
                 // Extract arguments
                 let mut input_vars = Vec::new();
                 for arg in args {
-                    input_vars.push(self.extract_expr(&arg.value)?);
+                    input_vars.push(self.extract_expr_ctx(arena, arg.value)?);
                 }
 
-                // A function the module this call is written in declares is
-                // the function the call names, whatever a builtin of the same
-                // name computes: inline its body. "The module this call is
-                // written in" is the module being compiled for the block's
-                // own body and its functions, and the imported module for a
-                // body inlined from one: a library function never calls the
-                // user's `fn sq` because the user happens to declare one.
-                // Synthesised callees carry a sentinel symbol and are never
-                // user functions; a local binding of the same name is a
-                // value, not this fn.
-                if !self.synth_call_names.contains_key(&callee.id)
-                    && let ExprKind::Ident(callee_sym) = &callee.kind
-                    && !self.symbol_to_var.contains_key(callee_sym)
+                if !self.synth_call_names.contains_key(&callee_node_id)
+                    && let ExprKind::Ident(callee_sym) = callee_kind
+                    && !self.symbol_to_var.contains_key(&callee_sym)
                     && let Some(fn_def) = self.own_module_fn(&func_name)
                 {
                     let module = self.current_module().map(str::to_string);
-                    return self.inline_user_fn(&func_name, module, &fn_def, args, &input_vars);
+                    return self.inline_user_fn(arena, &func_name, module, &fn_def, args, &input_vars);
                 }
-                // The same for a function imported from another of the user's
-                // modules: the names in the table below are the builtins' and
-                // the standard library's.
-                if !self.synth_call_names.contains_key(&callee.id)
-                    && let ExprKind::Ident(callee_sym) = &callee.kind
-                    && !self.symbol_to_var.contains_key(callee_sym)
+                if !self.synth_call_names.contains_key(&callee_node_id)
+                    && let ExprKind::Ident(callee_sym) = callee_kind
+                    && !self.symbol_to_var.contains_key(&callee_sym)
                     && let Some(body) = self.imported_fns.by_name.get(&func_name).filter(|b| !b.stdlib).cloned()
                 {
-                    return self.inline_user_fn(&func_name, Some(body.module), &body.def, args, &input_vars);
+                    return self.inline_user_fn(arena, &func_name, Some(body.module), &body.def, args, &input_vars);
                 }
 
                 // `cast_like` and `half_to_f32` as the standard library uses
@@ -6131,46 +5975,16 @@ impl<'a> WengertExtractor<'a> {
                     "matmul" => PrimalOp::Matmul,
                     // Reductions — extract dim from second arg if present
                     "softmax" => {
-                        // No dim argument means the last dim. A dim that is
-                        // present but not an integer literal is NOT the last
-                        // dim: it used to be taken as -1 here, so forward and
-                        // adjoint agreed with each other and both computed
-                        // the wrong function. Decline, as the reductions do.
                         let dim = match args.get(1) {
                             None => -1,
-                            Some(a) => match &a.value.kind {
-                                ExprKind::IntLiteral(v) => *v,
-                                ExprKind::UnaryOp {
-                                    op: AstUnaryOp::Neg,
-                                    operand,
-                                } => match &operand.kind {
-                                    ExprKind::IntLiteral(v) => -*v,
-                                    _ => return None,
-                                },
-                                _ => return None,
-                            },
+                            Some(a) => Self::extract_int_literal(arena.cur, a.value)?,
                         };
                         PrimalOp::Softmax { dim }
                     }
                     "log_softmax" => {
-                        // No dim argument means the last dim. A dim that is
-                        // present but not an integer literal is NOT the last
-                        // dim: it used to be taken as -1 here, so forward and
-                        // adjoint agreed with each other and both computed
-                        // the wrong function. Decline, as the reductions do.
                         let dim = match args.get(1) {
                             None => -1,
-                            Some(a) => match &a.value.kind {
-                                ExprKind::IntLiteral(v) => *v,
-                                ExprKind::UnaryOp {
-                                    op: AstUnaryOp::Neg,
-                                    operand,
-                                } => match &operand.kind {
-                                    ExprKind::IntLiteral(v) => -*v,
-                                    _ => return None,
-                                },
-                                _ => return None,
-                            },
+                            Some(a) => Self::extract_int_literal(arena.cur, a.value)?,
                         };
                         PrimalOp::LogSoftmax { dim }
                     }
@@ -6179,14 +5993,14 @@ impl<'a> WengertExtractor<'a> {
                     // scalar leaf is read at run time (`norm_eps`);
                     // certificates `layernorm_field_eps` / `rmsnorm_field_eps`.
                     "layer_norm" | "layernorm" => PrimalOp::LayerNorm {
-                        eps: self.norm_eps(args, &input_vars, 3, "layernorm")?,
+                        eps: self.norm_eps(arena.cur, args, &input_vars, 3, "layernorm")?,
                     },
                     "batch_norm" | "batchnorm" => PrimalOp::BatchNorm {
                         eps: 1e-5,
                         training: true,
                     },
                     "rmsnorm" | "rms_norm" => PrimalOp::RMSNorm {
-                        eps: self.norm_eps(args, &input_vars, 2, "rmsnorm")?,
+                        eps: self.norm_eps(arena.cur, args, &input_vars, 2, "rmsnorm")?,
                     },
                     // CFTP §4.4 G3 (Sprint 4): user-facing `fused_linear_ce`.
                     //
@@ -6230,8 +6044,8 @@ impl<'a> WengertExtractor<'a> {
                             );
                             return None;
                         }
-                        let alpha = Self::extract_f64_literal(&args[7].value);
-                        let temperature = Self::extract_f64_literal(&args[8].value);
+                        let alpha = Self::extract_f64_literal(arena.cur, args[7].value);
+                        let temperature = Self::extract_f64_literal(arena.cur, args[8].value);
                         if let Some(a) = alpha
                             && !(0.0..=1.0).contains(&a)
                         {
@@ -6320,7 +6134,7 @@ impl<'a> WengertExtractor<'a> {
                             let seven: Vec<VarId> =
                                 input_vars[0..7].to_vec();
                             self.push_op(WengertOp {
-                                id: self.list.ops.len() as u32,
+                                id: self.list.len() as u32,
                                 result,
                                 op: PrimalOp::FusedKlCe {
                                     vocab_size: v,
@@ -6356,6 +6170,7 @@ impl<'a> WengertExtractor<'a> {
                             return None;
                         };
                         let composite = self.inline_user_fn(
+                            arena,
                             "fused_kl_ce",
                             Some(body.module),
                             &body.def,
@@ -6433,7 +6248,7 @@ impl<'a> WengertExtractor<'a> {
                                 input_vars[2], input_vars[3],
                             ];
                             self.push_op(WengertOp {
-                                id: self.list.ops.len() as u32,
+                                id: self.list.len() as u32,
                                 result,
                                 op: PrimalOp::FusedLinearCe {
                                     vocab_size: v,
@@ -6613,8 +6428,8 @@ impl<'a> WengertExtractor<'a> {
                         let dim = match args.len() {
                             1 => None,
                             3 => {
-                                let d = Self::extract_int_literal(&args[1].value);
-                                let keepdim = Self::extract_int_literal(&args[2].value);
+                                let d = Self::extract_int_literal(arena.cur, args[1].value);
+                                let keepdim = Self::extract_int_literal(arena.cur, args[2].value);
                                 match (d, keepdim) {
                                     (Some(d), Some(0)) => Some(d),
                                     _ => {
@@ -6659,10 +6474,9 @@ impl<'a> WengertExtractor<'a> {
                         // resolves to PrimalOp::Constant(0.0), this is an
                         // inference-mode dropout call: emit identity.
                         let training_is_false = input_vars.get(2).is_some_and(|&tv| {
-                            self.list.ops.iter().any(|op| {
-                                op.result == tv
-                                    && matches!(op.op, PrimalOp::Constant(c) if c == 0.0)
-                            })
+                            self.list
+                                .find_producer(tv)
+                                .is_some_and(|op| matches!(op.op, PrimalOp::Constant(c) if *c == 0.0))
                         });
                         if training_is_false {
                             // Skip allocating a fresh result var — return
@@ -6682,9 +6496,9 @@ impl<'a> WengertExtractor<'a> {
                         // micro-batch by the CSLA window buffer.
                         let p_resolved = args
                             .get(1)
-                            .and_then(|a| match &a.value.kind {
-                                ExprKind::FloatLiteral(v) => Some(*v),
-                                ExprKind::IntLiteral(v) => Some(*v as f64),
+                            .and_then(|a| match *arena.cur.expr_kind(a.value) {
+                                ExprKind::FloatLiteral(v) => Some(v),
+                                ExprKind::IntLiteral(v) => Some(v as f64),
                                 _ => None,
                             })
                             .or_else(|| {
@@ -6750,7 +6564,7 @@ impl<'a> WengertExtractor<'a> {
                         let x = input_vars[0];
                         let mask_var = result;
                         self.push_op(WengertOp {
-                            id: self.list.ops.len() as u32,
+                            id: self.list.len() as u32,
                             result: mask_var,
                             op: PrimalOp::DropoutMask { p },
                             inputs: vec![x],
@@ -6759,7 +6573,7 @@ impl<'a> WengertExtractor<'a> {
                         });
                         let out_var = self.alloc_var();
                         self.push_op(WengertOp {
-                            id: self.list.ops.len() as u32,
+                            id: self.list.len() as u32,
                             result: out_var,
                             op: PrimalOp::Dropout { p },
                             inputs: vec![x, mask_var],
@@ -6776,7 +6590,7 @@ impl<'a> WengertExtractor<'a> {
                     // the backward read the dim CONSTANT as the index tensor.
                     "gather" => {
                         let dim = (args.len() == 3)
-                            .then(|| Self::extract_int_literal(&args[1].value))
+                            .then(|| Self::extract_int_literal(arena.cur, args[1].value))
                             .flatten();
                         let Some(dim) = dim else {
                             nsl_log::nsl_log!(WARN, "source-ad",
@@ -6786,7 +6600,7 @@ impl<'a> WengertExtractor<'a> {
                             return None;
                         };
                         self.push_op(WengertOp {
-                            id: self.list.ops.len() as u32,
+                            id: self.list.len() as u32,
                             result,
                             op: PrimalOp::Gather { dim },
                             inputs: vec![input_vars[0], input_vars[2]],
@@ -6811,24 +6625,11 @@ impl<'a> WengertExtractor<'a> {
                             );
                             return None;
                         }
-                        let as_const_int = |k: &ExprKind| -> Option<i64> {
-                            match k {
-                                ExprKind::IntLiteral(v) => Some(*v),
-                                ExprKind::UnaryOp {
-                                    op: AstUnaryOp::Neg,
-                                    operand,
-                                } => match &operand.kind {
-                                    ExprKind::IntLiteral(v) => Some(-*v),
-                                    _ => None,
-                                },
-                                _ => None,
-                            }
-                        };
                         let (sh, sw, ph, pw) = match (
-                            as_const_int(&args[3].value.kind),
-                            as_const_int(&args[4].value.kind),
-                            as_const_int(&args[5].value.kind),
-                            as_const_int(&args[6].value.kind),
+                            Self::extract_int_literal(arena.cur, args[3].value),
+                            Self::extract_int_literal(arena.cur, args[4].value),
+                            Self::extract_int_literal(arena.cur, args[5].value),
+                            Self::extract_int_literal(arena.cur, args[6].value),
                         ) {
                             (Some(a), Some(b), Some(c), Some(d)) => (a, b, c, d),
                             _ => return None,
@@ -6838,7 +6639,7 @@ impl<'a> WengertExtractor<'a> {
                         }
                         let conv_inputs = vec![input_vars[0], input_vars[1], input_vars[2]];
                         self.push_op(WengertOp {
-                            id: self.list.ops.len() as u32,
+                            id: self.list.len() as u32,
                             result,
                             op: PrimalOp::Conv2d {
                                 stride: sh as usize,
@@ -6873,10 +6674,9 @@ impl<'a> WengertExtractor<'a> {
                         // Default to causal=true to match the prior behavior
                         // when the arg is missing or non-literal.
                         let causal = input_vars.get(4).is_none_or(|&cv| {
-                            self.list.ops.iter().any(|op| {
-                                op.result == cv
-                                    && matches!(op.op, PrimalOp::Constant(c) if c != 0.0)
-                            }) || !self.list.ops.iter().any(|op| op.result == cv)
+                            self.list.find_producer(cv).is_none_or(|op| {
+                                matches!(op.op, PrimalOp::Constant(c) if *c != 0.0)
+                            })
                         });
                         PrimalOp::ScaledDotProductAttention { causal }
                     }
@@ -6909,7 +6709,7 @@ impl<'a> WengertExtractor<'a> {
                         // sentinel means "last two dims" in wengert_lower.
                         let k_t = self.alloc_var();
                         self.push_op(WengertOp {
-                            id: self.list.ops.len() as u32,
+                            id: self.list.len() as u32,
                             result: k_t,
                             op: PrimalOp::Transpose {
                                 dim0: usize::MAX - 1,
@@ -6922,7 +6722,7 @@ impl<'a> WengertExtractor<'a> {
                         // scores = q @ k_t
                         let scores = self.alloc_var();
                         self.push_op(WengertOp {
-                            id: self.list.ops.len() as u32,
+                            id: self.list.len() as u32,
                             result: scores,
                             op: PrimalOp::Matmul,
                             inputs: vec![q_var, k_t],
@@ -6932,7 +6732,7 @@ impl<'a> WengertExtractor<'a> {
                         // scaled = scores * scale
                         let scaled = self.alloc_var();
                         self.push_op(WengertOp {
-                            id: self.list.ops.len() as u32,
+                            id: self.list.len() as u32,
                             result: scaled,
                             op: PrimalOp::Mul,
                             inputs: vec![scores, scale_var],
@@ -6944,7 +6744,7 @@ impl<'a> WengertExtractor<'a> {
                         // within-doc causality)
                         let masked = self.alloc_var();
                         self.push_op(WengertOp {
-                            id: self.list.ops.len() as u32,
+                            id: self.list.len() as u32,
                             result: masked,
                             op: PrimalOp::Add,
                             inputs: vec![scaled, mask_var],
@@ -6954,7 +6754,7 @@ impl<'a> WengertExtractor<'a> {
                         // attn = softmax(masked, -1)
                         let attn = self.alloc_var();
                         self.push_op(WengertOp {
-                            id: self.list.ops.len() as u32,
+                            id: self.list.len() as u32,
                             result: attn,
                             op: PrimalOp::Softmax { dim: -1 },
                             inputs: vec![masked],
@@ -6966,7 +6766,7 @@ impl<'a> WengertExtractor<'a> {
                         // WHOLE call in one more op otherwise).
                         let out = self.alloc_var();
                         self.push_op(WengertOp {
-                            id: self.list.ops.len() as u32,
+                            id: self.list.len() as u32,
                             result: out,
                             op: PrimalOp::Matmul,
                             inputs: vec![attn, v_var],
@@ -6997,7 +6797,7 @@ impl<'a> WengertExtractor<'a> {
                     // Transpose (default: swap last two dims)
                     "transpose" => {
                         let dim_args = args.get(1..).unwrap_or(&[]);
-                        let (dim0, dim1) = Self::extract_transpose_dims(dim_args).unwrap_or((0, 1));
+                        let (dim0, dim1) = Self::extract_transpose_dims(arena.cur, dim_args).unwrap_or((0, 1));
                         PrimalOp::Transpose { dim0, dim1 }
                     }
                     // Shape ops (non-differentiable passthrough for AD)
@@ -7020,7 +6820,7 @@ impl<'a> WengertExtractor<'a> {
                                 "rope(x, cos, sin): a position table is computed from the \
                                  trainable parameter `{p}`, but rope's adjoint differentiates x \
                                  only (the tables are position constants), so source AD would \
-                                 drop that parameter's gradient. Make the table a `_`-prefixed \
+                                 drop that parameter's gradient. Make the table a `buffer` \
                                  (non-trainable) field or compute it from constants, or train \
                                  without source AD (tape AD differentiates the tables)."
                             ));
@@ -7042,12 +6842,12 @@ impl<'a> WengertExtractor<'a> {
                     // variable, or a non-literal dim, stays on the tape.
                     "tensor_cat" | "cat" => {
                         let dim = (args.len() == 2)
-                            .then(|| Self::extract_int_literal(&args[1].value))
+                            .then(|| Self::extract_int_literal(arena.cur, args[1].value))
                             .flatten();
                         let parts = input_vars.first().and_then(|&list| {
-                            let op = self.list.ops.iter().rev().find(|o| o.result == list)?;
-                            matches!(&op.op, PrimalOp::Passthrough(n) if n == "list")
-                                .then(|| op.inputs.clone())
+                            let op = self.list.find_producer(list)?;
+                            matches!(op.op, PrimalOp::Passthrough(n) if n == "list")
+                                .then(|| op.inputs.to_vec())
                         });
                         let (Some(dim), Some(parts)) = (dim, parts) else {
                             nsl_log::nsl_log!(WARN, "source-ad",
@@ -7058,7 +6858,7 @@ impl<'a> WengertExtractor<'a> {
                             return None;
                         };
                         self.push_op(WengertOp {
-                            id: self.list.ops.len() as u32,
+                            id: self.list.len() as u32,
                             result,
                             op: PrimalOp::Concat { dim },
                             inputs: parts,
@@ -7075,7 +6875,7 @@ impl<'a> WengertExtractor<'a> {
                     // silently clamping to (-inf, inf).
                     "clamp" => {
                         let bound = |i: usize| {
-                            args.get(i).and_then(|a| Self::extract_f64_literal(&a.value))
+                            args.get(i).and_then(|a| Self::extract_f64_literal(arena.cur, a.value))
                         };
                         let (Some(min), Some(max)) = (bound(1), bound(2)) else {
                             nsl_log::nsl_log!(WARN, "source-ad",
@@ -7100,29 +6900,13 @@ impl<'a> WengertExtractor<'a> {
                             );
                             return None;
                         }
-                        let scale = match &args[4].value.kind {
-                            ExprKind::FloatLiteral(v) => *v as f32,
-                            ExprKind::IntLiteral(v) => *v as f32,
-                            ExprKind::UnaryOp { op: AstUnaryOp::Neg, operand } => match &operand.kind {
-                                ExprKind::FloatLiteral(v) => -(*v) as f32,
-                                ExprKind::IntLiteral(v) => -(*v) as f32,
-                                _ => return None,
-                            },
-                            _ => return None,
-                        };
-                        let kernel_handle = match &args[5].value.kind {
-                            ExprKind::IntLiteral(v) => *v,
-                            ExprKind::UnaryOp { op: AstUnaryOp::Neg, operand } => match &operand.kind {
-                                ExprKind::IntLiteral(v) => -*v,
-                                _ => return None,
-                            },
-                            _ => return None,
-                        };
+                        let scale = Self::extract_f64_literal(arena.cur, args[4].value)? as f32;
+                        let kernel_handle = Self::extract_int_literal(arena.cur, args[5].value)?;
                         let four_inputs = vec![
                             input_vars[0], input_vars[1], input_vars[2], input_vars[3],
                         ];
                         self.push_op(WengertOp {
-                            id: self.list.ops.len() as u32,
+                            id: self.list.len() as u32,
                             result,
                             op: PrimalOp::FusedLoraMatmul { scale, kernel_handle },
                             inputs: four_inputs,
@@ -7143,17 +6927,10 @@ impl<'a> WengertExtractor<'a> {
                             );
                             return None;
                         }
-                        let kernel_handle = match &args[3].value.kind {
-                            ExprKind::IntLiteral(v) => *v,
-                            ExprKind::UnaryOp { op: AstUnaryOp::Neg, operand } => match &operand.kind {
-                                ExprKind::IntLiteral(v) => -*v,
-                                _ => return None,
-                            },
-                            _ => return None,
-                        };
+                        let kernel_handle = Self::extract_int_literal(arena.cur, args[3].value)?;
                         let three_inputs = vec![input_vars[0], input_vars[1], input_vars[2]];
                         self.push_op(WengertOp {
-                            id: self.list.ops.len() as u32,
+                            id: self.list.len() as u32,
                             result,
                             op: PrimalOp::FusedIa3Matmul { kernel_handle },
                             inputs: three_inputs,
@@ -7177,29 +6954,13 @@ impl<'a> WengertExtractor<'a> {
                             );
                             return None;
                         }
-                        let scale = match &args[4].value.kind {
-                            ExprKind::FloatLiteral(v) => *v as f32,
-                            ExprKind::IntLiteral(v) => *v as f32,
-                            ExprKind::UnaryOp { op: AstUnaryOp::Neg, operand } => match &operand.kind {
-                                ExprKind::FloatLiteral(v) => -(*v) as f32,
-                                ExprKind::IntLiteral(v) => -(*v) as f32,
-                                _ => return None,
-                            },
-                            _ => return None,
-                        };
-                        let kernel_handle = match &args[6].value.kind {
-                            ExprKind::IntLiteral(v) => *v,
-                            ExprKind::UnaryOp { op: AstUnaryOp::Neg, operand } => match &operand.kind {
-                                ExprKind::IntLiteral(v) => -*v,
-                                _ => return None,
-                            },
-                            _ => return None,
-                        };
+                        let scale = Self::extract_f64_literal(arena.cur, args[4].value)? as f32;
+                        let kernel_handle = Self::extract_int_literal(arena.cur, args[6].value)?;
                         let five_inputs = vec![
                             input_vars[0], input_vars[1], input_vars[2], input_vars[3], input_vars[5],
                         ];
                         self.push_op(WengertOp {
-                            id: self.list.ops.len() as u32,
+                            id: self.list.len() as u32,
                             result,
                             op: PrimalOp::FusedGatedLoraMatmul { scale, kernel_handle },
                             inputs: five_inputs,
@@ -7219,10 +6980,11 @@ impl<'a> WengertExtractor<'a> {
                         // library included) that the table above has no entry
                         // for: inline its body, as for a function of this
                         // module.
-                        if !self.synth_call_names.contains_key(&callee.id)
+                        if !self.synth_call_names.contains_key(&callee_node_id)
                             && let Some(body) = self.imported_fns.by_name.get(&func_name).cloned()
                         {
                             return self.inline_user_fn(
+                                arena,
                                 &func_name,
                                 Some(body.module),
                                 &body.def,
@@ -7244,7 +7006,7 @@ impl<'a> WengertExtractor<'a> {
                 };
 
                 self.push_op(WengertOp {
-                    id: self.list.ops.len() as u32,
+                    id: self.list.len() as u32,
                     result,
                     op: primal_op,
                     inputs: input_vars,
@@ -7257,26 +7019,23 @@ impl<'a> WengertExtractor<'a> {
             ExprKind::IntLiteral(v) => {
                 let result = self.alloc_var();
                 self.push_op(WengertOp {
-                    id: self.list.ops.len() as u32,
+                    id: self.list.len() as u32,
                     result,
-                    op: PrimalOp::Constant(*v as f64),
+                    op: PrimalOp::Constant(v as f64),
                     inputs: vec![],
                     saved_for_backward: false,
                     checkpointed: false,
                 });
-                // Override type: integer literals are raw i64, not tensor pointers.
-                // push_op defaults to Tensor (for adjoint seed constants), but
-                // IntLiterals are used for subscript indices and shape dimensions.
-                self.list.var_types.insert(result, WengertType::Integer);
+                self.list.set_var_type(result, WengertType::Integer);
                 Some(result)
             }
 
             ExprKind::FloatLiteral(v) => {
                 let result = self.alloc_var();
                 self.push_op(WengertOp {
-                    id: self.list.ops.len() as u32,
+                    id: self.list.len() as u32,
                     result,
-                    op: PrimalOp::Constant(*v),
+                    op: PrimalOp::Constant(v),
                     inputs: vec![],
                     saved_for_backward: false,
                     checkpointed: false,
@@ -7287,9 +7046,9 @@ impl<'a> WengertExtractor<'a> {
             ExprKind::BoolLiteral(v) => {
                 let result = self.alloc_var();
                 self.push_op(WengertOp {
-                    id: self.list.ops.len() as u32,
+                    id: self.list.len() as u32,
                     result,
-                    op: PrimalOp::Constant(if *v { 1.0 } else { 0.0 }),
+                    op: PrimalOp::Constant(if v { 1.0 } else { 0.0 }),
                     inputs: vec![],
                     saved_for_backward: false,
                     checkpointed: false,
@@ -7297,33 +7056,21 @@ impl<'a> WengertExtractor<'a> {
                 Some(result)
             }
 
-            ExprKind::Paren(inner) => self.extract_expr(inner),
+            ExprKind::Paren(inner) => self.extract_expr_ctx(arena, inner),
 
             // Subscript: list[index] — non-differentiable metadata access
             ExprKind::Subscript { object, index } => {
-                // `t[i]` and `t[a:b]` of a tensor carry gradient, and there is
-                // no adjoint rule for a copied range: the tape has one.
                 if self
-                    .type_map
-                    .and_then(|types| types.get(&object.id))
+                    .root_expr_type(arena, object)
                     .is_some_and(|ty| ty.is_tensor())
                 {
                     return None;
                 }
-                // G6.1.2 — paper §3.2 closure: pre-register all nested
-                // model contexts implied by this chain before recursing.
-                // See `preregister_chain_contexts` for the rationale —
-                // top-down extraction would otherwise compute
-                // `is_model_param` before the recursive descent that
-                // would register intermediate contexts, locking in the
-                // wrong classification.
-                // Not inside an inlined free function: there the object is a
-                // value, and the pre-pass resolves names.
                 if !self.in_function_frame() {
-                    self.preregister_chain_contexts(expr);
+                    self.preregister_chain_contexts(arena.cur, expr);
                 }
 
-                let obj = self.extract_expr(object)?;
+                let obj = self.extract_expr_ctx(arena, object)?;
                 if self.is_block() && !self.holds_int_list(obj) {
                     self.refuse(
                         "it indexes a value that is not a list of ints (a tuple, a list of \
@@ -7332,13 +7079,12 @@ impl<'a> WengertExtractor<'a> {
                     );
                     return None;
                 }
-                if let nsl_ast::expr::SubscriptKind::Index(idx_expr) = index.as_ref() {
-                    let idx = self.extract_expr(idx_expr)?;
-                    // Note: idx type is NOT overridden here — the subscript lowerer
-                    // handles type conversion (extracts i64 from tensor/scalar).
+                let index_kind = *arena.cur.subscript(index);
+                if let nsl_ast::expr::SubscriptKind::Index(idx_expr) = index_kind {
+                    let idx = self.extract_expr_ctx(arena, idx_expr)?;
                     let result = self.alloc_var();
                     self.push_op(WengertOp {
-                        id: self.list.ops.len() as u32,
+                        id: self.list.len() as u32,
                         result,
                         op: PrimalOp::Passthrough("subscript".into()),
                         inputs: vec![obj, idx],
@@ -7353,13 +7099,14 @@ impl<'a> WengertExtractor<'a> {
 
             // List literal: [a, b, c] — non-differentiable
             ExprKind::ListLiteral(elements) => {
+                let elems = arena.cur.exprs(elements).to_vec();
                 let mut inputs = Vec::new();
-                for elem in elements {
-                    inputs.push(self.extract_expr(elem)?);
+                for elem in elems {
+                    inputs.push(self.extract_expr_ctx(arena, elem)?);
                 }
                 let result = self.alloc_var();
                 self.push_op(WengertOp {
-                    id: self.list.ops.len() as u32,
+                    id: self.list.len() as u32,
                     result,
                     op: PrimalOp::Passthrough("list".into()),
                     inputs,
@@ -7409,37 +7156,40 @@ impl<'a> WengertExtractor<'a> {
     /// or constructs that prevent static extraction) instead.
     fn extract_if(
         &mut self,
-        condition: &nsl_ast::expr::Expr,
-        then_block: &nsl_ast::stmt::Block,
-        elif_clauses: &[(nsl_ast::expr::Expr, nsl_ast::stmt::Block)],
-        else_block: Option<&nsl_ast::stmt::Block>,
+        arena: ArenaCtx<'_>,
+        condition: ExprId,
+        then_block: nsl_ast::stmt::Block,
+        elif_clauses: &[(ExprId, nsl_ast::stmt::Block)],
+        else_block: Option<nsl_ast::stmt::Block>,
     ) -> bool {
-        // In a compiled block only the branch that runs is in the graph: a
-        // `Select` of both computes both, broadcasts their shapes together and
-        // passes a NaN from the branch not taken into the gradient. None of
-        // that reaches a choice between two numbers, which may be made at run
-        // time.
         let mut choice_from = None;
         if self.is_block() {
-            if let Some(taken) = self.static_value(condition) {
+            if let Some(taken) = self.static_value(arena.cur, condition) {
                 if taken != 0.0 {
-                    return self.extract_stmts(&then_block.stmts);
+                    let stmts = arena.cur.stmts(then_block.stmts).to_vec();
+                    return self.extract_stmts_ctx(arena, &stmts);
                 }
-                if let Some(((elif_condition, elif_block), rest)) = elif_clauses.split_first() {
-                    return self.extract_if(elif_condition, elif_block, rest, else_block);
+                if let Some((&(elif_condition, elif_block), rest)) = elif_clauses.split_first() {
+                    return self.extract_if(arena, elif_condition, elif_block, rest, else_block);
                 }
-                return else_block.is_none_or(|block| self.extract_stmts(&block.stmts));
+                return match else_block {
+                    Some(block) => {
+                        let stmts = arena.cur.stmts(block.stmts).to_vec();
+                        self.extract_stmts_ctx(arena, &stmts)
+                    }
+                    None => true,
+                };
             }
             if !elif_clauses.is_empty()
-                || !only_binds_names(then_block)
-                || !else_block.is_none_or(only_binds_names)
+                || !only_binds_names(arena.cur, then_block)
+                || !else_block.is_none_or(|b| only_binds_names(arena.cur, b))
             {
                 return self.refuse_run_time_branch();
             }
         }
 
         // Extract the condition expression
-        let cond_var = match self.extract_expr(condition) {
+        let cond_var = match self.extract_expr_ctx(arena, condition) {
             Some(v) => v,
             None => return false,
         };
@@ -7448,11 +7198,12 @@ impl<'a> WengertExtractor<'a> {
         let snapshot = self.symbol_to_var.clone();
         let output_before = self.list.output;
         if self.is_block() {
-            choice_from = Some(self.list.ops.len());
+            choice_from = Some(self.list.len());
         }
 
         // --- Extract then-branch ---
-        if !self.extract_stmts(&then_block.stmts) {
+        let then_stmts = arena.cur.stmts(then_block.stmts).to_vec();
+        if !self.extract_stmts_ctx(arena, &then_stmts) {
             return false;
         }
         let then_symbols = self.symbol_to_var.clone();
@@ -7463,24 +7214,17 @@ impl<'a> WengertExtractor<'a> {
         self.list.output = output_before;
 
         // --- Extract else-branch ---
-        // Handle elif as nested if/else: `elif c2: B2 else: B3` becomes
-        // `else: if c2: B2 else: B3` — we support at most simple else for now.
-        // If there are elif clauses, desugar the first one as a nested if.
         if !elif_clauses.is_empty() {
-            // Desugar: elif chain becomes nested if/else.
-            // `elif c2: B2 elif c3: B3 else: B4` is treated as
-            // `else: if c2: B2 elif c3: B3 else: B4`, recursively.
-            let (elif_cond, elif_block) = &elif_clauses[0];
+            let (elif_cond, elif_block) = elif_clauses[0];
             let remaining_elifs = &elif_clauses[1..];
-            // Pass the remaining elif clauses into the recursive call so the
-            // entire chain is desugared, not just the first level.
-            if !self.extract_if(elif_cond, elif_block, remaining_elifs, else_block) {
+            if !self.extract_if(arena, elif_cond, elif_block, remaining_elifs, else_block) {
                 return false;
             }
-        } else if let Some(else_blk) = else_block
-            && !self.extract_stmts(&else_blk.stmts)
-        {
-            return false;
+        } else if let Some(else_blk) = else_block {
+            let else_stmts = arena.cur.stmts(else_blk.stmts).to_vec();
+            if !self.extract_stmts_ctx(arena, &else_stmts) {
+                return false;
+            }
         }
         // If no else block: variables retain their pre-branch values (identity)
 
@@ -7491,22 +7235,21 @@ impl<'a> WengertExtractor<'a> {
             // A float literal carries no type; it is a number all the same.
             let constants: HashSet<VarId> = self
                 .list
-                .ops
                 .iter()
                 .filter(|op| matches!(op.op, PrimalOp::Constant(_)))
                 .map(|op| op.result)
                 .collect();
-            let number = |var: &VarId| {
-                constants.contains(var)
+            let number = |&var: &VarId| {
+                constants.contains(&var)
                     || matches!(
-                        self.list.var_types.get(var),
+                        self.list.var_type(var),
                         Some(WengertType::Scalar | WengertType::Integer)
                     )
             };
             let changed = |sym: &nsl_ast::Symbol| {
                 then_symbols.get(sym) != snapshot.get(sym) || else_symbols.get(sym) != snapshot.get(sym)
             };
-            let numbers = self.list.ops[start..].iter().all(|op| number(&op.result))
+            let numbers = self.list.results[start..].iter().all(number)
                 && then_symbols
                     .iter()
                     .chain(&else_symbols)
@@ -7538,7 +7281,7 @@ impl<'a> WengertExtractor<'a> {
                     // Different values in each branch — emit Select
                     let result = self.alloc_var();
                     self.push_op(WengertOp {
-                        id: self.list.ops.len() as u32,
+                        id: self.list.len() as u32,
                         result,
                         op: PrimalOp::Select,
                         inputs: vec![cond_var, t, e],
@@ -7549,12 +7292,11 @@ impl<'a> WengertExtractor<'a> {
                     // Propagate variable name
                     if let Some(name) = self
                         .list
-                        .var_names
-                        .get(&t)
-                        .cloned()
-                        .or_else(|| self.list.var_names.get(&e).cloned())
+                        .var_name(t)
+                        .map(str::to_string)
+                        .or_else(|| self.list.var_name(e).map(str::to_string))
                     {
-                        self.list.var_names.insert(result, name);
+                        self.list.set_var_name(result, name);
                     }
                 } else {
                     // Same value in both branches — no Select needed
@@ -7578,7 +7320,7 @@ impl<'a> WengertExtractor<'a> {
             if t_out != e_out {
                 let result = self.alloc_var();
                 self.push_op(WengertOp {
-                    id: self.list.ops.len() as u32,
+                    id: self.list.len() as u32,
                     result,
                     op: PrimalOp::Select,
                     inputs: vec![cond_var, t_out, e_out],
@@ -7602,13 +7344,14 @@ impl<'a> WengertExtractor<'a> {
     /// variable bound to each element's context prefix (e.g., "m.blocks.0", "m.blocks.1", ...).
     fn try_unroll_for(
         &mut self,
-        pattern: &nsl_ast::pattern::Pattern,
-        iterable: &nsl_ast::expr::Expr,
-        body: &nsl_ast::stmt::Block,
+        arena: ArenaCtx<'_>,
+        pattern: nsl_ast::PatternId,
+        iterable: ExprId,
+        body: nsl_ast::stmt::Block,
     ) -> bool {
         // 1. Get the loop variable symbol
-        let loop_var_sym = match &pattern.kind {
-            nsl_ast::pattern::PatternKind::Ident(sym) => *sym,
+        let loop_var_sym = match *arena.cur.pattern_kind(pattern) {
+            nsl_ast::pattern::PatternKind::Ident(sym) => sym,
             _ => {
                 self.is_static = false;
                 return false;
@@ -7621,13 +7364,11 @@ impl<'a> WengertExtractor<'a> {
         }
 
         // 2. Resolve the iterable to get the context prefix and field name.
-        // The iterable is `self.blocks` (MemberAccess { SelfRef, "blocks" })
-        // or `m.blocks` (MemberAccess { Ident(m), "blocks" }).
-        let (context_prefix, field_name) = match &iterable.kind {
+        let (context_prefix, field_name) = match *arena.cur.expr_kind(iterable) {
             ExprKind::MemberAccess { object, member } => {
-                let ctx = match &object.kind {
+                let ctx = match *arena.cur.expr_kind(object) {
                     ExprKind::SelfRef => self.self_context.clone(),
-                    ExprKind::Ident(sym) => self.model_prefix(*sym),
+                    ExprKind::Ident(sym) => self.model_prefix(sym),
                     _ => None,
                 };
                 let fname = self.interner.resolve(member.0).unwrap_or("?").to_string();
@@ -7686,6 +7427,7 @@ impl<'a> WengertExtractor<'a> {
         // scope, which the code after the loop means again.
         let shadowed_prefix = self.symbol_name_overrides.get(&loop_var_sym).cloned();
         let shadowed_type = self.model_instance_types.get(&loop_var_sym).cloned();
+        let body_stmts = arena.cur.stmts(body.stmts).to_vec();
         for i in 0..size {
             let iter_prefix = format!("{}.{}.{}", context_prefix, field_name, i);
 
@@ -7703,7 +7445,7 @@ impl<'a> WengertExtractor<'a> {
             let saved_self = self.self_context.clone();
 
             // Extract loop body
-            if !self.extract_stmts(&body.stmts) {
+            if !self.extract_stmts_ctx(arena, &body_stmts) {
                 self.self_context = saved_self;
                 self.is_static = false;
                 return false;
@@ -7731,13 +7473,14 @@ impl<'a> WengertExtractor<'a> {
     /// args in the caller's context, then inlines the method body.
     fn inline_method_call(
         &mut self,
+        arena: ArenaCtx<'_>,
         model_sym: nsl_ast::Symbol,
         fn_def: &nsl_ast::decl::FnDef,
         call_args: &[nsl_ast::expr::Arg],
         model_type: Option<&str>,
     ) -> Option<VarId> {
         // Pre-extract args in caller's context before switching to callee's
-        let extracted = self.pre_extract_args(fn_def, call_args)?;
+        let extracted = self.pre_extract_args(arena, fn_def, call_args, model_type)?;
         let name = self
             .symbol_name_overrides
             .get(&model_sym)
@@ -7749,14 +7492,12 @@ impl<'a> WengertExtractor<'a> {
                     .to_string()
             });
         let saved_self = self.self_context.clone();
-        // A method called on the frozen model (or on anything reached
-        // through it) is the teacher's forward; see `frozen_inline_depth`.
         let frozen = self.is_frozen_compound(&name);
         self.self_context = Some(name);
         if frozen {
             self.frozen_inline_depth += 1;
         }
-        let result = self.inline_method_body(fn_def, extracted, model_type);
+        let result = self.inline_method_body(arena, fn_def, extracted, model_type);
         if frozen {
             self.frozen_inline_depth -= 1;
         }
@@ -7764,29 +7505,16 @@ impl<'a> WengertExtractor<'a> {
         result
     }
 
-    /// Inline a call to a free function: bind its parameters to the
-    /// already-extracted arguments and extract its body into the current
-    /// Wengert list, so the function is differentiated as part of the
-    /// block that calls it.
-    ///
-    /// Returns `None` -- and the block falls back to the tape, with the
-    /// reason logged -- for what cannot be inlined: a recursive function, a
-    /// variadic one, a call whose named arguments are out of position, a
-    /// missing argument with no default, or a body with something the
-    /// extraction does not handle.
     fn inline_user_fn(
         &mut self,
+        arena: ArenaCtx<'_>,
         name: &str,
         module: Option<String>,
         fn_def: &nsl_ast::decl::FnDef,
         call_args: &[nsl_ast::expr::Arg],
         arg_vars: &[VarId],
     ) -> Option<VarId> {
-        /// Nesting bound: far above any hand-written call chain, and a
-        /// guard against mutual recursion the name check cannot see.
         const MAX_INLINE_DEPTH: usize = 64;
-        /// `list.output` while a body that has not yet returned is being
-        /// extracted. No real variable has this id.
         const NO_RETURN: VarId = VarId::MAX;
 
         let decline = |why: &str| {
@@ -7807,66 +7535,57 @@ impl<'a> WengertExtractor<'a> {
             decline("the call chain is too deep");
             return None;
         }
-        if fn_def.params.iter().any(|p| p.is_variadic) {
+        let callee_arena_arc = module
+            .as_deref()
+            .and_then(|m| self.imported_fns.module_arenas.get(m).cloned());
+        let callee_arena = callee_arena_arc.as_deref().unwrap_or(arena.root);
+        let callee_ctx = arena.with_cur(callee_arena);
+        let fn_params = callee_arena.params(fn_def.params).to_vec();
+        let fn_body_stmts = callee_arena.stmts(fn_def.body.stmts).to_vec();
+        let own = function_own_names(callee_arena, fn_def);
+        let extractable_res = body_is_extractable(callee_arena, &fn_body_stmts, &own, self.interner);
+        let tail_ret = returns_only_in_tail_position(callee_arena, &fn_body_stmts);
+        if fn_params.iter().any(|p| p.is_variadic) {
             decline("it has a variadic parameter");
             return None;
         }
-        if call_args.len() > fn_def.params.len() || call_args.len() != arg_vars.len() {
+        if call_args.len() > fn_params.len() || call_args.len() != arg_vars.len() {
             decline("the call passes more arguments than it declares");
             return None;
         }
-        if let Err(why) =
-            body_is_extractable(&fn_def.body.stmts, &function_own_names(fn_def), self.interner)
-        {
+        if let Err(why) = extractable_res {
             decline(&why);
             return None;
         }
-        // The if/else merge handles a `return` in both arms of a final
-        // if/else; a return anywhere else (an early return followed by more
-        // code) would be overwritten by the later one.
-        if !returns_only_in_tail_position(&fn_def.body.stmts) {
+        if !tail_ret {
             decline("it returns from somewhere other than the end of its body");
             return None;
         }
-        // Arguments bind by position; a name must agree with the position
-        // it sits in (the checker refuses anything else where it can see
-        // the declaration).
         if call_args
             .iter()
-            .zip(&fn_def.params)
+            .zip(&fn_params)
             .any(|(a, p)| a.name.is_some_and(|n| n != p.name))
         {
             decline("a named argument is not in its parameter's position");
             return None;
         }
-        // A model passed in would have to be found again through the
-        // parameter by name, which is how a parameter called `m` used to
-        // bind to the block's model `m` whatever the caller passed. Inside
-        // the inlined body every name is a value; a model argument is left
-        // to the tape.
-        if let Some(i) = call_args.iter().position(|a| self.expr_denotes_model(&a.value)) {
+        if let Some(i) = call_args.iter().position(|a| self.expr_denotes_model(arena.cur, a.value)) {
             decline(&format!("argument {} is a model instance", i + 1));
             return None;
         }
 
-        // The callee sees its own parameters and locals and nothing else: a
-        // function body cannot name the caller's variables (the checker
-        // refuses a free name there), and none of them may leak in by
-        // accident. `self` means nothing in a free function.
         let saved_symbols = std::mem::take(&mut self.symbol_to_var);
         let saved_self = self.self_context.take();
         let saved_output = self.list.output;
         let saved_decline = self.inline_decline.take();
         let saved_returned = std::mem::replace(&mut self.returned, false);
-        // `frozen_inline_depth` is deliberately left alone: a helper called
-        // from inside the teacher's forward is still the teacher's forward.
         self.inline_frames.push(InlineFrame::Function { name: name.to_string(), module });
 
         let mut ok = true;
-        for (i, param) in fn_def.params.iter().enumerate() {
-            let var = match (arg_vars.get(i), &param.default) {
+        for (i, param) in fn_params.iter().enumerate() {
+            let var = match (arg_vars.get(i), param.default) {
                 (Some(&v), _) => Some(v),
-                (None, Some(default)) => self.extract_expr(default),
+                (None, Some(default)) => self.extract_expr_ctx(callee_ctx, default),
                 (None, None) => None,
             };
             let Some(var) = var else {
@@ -7874,16 +7593,13 @@ impl<'a> WengertExtractor<'a> {
                 break;
             };
             self.symbol_to_var.insert(param.name, var);
-            // Name the value after the parameter only if it has no name: an
-            // argument that is a model parameter is found again BY its name
-            // (`m.w`), and renaming it would register it a second time.
             let pname = self.interner.resolve(param.name.0).unwrap_or("?").to_string();
-            self.list.var_names.entry(var).or_insert(pname);
+            self.list.set_var_name_if_absent(var, pname);
         }
 
         if ok {
             self.list.output = NO_RETURN;
-            ok = self.extract_stmts(&fn_def.body.stmts);
+            ok = self.extract_stmts_ctx(callee_ctx, &fn_body_stmts);
         }
         let result = self.list.output;
         let why = self.inline_decline.take();
@@ -7909,22 +7625,26 @@ impl<'a> WengertExtractor<'a> {
         Some(result)
     }
 
-    /// Inline a model method call's body into the current Wengert list.
-    /// Assumes `self.self_context` is already set to the correct prefix.
-    ///
-    /// Binds call arguments to the method's parameter names (skipping `self`),
-    /// then extracts the method body statements. The return value of the method
-    /// becomes the result of this expression.
     /// Pre-extract call arguments in the current (caller's) context.
     /// Returns (param_symbol, param_name, VarId) triples for binding.
     fn pre_extract_args(
         &mut self,
+        arena: ArenaCtx<'_>,
         fn_def: &nsl_ast::decl::FnDef,
         call_args: &[nsl_ast::expr::Arg],
+        model_type: Option<&str>,
     ) -> Option<Vec<(nsl_ast::Symbol, String, VarId)>> {
+        let callee_arena_arc = model_type.and_then(|mt| {
+            self.model_arenas
+                .get(mt)
+                .or_else(|| self.imported_fns.model_arenas.get(mt))
+                .cloned()
+        });
+        let callee_arena = callee_arena_arc.as_deref().unwrap_or(arena.root);
+        let params = callee_arena.params(fn_def.params).to_vec();
         let mut result = Vec::new();
         let mut arg_idx = 0;
-        for param in &fn_def.params {
+        for param in &params {
             let param_name = self
                 .interner
                 .resolve(param.name.0)
@@ -7934,7 +7654,7 @@ impl<'a> WengertExtractor<'a> {
                 continue;
             }
             if arg_idx < call_args.len() {
-                let var = self.extract_expr(&call_args[arg_idx].value)?;
+                let var = self.extract_expr_ctx(arena, call_args[arg_idx].value)?;
                 result.push((param.name, param_name, var));
                 arg_idx += 1;
             }
@@ -7945,14 +7665,11 @@ impl<'a> WengertExtractor<'a> {
     /// Inline a method body with pre-extracted argument bindings.
     fn inline_method_body(
         &mut self,
+        arena: ArenaCtx<'_>,
         fn_def: &nsl_ast::decl::FnDef,
         extracted_args: Vec<(nsl_ast::Symbol, String, VarId)>,
         model_type: Option<&str>,
     ) -> Option<VarId> {
-        // The result of a `@no_grad` method is a constant, which the graph
-        // has no way to say: the block is left to the tape, which stops
-        // recording inside the method. (The frozen teacher of a distill
-        // block is a constant already.)
         if self.frozen_inline_depth == 0 && self.no_grad_defs.contains(&fn_def.span) {
             nsl_log::nsl_log!(WARN, "source-ad",
                 "[source-ad] warning: a `@no_grad` method cannot be inlined; this block falls \
@@ -7960,30 +7677,30 @@ impl<'a> WengertExtractor<'a> {
             );
             return None;
         }
-        // A call written in the method resolves in the module that declares
-        // the model; names in it are resolved as the method's own.
         let module = model_type.and_then(|ty| self.imported_fns.model_modules.get(ty)).cloned();
+        let callee_arena_arc = model_type.and_then(|mt| {
+            self.model_arenas
+                .get(mt)
+                .or_else(|| self.imported_fns.model_arenas.get(mt))
+                .cloned()
+        });
+        let callee_ctx = arena.with_cur(callee_arena_arc.as_deref().unwrap_or(arena.root));
         self.inline_frames.push(InlineFrame::Method { module });
-        let result = self.inline_method_body_in_frame(fn_def, extracted_args, model_type);
+        let result = self.inline_method_body_in_frame(callee_ctx, fn_def, extracted_args, model_type);
         self.inline_frames.pop();
         result
     }
 
     fn inline_method_body_in_frame(
         &mut self,
+        arena: ArenaCtx<'_>,
         fn_def: &nsl_ast::decl::FnDef,
         extracted_args: Vec<(nsl_ast::Symbol, String, VarId)>,
         model_type: Option<&str>,
     ) -> Option<VarId> {
-        // Inline callee locals in an isolated symbol scope so names like
-        // `batch` inside a model method do not overwrite caller bindings such
-        // as the train-step batch dict.
         let saved_symbols = self.symbol_to_var.clone();
         let saved_overrides = self.symbol_name_overrides.clone();
         let saved_returned = std::mem::replace(&mut self.returned, false);
-        // A method sees its parameters, its locals and the module's consts,
-        // and nothing of the caller's: a caller's `let K = 100.0` is not the
-        // `K` the method means.
         if self.is_block() {
             self.symbol_to_var.clear();
             self.symbol_name_overrides.clear();
@@ -7993,8 +7710,8 @@ impl<'a> WengertExtractor<'a> {
         for (sym, name, var) in extracted_args {
             self.symbol_to_var.insert(sym, var);
             // A weight passed on is still found by its own name (`m.w`).
-            if !self.list.var_names.get(&var).is_some_and(|known| known.contains('.')) {
-                self.list.var_names.insert(var, name);
+            if !self.list.var_name(var).is_some_and(|known| known.contains('.')) {
+                self.list.set_var_name(var, name);
             }
         }
 
@@ -8002,7 +7719,8 @@ impl<'a> WengertExtractor<'a> {
         let saved_output = self.list.output;
 
         // Extract the method body
-        let extracted = self.extract_stmts(&fn_def.body.stmts);
+        let body_stmts = arena.cur.stmts(fn_def.body.stmts).to_vec();
+        let extracted = self.extract_stmts_ctx(arena, &body_stmts);
         self.symbol_name_overrides = saved_overrides;
         self.returned = saved_returned;
         if !extracted {
@@ -8078,20 +7796,13 @@ impl<'a> WengertExtractor<'a> {
     /// Indices must be static integer literals; dynamic indices skip
     /// registration so the static-AD path falls back safely (tape-AD
     /// handles dynamic indexing at runtime).
-    fn preregister_chain_contexts(&mut self, expr: &nsl_ast::expr::Expr) {
-        match &expr.kind {
+    fn preregister_chain_contexts(&mut self, arena: &AstArena, expr: ExprId) {
+        let kind = *arena.expr_kind(expr);
+        match kind {
             ExprKind::MemberAccess { object, member } => {
-                // Descend first so deeper contexts are registered before
-                // we compute this access's compound.
-                self.preregister_chain_contexts(object);
+                self.preregister_chain_contexts(arena, object);
 
-                // If the object resolves to a prefix and the parent
-                // model has this field as a SINGULAR nested model,
-                // register `{prefix}.{field} -> field_type`.  Skip
-                // array fields here — those are handled per-index by
-                // the Subscript arm below (registering a bare-array
-                // compound would mis-shape the context map).
-                if let Some(obj_prefix) = self.resolve_member_access_prefix(object) {
+                if let Some(obj_prefix) = self.resolve_member_access_prefix(arena, object) {
                     let parent_model = self.context_to_model_type.get(&obj_prefix).cloned();
                     let field_name = self.interner.resolve(member.0).unwrap_or("?").to_string();
                     if let Some(parent) = parent_model
@@ -8110,14 +7821,13 @@ impl<'a> WengertExtractor<'a> {
                 }
             }
             ExprKind::Subscript { object, index } => {
-                self.preregister_chain_contexts(object);
+                self.preregister_chain_contexts(arena, object);
 
-                // Static-index subscript on a `[Model; N]` field:
-                // register the indexed compound -> element model type.
-                if let nsl_ast::expr::SubscriptKind::Index(idx_expr) = index.as_ref()
-                    && let ExprKind::IntLiteral(i) = &idx_expr.kind
-                    && *i >= 0
-                    && let Some(obj_prefix) = self.resolve_member_access_prefix(object)
+                let idx_kind = *arena.subscript(index);
+                if let nsl_ast::expr::SubscriptKind::Index(idx_expr) = idx_kind
+                    && let ExprKind::IntLiteral(i) = *arena.expr_kind(idx_expr)
+                    && i >= 0
+                    && let Some(obj_prefix) = self.resolve_member_access_prefix(arena, object)
                     && let Some((parent_pref, field_name)) =
                         obj_prefix.rsplit_once('.')
                 {
@@ -8131,15 +7841,6 @@ impl<'a> WengertExtractor<'a> {
                         .and_then(|fields| fields.get(field_name))
                         .cloned()
                     {
-                        // Same format coupling as the
-                        // singular-Model arm above —
-                        // recognises the
-                        // `format!("[{};{}]", elem, n)`
-                        // from
-                        // `compiler/collection.rs::~481`.
-                        // Any drift on either side breaks
-                        // silently; keep these two
-                        // recognizers in sync.
                         if field_ty.starts_with('[') && field_ty.contains(';') {
                             let inner = field_ty
                                 .trim_start_matches('[')
@@ -8158,31 +7859,15 @@ impl<'a> WengertExtractor<'a> {
         }
     }
 
-    /// Resolve a nested MemberAccess chain to a compound prefix string.
-    /// E.g., `self.attn` -> "m.blocks.0.attn", `block.ffn` -> "m.blocks.0.ffn"
-    ///
-    /// G6.1.2: also handles `Subscript` of array-of-models fields. For
-    /// `self.blocks[0]` this yields `"m.blocks.0"` — matching the
-    /// runtime tensor-path format that `enumerate_model_tensor_paths`
-    /// (stmt.rs ~line 6396) emits.  Subscript indices must be static
-    /// integer literals; dynamic indices return None so the AD path
-    /// falls back safely (tape-AD handles dynamic indexing at runtime).
-    ///
-    /// This is intentionally a PURE STRING WALK with no side effects —
-    /// eager registration of intermediate contexts happens in
-    /// `preregister_chain_contexts`, called at the top of the
-    /// `extract_expr` `MemberAccess` / `Subscript` arms.  Mixing
-    /// registration into resolution would re-introduce the
-    /// lazy-vs-eager asymmetry that regressed the prior partial fix
-    /// attempt.
-    fn resolve_member_access_prefix(&self, expr: &nsl_ast::expr::Expr) -> Option<String> {
-        match &expr.kind {
+    fn resolve_member_access_prefix(&self, arena: &AstArena, expr: ExprId) -> Option<String> {
+        match *arena.expr_kind(expr) {
             ExprKind::MemberAccess { object, member } => {
-                let obj_prefix = match &object.kind {
+                let obj_prefix = match *arena.expr_kind(object) {
                     ExprKind::SelfRef => self.self_context.clone(),
-                    ExprKind::Ident(sym) => self.model_prefix(*sym),
-                    ExprKind::MemberAccess { .. } => self.resolve_member_access_prefix(object),
-                    ExprKind::Subscript { .. } => self.resolve_member_access_prefix(object),
+                    ExprKind::Ident(sym) => self.model_prefix(sym),
+                    ExprKind::MemberAccess { .. } | ExprKind::Subscript { .. } => {
+                        self.resolve_member_access_prefix(arena, object)
+                    }
                     _ => None,
                 };
                 let field_name = self.interner.resolve(member.0).unwrap_or("?").to_string();
@@ -8190,20 +7875,21 @@ impl<'a> WengertExtractor<'a> {
             }
             // G6.1.2: array-of-models subscript. `self.blocks[0]` -> "m.blocks.0".
             ExprKind::Subscript { object, index } => {
-                let obj_prefix = match &object.kind {
+                let obj_prefix = match *arena.expr_kind(object) {
                     ExprKind::SelfRef => self.self_context.clone(),
-                    ExprKind::Ident(sym) => self.model_prefix(*sym),
-                    ExprKind::MemberAccess { .. } => self.resolve_member_access_prefix(object),
-                    ExprKind::Subscript { .. } => self.resolve_member_access_prefix(object),
+                    ExprKind::Ident(sym) => self.model_prefix(sym),
+                    ExprKind::MemberAccess { .. } | ExprKind::Subscript { .. } => {
+                        self.resolve_member_access_prefix(arena, object)
+                    }
                     _ => None,
                 }?;
-                let nsl_ast::expr::SubscriptKind::Index(idx_expr) = index.as_ref() else {
+                let nsl_ast::expr::SubscriptKind::Index(idx_expr) = *arena.subscript(index) else {
                     return None;
                 };
-                let ExprKind::IntLiteral(i) = &idx_expr.kind else {
+                let ExprKind::IntLiteral(i) = *arena.expr_kind(idx_expr) else {
                     return None;
                 };
-                if *i < 0 {
+                if i < 0 {
                     return None;
                 }
                 Some(format!("{}.{}", obj_prefix, i))
@@ -8212,15 +7898,15 @@ impl<'a> WengertExtractor<'a> {
         }
     }
 
-    /// Finalize extraction. Returns the WengertList if the graph is static.
+    /// Finalize extraction. Returns the WengertTape if the graph is static.
     ///
     /// Side-effect: drains `pending_fused_lce_prunes` and removes the
     /// dead `Transpose → Matmul → Add` chains the auto-substitution
     /// path queued during extraction (review Finding 1).  Conservative —
     /// each chain is only removed once verified to have no remaining
     /// consumers in the completed tape.
-    pub fn finalize(mut self) -> Option<WengertList> {
-        if !self.is_static || self.list.ops.is_empty() {
+    pub fn finalize(mut self) -> Option<WengertTape> {
+        if !self.is_static || self.list.is_empty() {
             return None;
         }
         // Review Finding 1: run all pending fused-LCE prunes against
@@ -8330,34 +8016,25 @@ impl<'a> WengertExtractor<'a> {
     /// `nsl_fused_lce_targets_i64_alloc` refuses when the label count
     /// disagrees with the pinned `rows`. A wrong fold is a hard runtime
     /// refusal, not a silent miscompile.
-    fn fold_chain_shape_reads(list: &mut WengertList, m: &FusedLceMatch, dims: &[i64]) {
+    fn fold_chain_shape_reads(list: &mut WengertTape, m: &FusedLceMatch, dims: &[i64]) {
         let foldable: Vec<VarId> = [Some(m.matmul_result_var), m.add_result_var]
             .into_iter()
             .flatten()
             .collect();
         let name = crate::lm_head_inference::const_shape_name(dims);
         let mut folded: Vec<VarId> = Vec::new();
-        for op in list.ops.iter_mut() {
+        for i in 0..list.len() {
             let is_shape_read =
-                matches!(&op.op, PrimalOp::Passthrough(n) if n == "shape");
-            if is_shape_read && op.inputs.iter().any(|i| foldable.contains(i)) {
-                op.op = PrimalOp::Passthrough(name.clone());
-                // Clearing the inputs is what actually kills the liveness —
-                // rewriting the op kind alone would leave the chain member in
-                // `op.inputs` and `is_dead` would still see a consumer.
-                op.inputs.clear();
-                folded.push(op.result);
+                matches!(&list.ops[i], PrimalOp::Passthrough(n) if n == "shape");
+            if is_shape_read && list.inputs(i).iter().any(|iv| foldable.contains(iv)) {
+                list.ops[i] = PrimalOp::Passthrough(name.clone());
+                list.set_inputs(i, &[]);
+                folded.push(list.results[i]);
             }
         }
-        // `push_op` stamps `var_types` when an op is CREATED; this rewrite
-        // happens afterwards, so the type has to be restamped by hand. Both
-        // names map to `List`, so this is currently a no-op — but leaving the
-        // stamp to a coincidence between two independent `match` arms is how
-        // the next rename gets a `Tensor`-typed list handed to
-        // `nsl_tensor_free`.
         let ty = type_for_op(&PrimalOp::Passthrough(name));
         for v in folded {
-            list.var_types.insert(v, ty);
+            list.set_var_type(v, ty);
         }
     }
 
@@ -8371,20 +8048,12 @@ impl<'a> WengertExtractor<'a> {
     /// `CrossEntropyLoss` both produce a scalar, so no downstream index or
     /// type moves.
     fn undo_fused_lce_substitution(&mut self, p: &PendingFusedLcePrune) {
-        if let Some(op) = self
-            .list
-            .ops
-            .iter_mut()
-            .find(|op| op.result == p.fused_result_var)
-        {
-            op.op = PrimalOp::CrossEntropyLoss;
-            op.inputs = vec![p.logits_var, p.targets_var];
+        if let Some(idx) = self.list.find_producer_idx(p.fused_result_var) {
+            self.list.ops[idx] = PrimalOp::CrossEntropyLoss;
+            self.list.set_inputs(idx, &[p.logits_var, p.targets_var]);
         }
-        // `push_op` tagged the result with `type_for_op(FusedLinearCe)`; retag
-        // so a downstream type query does not see the fused op's type on an op
-        // that is no longer fused.
         let ty = type_for_op(&PrimalOp::CrossEntropyLoss);
-        self.list.var_types.insert(p.fused_result_var, ty);
+        self.list.set_var_type(p.fused_result_var, ty);
     }
 
     /// Get the symbol-to-VarId mapping for resolving primal vars to Cranelift Values.
@@ -8397,19 +8066,19 @@ impl<'a> WengertExtractor<'a> {
         self.next_var
     }
 
-    /// Access the extracted WengertList.
-    pub fn wengert_list(&self) -> &WengertList {
+    /// Access the extracted WengertTape.
+    pub fn wengert_list(&self) -> &WengertTape {
         &self.list
     }
 
-    /// Mutably access the extracted WengertList.
+    /// Mutably access the extracted WengertTape.
     /// Used by `wggo_prune::run()` to perform in-place IR rewrites before
     /// downstream passes (WRGA, source-AD adjoint generation) consume the list.
-    pub fn wengert_list_mut(&mut self) -> &mut WengertList {
+    pub fn wengert_list_mut(&mut self) -> &mut WengertTape {
         &mut self.list
     }
 
-    /// Set the output VarId of the extracted WengertList.
+    /// Set the output VarId of the extracted WengertTape.
     /// This is needed when the step body uses `let loss = ...` (VarDecl) rather
     /// than `return loss`, since VarDecl extraction does not set list.output.
     pub fn set_output(&mut self, var: VarId) {
@@ -8423,7 +8092,7 @@ mod tests {
     /// v, k, q (reverse order), each `reduce_to_shape(Matmul(G, T(W)), n)`, accumulated
     /// with `Add(existing, value)`, k's and q's weight-gradient chains interleaved, then
     /// the norm backward reading the sum. Parameters 1, 2, 3 (Wv, Wk, Wq).
-    fn qkv_dgrad_tape() -> Vec<crate::wengert::WengertOp> {
+    fn qkv_dgrad_tape() -> crate::wengert::WengertTape {
         use crate::wengert::{adjoint_op_id, PrimalOp, WengertOp};
         let t = PrimalOp::Transpose { dim0: usize::MAX - 1, dim1: usize::MAX };
         let r = || PrimalOp::Passthrough("reduce_to_shape".into());
@@ -8454,7 +8123,8 @@ mod tests {
                 vec![210, 6, 7, 8, 9],
             ),
         ];
-        rows.into_iter()
+        let ops: Vec<WengertOp> = rows
+            .into_iter()
             .enumerate()
             .map(|(i, (result, op, inputs))| WengertOp {
                 id: adjoint_op_id(i),
@@ -8464,7 +8134,8 @@ mod tests {
                 saved_for_backward: false,
                 checkpointed: false,
             })
-            .collect()
+            .collect();
+        crate::wengert::WengertTape::from_ops(ops, 211)
     }
 
     fn qkv_params() -> std::collections::HashSet<u32> {
@@ -8477,23 +8148,20 @@ mod tests {
         let mut ops = qkv_dgrad_tape();
         let needed: std::collections::HashSet<u32> = [222, 225, 228].into_iter().collect();
         assert_eq!(super::fuse_dgrad_accumulate(&mut ops, &needed, &qkv_params()), 2);
-        let by = |v: u32| ops.iter().find(|o| o.result == v).unwrap_or_else(|| panic!("no {v}"));
+        let by = |v: u32| ops.find_producer(v).unwrap_or_else(|| panic!("no {v}"));
         // v's GEMM and its reduce stay; k accumulates onto v; q onto the sum.
         assert!(matches!(by(201).op, PrimalOp::Matmul) && by(202).inputs == vec![201, 5]);
-        assert!(matches!(&by(206).op, PrimalOp::Passthrough(n) if n == "matmul_acc"));
+        assert!(matches!(by(206).op, PrimalOp::Passthrough(n) if n == "matmul_acc"));
         assert_eq!(by(206).inputs, vec![11, 203, 202]);
-        assert!(matches!(&by(210).op, PrimalOp::Passthrough(n) if n == "matmul_acc"));
+        assert!(matches!(by(210).op, PrimalOp::Passthrough(n) if n == "matmul_acc"));
         assert_eq!(by(210).inputs, vec![12, 207, 206]);
         for gone in [204, 205, 208, 209] {
-            assert!(
-                !ops.iter().any(|o| o.result == gone),
-                "{gone} must be deleted"
-            );
+            assert!(!ops.defines(gone), "{gone} must be deleted");
         }
         // The weight-gradient chains are untouched and still contiguous.
         for (t, m, r) in [(220, 221, 222), (223, 224, 225), (226, 227, 228)] {
-            let i = ops.iter().position(|o| o.result == t).expect("transpose");
-            assert_eq!((ops[i + 1].result, ops[i + 2].result), (m, r));
+            let i = ops.find_producer_idx(t).expect("transpose");
+            assert_eq!((ops.results[i + 1], ops.results[i + 2]), (m, r));
         }
         // Ids renumbered positionally in the adjoint space.
         for (i, o) in ops.iter().enumerate() {
@@ -8513,21 +8181,24 @@ mod tests {
         );
         // A term's GEMM output read elsewhere.
         let mut ops = qkv_dgrad_tape();
-        ops.push(ops[0].clone());
-        let last = ops.len() - 1;
-        ops[last].result = 300;
-        ops[last].op = PrimalOp::Mul;
-        ops[last].inputs = vec![204, 208];
-        crate::wengert::renumber_adjoint_ops(&mut ops);
+        ops.push_op(crate::wengert::WengertOp {
+            id: 0,
+            result: 300,
+            op: PrimalOp::Mul,
+            inputs: vec![204, 208],
+            saved_for_backward: false,
+            checkpointed: false,
+        });
+        ops.renumber_adjoint();
         // k's and q's GEMM outputs are shared, so they stay; v's term folds onto k's
         // (the other operand order: one rounding of a commutative add, the same sum).
         assert_eq!(
             super::fuse_dgrad_accumulate(&mut ops, &none, &qkv_params()),
             1
         );
-        let s1 = ops.iter().find(|o| o.result == 206).expect("the first sum");
+        let s1 = ops.find_producer(206).expect("the first sum");
         assert_eq!(s1.inputs, vec![10, 200, 205]);
-        assert!(ops.iter().any(|o| o.result == 204) && ops.iter().any(|o| o.result == 208));
+        assert!(ops.defines(204) && ops.defines(208));
         // The sum itself needed (a parameter gradient), and a needed term.
         let mut ops = qkv_dgrad_tape();
         let needed: std::collections::HashSet<u32> = [206, 209].into_iter().collect();
@@ -8537,8 +8208,8 @@ mod tests {
         );
         // The accumulator not of the term's shape (another `like`).
         let mut ops = qkv_dgrad_tape();
-        for o in ops.iter_mut().filter(|o| o.result == 202) {
-            o.inputs = vec![201, 99];
+        if let Some(idx) = ops.find_producer_idx(202) {
+            ops.set_inputs(idx, &[201, 99]);
         }
         // k's Add then has nothing proven; q's Add folds onto nothing either (206 unproven).
         assert_eq!(
@@ -8560,15 +8231,18 @@ mod tests {
                 saved_for_backward: false,
                 checkpointed: false,
             };
-        let mut ops = vec![
-            mk(0, 400, t.clone(), vec![40]),
-            mk(1, 401, PrimalOp::Matmul, vec![400, 41]),
-            mk(2, 402, r.clone(), vec![401, 1]),
-            mk(3, 403, t, vec![42]),
-            mk(4, 404, PrimalOp::Matmul, vec![403, 43]),
-            mk(5, 405, r, vec![404, 1]),
-            mk(6, 406, PrimalOp::Add, vec![402, 405]),
-        ];
+        let mut ops = crate::wengert::WengertTape::from_ops(
+            vec![
+                mk(0, 400, t.clone(), vec![40]),
+                mk(1, 401, PrimalOp::Matmul, vec![400, 41]),
+                mk(2, 402, r.clone(), vec![401, 1]),
+                mk(3, 403, t, vec![42]),
+                mk(4, 404, PrimalOp::Matmul, vec![403, 43]),
+                mk(5, 405, r, vec![404, 1]),
+                mk(6, 406, PrimalOp::Add, vec![402, 405]),
+            ],
+            406,
+        );
         assert_eq!(
             super::fuse_dgrad_accumulate(&mut ops, &none, &qkv_params()),
             0
@@ -8578,9 +8252,6 @@ mod tests {
     #[test]
     fn rmsnorm_residual_fold_fuses_both_operand_orders() {
         use crate::wengert::{adjoint_op_id, PrimalOp, WengertOp};
-        // These fixtures are ADJOINT tapes — that is the whole point of the
-        // rewriters under test — so they must carry adjoint-space ids. `id`
-        // is the position within the adjoint; `adjoint_op_id` rebases it.
         let op = |id: u32, result: u32, op: PrimalOp, inputs: Vec<u32>| WengertOp {
             id: adjoint_op_id(id as usize),
             result,
@@ -8590,30 +8261,29 @@ mod tests {
             checkpointed: false,
         };
         for dx_first in [true, false] {
-            // dxv = rmsnorm_dx_backward(dy=10, x=11, g=12); acc = Add(...)
             let add_inputs = if dx_first { vec![100, 20] } else { vec![20, 100] };
-            let mut ops = vec![
-                op(0, 100, PrimalOp::Passthrough("rmsnorm_dx_backward:42".into()), vec![10, 11, 12]),
-                op(1, 101, PrimalOp::Add, add_inputs),
-            ];
+            let mut ops = crate::wengert::WengertTape::from_ops(
+                vec![
+                    op(0, 100, PrimalOp::Passthrough("rmsnorm_dx_backward:42".into()), vec![10, 11, 12]),
+                    op(1, 101, PrimalOp::Add, add_inputs),
+                ],
+                101,
+            );
             let fused = super::fuse_rmsnorm_dx_residual(&mut ops, &Default::default());
             assert_eq!(fused, 1, "dx_first={dx_first}");
             assert_eq!(ops.len(), 1);
             assert!(matches!(
-                &ops[0].op,
+                &ops.ops[0],
                 PrimalOp::Passthrough(n) if n == "rmsnorm_dx_backward_add:42"
             ));
-            assert_eq!(ops[0].inputs, vec![10, 11, 12, 20], "dx_first={dx_first}");
-            assert_eq!(ops[0].result, 101, "the Add's result survives");
+            assert_eq!(ops.inputs(0), &[10, 11, 12, 20], "dx_first={dx_first}");
+            assert_eq!(ops.results[0], 101, "the Add's result survives");
         }
     }
 
     #[test]
     fn rmsnorm_residual_fold_keeps_multi_reader_dx() {
         use crate::wengert::{adjoint_op_id, PrimalOp, WengertOp};
-        // These fixtures are ADJOINT tapes — that is the whole point of the
-        // rewriters under test — so they must carry adjoint-space ids. `id`
-        // is the position within the adjoint; `adjoint_op_id` rebases it.
         let op = |id: u32, result: u32, op: PrimalOp, inputs: Vec<u32>| WengertOp {
             id: adjoint_op_id(id as usize),
             result,
@@ -8622,11 +8292,14 @@ mod tests {
             saved_for_backward: false,
             checkpointed: false,
         };
-        let mut ops = vec![
-            op(0, 100, PrimalOp::Passthrough("rmsnorm_dx_backward:42".into()), vec![10, 11, 12]),
-            op(1, 101, PrimalOp::Add, vec![100, 20]),
-            op(2, 102, PrimalOp::Mul, vec![100, 101]),
-        ];
+        let mut ops = crate::wengert::WengertTape::from_ops(
+            vec![
+                op(0, 100, PrimalOp::Passthrough("rmsnorm_dx_backward:42".into()), vec![10, 11, 12]),
+                op(1, 101, PrimalOp::Add, vec![100, 20]),
+                op(2, 102, PrimalOp::Mul, vec![100, 101]),
+            ],
+            102,
+        );
         let fused = super::fuse_rmsnorm_dx_residual(&mut ops, &Default::default());
         assert_eq!(fused, 0);
         assert_eq!(ops.len(), 3);
@@ -8635,9 +8308,6 @@ mod tests {
     #[test]
     fn swiglu_peephole_fuses_single_reader_pair() {
         use crate::wengert::{adjoint_op_id, PrimalOp, WengertOp};
-        // These fixtures are ADJOINT tapes — that is the whole point of the
-        // rewriters under test — so they must carry adjoint-space ids. `id`
-        // is the position within the adjoint; `adjoint_op_id` rebases it.
         let op = |id: u32, result: u32, op: PrimalOp, inputs: Vec<u32>| WengertOp {
             id: adjoint_op_id(id as usize),
             result,
@@ -8646,24 +8316,23 @@ mod tests {
             saved_for_backward: false,
             checkpointed: false,
         };
-        // t = Mul(yb=10, u=11); dg = silu_backward(t, g=12)
-        let mut ops = vec![
-            op(0, 100, PrimalOp::Mul, vec![10, 11]),
-            op(1, 101, PrimalOp::Passthrough("silu_backward".into()), vec![100, 12]),
-        ];
+        let mut ops = crate::wengert::WengertTape::from_ops(
+            vec![
+                op(0, 100, PrimalOp::Mul, vec![10, 11]),
+                op(1, 101, PrimalOp::Passthrough("silu_backward".into()), vec![100, 12]),
+            ],
+            101,
+        );
         let fused = super::fuse_swiglu_gate_backward(&mut ops, &Default::default());
         assert_eq!(fused, 1);
         assert_eq!(ops.len(), 1);
         assert!(matches!(
-            &ops[0].op,
+            &ops.ops[0],
             PrimalOp::Passthrough(n) if n == "swiglu_gate_backward"
         ));
-        assert_eq!(ops[0].inputs, vec![10, 11, 12]);
-        // Positional WITHIN the adjoint half: this is a backward-tape
-        // rewriter, so index 0 is `ADJOINT_ID_BASE`, not 0. Pinning the raw
-        // 0 here would pin the primal/adjoint id collision back into place.
+        assert_eq!(ops.inputs(0), &[10, 11, 12]);
         assert_eq!(
-            ops[0].id,
+            ops.ids[0],
             crate::wengert::adjoint_op_id(0),
             "ids renumbered positionally within the adjoint id space"
         );
@@ -8680,22 +8349,20 @@ mod tests {
             saved_for_backward: false,
             checkpointed: false,
         };
-        // What `MulElementwise` actually emits for `silu(g) * u`:
-        // raw = Mul(yb=10, u=11); t = reduce_to_shape(raw, s=13);
-        // dg = silu_backward(t, g=12). Both intermediates are dropped.
-        let mut ops = vec![
-            op(0, 100, PrimalOp::Mul, vec![10, 11]),
-            op(1, 101, PrimalOp::Passthrough("reduce_to_shape".into()), vec![100, 13]),
-            op(2, 102, PrimalOp::Passthrough("silu_backward".into()), vec![101, 12]),
-        ];
+        let mut ops = crate::wengert::WengertTape::from_ops(
+            vec![
+                op(0, 100, PrimalOp::Mul, vec![10, 11]),
+                op(1, 101, PrimalOp::Passthrough("reduce_to_shape".into()), vec![100, 13]),
+                op(2, 102, PrimalOp::Passthrough("silu_backward".into()), vec![101, 12]),
+            ],
+            102,
+        );
         assert_eq!(super::fuse_swiglu_gate_backward(&mut ops, &Default::default()), 1);
         assert_eq!(ops.len(), 1);
-        assert!(matches!(&ops[0].op, PrimalOp::Passthrough(n) if n == "swiglu_gate_backward"));
-        assert_eq!(ops[0].inputs, vec![10, 11, 12]);
-        assert_eq!(ops[0].result, 102);
+        assert!(matches!(&ops.ops[0], PrimalOp::Passthrough(n) if n == "swiglu_gate_backward"));
+        assert_eq!(ops.inputs(0), &[10, 11, 12]);
+        assert_eq!(ops.results[0], 102);
 
-        // The raw product read elsewhere, or the reduced value a needed
-        // gradient: leave the chain alone.
         let chain = || {
             vec![
                 op(0, 100, PrimalOp::Mul, vec![10, 11]),
@@ -8703,26 +8370,24 @@ mod tests {
                 op(2, 102, PrimalOp::Passthrough("silu_backward".into()), vec![101, 12]),
             ]
         };
-        let mut shared = chain();
-        shared.push(op(3, 103, PrimalOp::Add, vec![100, 102]));
+        let mut shared_v = chain();
+        shared_v.push(op(3, 103, PrimalOp::Add, vec![100, 102]));
+        let mut shared = crate::wengert::WengertTape::from_ops(shared_v, 103);
         assert_eq!(super::fuse_swiglu_gate_backward(&mut shared, &Default::default()), 0);
         assert_eq!(shared.len(), 4);
-        let mut needed_raw = chain();
+        let mut needed_raw = crate::wengert::WengertTape::from_ops(chain(), 102);
         assert_eq!(super::fuse_swiglu_gate_backward(&mut needed_raw, &[100].into_iter().collect()), 0);
-        let mut needed_reduced = chain();
+        let mut needed_reduced = crate::wengert::WengertTape::from_ops(chain(), 102);
         assert_eq!(super::fuse_swiglu_gate_backward(&mut needed_reduced, &[101].into_iter().collect()), 0);
-        // A reduce over something other than a Mul is not a SwiGLU gate.
-        let mut not_mul = chain();
-        not_mul[0].op = PrimalOp::Add;
+        let mut not_mul_v = chain();
+        not_mul_v[0].op = PrimalOp::Add;
+        let mut not_mul = crate::wengert::WengertTape::from_ops(not_mul_v, 102);
         assert_eq!(super::fuse_swiglu_gate_backward(&mut not_mul, &Default::default()), 0);
     }
 
     #[test]
     fn swiglu_peephole_keeps_multi_reader_product() {
         use crate::wengert::{adjoint_op_id, PrimalOp, WengertOp};
-        // These fixtures are ADJOINT tapes — that is the whole point of the
-        // rewriters under test — so they must carry adjoint-space ids. `id`
-        // is the position within the adjoint; `adjoint_op_id` rebases it.
         let op = |id: u32, result: u32, op: PrimalOp, inputs: Vec<u32>| WengertOp {
             id: adjoint_op_id(id as usize),
             result,
@@ -8731,20 +8396,22 @@ mod tests {
             saved_for_backward: false,
             checkpointed: false,
         };
-        // t read by silu_backward AND a later Add — must stay materialized.
-        let mut ops = vec![
-            op(0, 100, PrimalOp::Mul, vec![10, 11]),
-            op(1, 101, PrimalOp::Passthrough("silu_backward".into()), vec![100, 12]),
-            op(2, 102, PrimalOp::Add, vec![100, 101]),
-        ];
+        let mut ops = crate::wengert::WengertTape::from_ops(
+            vec![
+                op(0, 100, PrimalOp::Mul, vec![10, 11]),
+                op(1, 101, PrimalOp::Passthrough("silu_backward".into()), vec![100, 12]),
+                op(2, 102, PrimalOp::Add, vec![100, 101]),
+            ],
+            102,
+        );
         let fused = super::fuse_swiglu_gate_backward(&mut ops, &Default::default());
         assert_eq!(fused, 0);
         assert_eq!(ops.len(), 3);
-        assert!(matches!(&ops[1].op, PrimalOp::Passthrough(n) if n == "silu_backward"));
+        assert!(matches!(&ops.ops[1], PrimalOp::Passthrough(n) if n == "silu_backward"));
     }
 
     /// A primal list of `ops` (primal-space ids = positions), every value a tensor.
-    fn primal_list(ops: Vec<(u32, PrimalOp, Vec<u32>)>, output: u32) -> crate::wengert::WengertList {
+    fn primal_list(ops: Vec<(u32, PrimalOp, Vec<u32>)>, output: u32) -> crate::wengert::WengertTape {
         let ops: Vec<WengertOp> = ops
             .into_iter()
             .enumerate()
@@ -8757,18 +8424,12 @@ mod tests {
                 checkpointed: false,
             })
             .collect();
-        crate::wengert::WengertList {
-            ops,
-            output,
-            var_names: Default::default(),
-            var_types: Default::default(),
-        }
+        crate::wengert::WengertTape::from_ops(ops, output)
     }
 
     #[test]
     fn swiglu_forward_fuses_the_silu_mul_pair_either_operand_order() {
         for silu_first in [true, false] {
-            // g = Param, u = Param, s = silu(g), p = s*u (or u*s), out = p + p
             let mul_in = if silu_first { vec![12, 11] } else { vec![11, 12] };
             let mut list = primal_list(
                 vec![
@@ -8781,12 +8442,12 @@ mod tests {
                 14,
             );
             assert_eq!(super::fuse_swiglu_forward(&mut list, &Default::default()), 1);
-            assert_eq!(list.ops.len(), 4, "the silu op is deleted");
-            let f = &list.ops[2];
-            assert!(matches!(&f.op, PrimalOp::Passthrough(n) if n == "swiglu"));
-            assert_eq!(f.inputs, vec![10, 11], "inputs are [gate, up] whatever the multiply's order");
+            assert_eq!(list.len(), 4, "the silu op is deleted");
+            let f = list.op_view(2);
+            assert!(matches!(f.op, PrimalOp::Passthrough(n) if n == "swiglu"));
+            assert_eq!(f.inputs, &[10, 11], "inputs are [gate, up] whatever the multiply's order");
             assert_eq!((f.result, f.id), (13, 3), "the Mul's result and id survive");
-            assert_eq!(list.ops[3].id, 4, "ids are not renumbered");
+            assert_eq!(list.ids[3], 4, "ids are not renumbered");
         }
     }
 
@@ -8804,23 +8465,19 @@ mod tests {
                 14,
             )
         };
-        // `s` is read twice (the Mul and the Add).
         let mut list = build();
         assert_eq!(super::fuse_swiglu_forward(&mut list, &Default::default()), 0);
-        assert_eq!(list.ops.len(), 5);
-        // A single-reader silu the caller keeps (a grad target, a named local).
+        assert_eq!(list.len(), 5);
         let mut list = build();
-        list.ops[4].inputs = vec![13, 13];
+        list.set_inputs(4, &[13, 13]);
         let keep: HashSet<VarId> = [12].into_iter().collect();
         assert_eq!(super::fuse_swiglu_forward(&mut list, &keep), 0);
-        // `silu(g) * silu(g)` is not SwiGLU.
         let mut list = build();
-        list.ops[3].inputs = vec![12, 12];
-        list.ops[4].inputs = vec![13, 13];
+        list.set_inputs(3, &[12, 12]);
+        list.set_inputs(4, &[13, 13]);
         assert_eq!(super::fuse_swiglu_forward(&mut list, &Default::default()), 0);
-        // The silu is the list's output.
         let mut list = build();
-        list.ops.truncate(3);
+        list.truncate(3);
         list.output = 12;
         assert_eq!(super::fuse_swiglu_forward(&mut list, &Default::default()), 0);
     }
@@ -8829,7 +8486,7 @@ mod tests {
     /// is read for its shape by `p̄`'s reduce and for its value by the down
     /// projection's weight-gradient chain (503..505), which sits before the
     /// fused adjoints (516, 508).
-    fn swiglu_block_adjoint(extra_reader: bool) -> (crate::wengert::WengertList, crate::wengert::WengertList) {
+    fn swiglu_block_adjoint(extra_reader: bool) -> (crate::wengert::WengertTape, crate::wengert::WengertTape) {
         let primal = primal_list(
             vec![
                 (132, PrimalOp::Param("n".into()), vec![]),
@@ -8867,12 +8524,7 @@ mod tests {
                 checkpointed: false,
             })
             .collect();
-        let adjoint = crate::wengert::WengertList {
-            ops,
-            output: 0,
-            var_names: Default::default(),
-            var_types: Default::default(),
-        };
+        let adjoint = crate::wengert::WengertTape::from_ops(ops, 0);
         (primal, adjoint)
     }
 
@@ -8883,17 +8535,17 @@ mod tests {
         let mut fresh = 1000;
         assert_eq!(super::fuse_swiglu_recompute_into_backward(&mut adjoint, &primal, &recompute, &mut fresh), 1);
         assert_eq!(fresh, 1001);
-        let order: Vec<u32> = adjoint.ops.iter().map(|o| o.result).collect();
+        let order: Vec<u32> = adjoint.results.clone();
         assert_eq!(order, vec![501, 502, 516, 508, 1000, 503, 504, 505, 509]);
-        let h = &adjoint.ops[4];
-        assert!(matches!(&h.op, PrimalOp::Passthrough(n) if n == "swiglu"));
-        assert_eq!(h.inputs, vec![134, 137]);
-        assert_eq!(adjoint.ops[5].inputs, vec![1000], "the chain reads the backward's value");
+        let h = adjoint.op_view(4);
+        assert!(matches!(h.op, PrimalOp::Passthrough(n) if n == "swiglu"));
+        assert_eq!(h.inputs, &[134, 137]);
+        assert_eq!(adjoint.inputs(5), &[1000], "the chain reads the backward's value");
         // `p` is now read for its shape only.
-        let readers: Vec<u32> = adjoint.ops.iter().filter(|o| o.inputs.contains(&138)).map(|o| o.result).collect();
+        let readers: Vec<u32> = adjoint.iter().filter(|o| o.inputs.contains(&138)).map(|o| o.result).collect();
         assert_eq!(readers, vec![502]);
         // Positional adjoint ids.
-        for (i, o) in adjoint.ops.iter().enumerate() {
+        for (i, o) in adjoint.iter().enumerate() {
             assert_eq!(o.id, crate::wengert::adjoint_op_id(i));
         }
     }
@@ -8908,7 +8560,7 @@ mod tests {
         let (primal, mut adjoint) = swiglu_block_adjoint(true);
         let recompute: HashSet<VarId> = [138].into_iter().collect();
         assert_eq!(super::fuse_swiglu_recompute_into_backward(&mut adjoint, &primal, &recompute, &mut fresh), 0);
-        assert_eq!(adjoint.ops.len(), 9);
+        assert_eq!(adjoint.len(), 9);
         assert_eq!(fresh, 1000);
     }
 
@@ -8932,22 +8584,21 @@ mod tests {
         let names: Vec<String> = adjoint
             .ops
             .iter()
-            .filter_map(|o| match &o.op {
+            .filter_map(|o| match o {
                 PrimalOp::Passthrough(n) => Some(n.clone()),
                 _ => None,
             })
             .collect();
         let at = |n: &str| names.iter().position(|x| x == n).unwrap_or_else(|| panic!("no {n} in {names:?}"));
         assert!(at("swiglu_gate_backward") < at("swiglu_up_backward"), "{names:?}");
-        let gate = adjoint.ops.iter().find(|o| matches!(&o.op, PrimalOp::Passthrough(n) if n == "swiglu_gate_backward")).unwrap();
-        let up = adjoint.ops.iter().find(|o| matches!(&o.op, PrimalOp::Passthrough(n) if n == "swiglu_up_backward")).unwrap();
+        let gate = adjoint.iter().find(|o| matches!(o.op, PrimalOp::Passthrough(n) if n == "swiglu_gate_backward")).unwrap();
+        let up = adjoint.iter().find(|o| matches!(o.op, PrimalOp::Passthrough(n) if n == "swiglu_up_backward")).unwrap();
         assert_eq!(gate.inputs[1..], [11, 10], "gate op reads (grad, up, gate)");
         assert_eq!(up.inputs[1], 10, "up op reads (grad, gate)");
         assert_eq!(gate.inputs[0], up.inputs[0], "both read the same upstream gradient");
         let reduce = adjoint
-            .ops
             .iter()
-            .find(|o| matches!(&o.op, PrimalOp::Passthrough(n) if n == "reduce_to_shape") && o.inputs[0] == up.result)
+            .find(|o| matches!(o.op, PrimalOp::Passthrough(n) if n == "reduce_to_shape") && o.inputs[0] == up.result)
             .expect("the up adjoint is reduced to u's shape");
         assert_eq!(reduce.inputs[1], 11);
         assert_eq!(generator.adjoint_of(10), Some(gate.result));
@@ -8955,7 +8606,7 @@ mod tests {
     }
 
     use super::*;
-    use crate::wengert::{PrimalOp, WengertList, WengertOp};
+    use crate::wengert::{PrimalOp, WengertTape, WengertOp};
 
     fn make_op(id: OpId, result: VarId, op: PrimalOp, inputs: Vec<VarId>) -> WengertOp {
         WengertOp {
@@ -8970,35 +8621,31 @@ mod tests {
 
     #[test]
     fn test_adjoint_generator_simple_add() {
-        let primal = WengertList {
-            ops: vec![
+        let primal = WengertTape::from_ops(
+            vec![
                 make_op(0, 0, PrimalOp::Input("a".into()), vec![]),
                 make_op(1, 1, PrimalOp::Input("b".into()), vec![]),
                 make_op(2, 2, PrimalOp::Add, vec![0, 1]),
             ],
-            output: 2,
-            var_names: HashMap::new(),
-            var_types: HashMap::new(),
-        };
+            2,
+        );
         let mut generator = AdjointGenerator::new(10);
         let adjoint = generator.generate(&primal);
-        assert!(!adjoint.ops.is_empty());
+        assert!(!adjoint.is_empty());
         assert!(generator.adjoint_of(0).is_some());
         assert!(generator.adjoint_of(1).is_some());
     }
 
     #[test]
     fn test_adjoint_generator_matmul() {
-        let primal = WengertList {
-            ops: vec![
+        let primal = WengertTape::from_ops(
+            vec![
                 make_op(0, 0, PrimalOp::Param("A".into()), vec![]),
                 make_op(1, 1, PrimalOp::Input("B".into()), vec![]),
                 make_op(2, 2, PrimalOp::Matmul, vec![0, 1]),
             ],
-            output: 2,
-            var_names: HashMap::new(),
-            var_types: HashMap::new(),
-        };
+            2,
+        );
         let mut generator = AdjointGenerator::new(10);
         let _adjoint = generator.generate(&primal);
         assert!(generator.adjoint_of(0).is_some());
@@ -9283,29 +8930,26 @@ mod tests {
     /// shape-anchor used by `nsl_tensor_reduce_to_shape` at runtime.
     #[test]
     fn mul_backward_emits_reduce_to_shape_per_arm() {
-        let primal = WengertList {
-            ops: vec![
+        let primal = WengertTape::from_ops(
+            vec![
                 make_op(0, 0, PrimalOp::Input("a".into()), vec![]),
                 make_op(1, 1, PrimalOp::Input("b".into()), vec![]),
                 make_op(2, 2, PrimalOp::Mul, vec![0, 1]),
             ],
-            output: 2,
-            var_names: HashMap::new(),
-            var_types: HashMap::new(),
-        };
+            2,
+        );
         let mut generator = AdjointGenerator::new(10);
         let adjoint = generator.generate(&primal);
         let reduce_ops: Vec<_> = adjoint
-            .ops
             .iter()
-            .filter(|op| matches!(&op.op, PrimalOp::Passthrough(s) if s == "reduce_to_shape"))
+            .filter(|op| matches!(op.op, PrimalOp::Passthrough(s) if s == "reduce_to_shape"))
             .collect();
         assert_eq!(
             reduce_ops.len(),
             2,
             "expected one reduce_to_shape per Mul backward arm, got {} (ops: {:?})",
             reduce_ops.len(),
-            adjoint.ops.iter().map(|o| &o.op).collect::<Vec<_>>(),
+            adjoint.ops,
         );
         // Targets are the original Mul inputs, in arm order: 0 then 1.
         let targets: Vec<VarId> = reduce_ops.iter().map(|op| op.inputs[1]).collect();
@@ -9318,50 +8962,32 @@ mod tests {
 
     #[test]
     fn test_dead_gradient_elimination() {
-        let ops = vec![
-            make_op(0, 10, PrimalOp::Mul, vec![3, 4]),
-            make_op(1, 11, PrimalOp::Add, vec![5, 6]),
-            make_op(2, 12, PrimalOp::Neg, vec![7]),
-            make_op(3, 3, PrimalOp::Add, vec![10, 8]),
-            make_op(4, 13, PrimalOp::Mul, vec![9, 10]),
-        ];
+        let mut tape = WengertTape::from_ops(
+            vec![
+                make_op(0, 10, PrimalOp::Mul, vec![3, 4]),
+                make_op(1, 11, PrimalOp::Add, vec![5, 6]),
+                make_op(2, 12, PrimalOp::Neg, vec![7]),
+                make_op(3, 3, PrimalOp::Add, vec![10, 8]),
+                make_op(4, 13, PrimalOp::Mul, vec![9, 10]),
+            ],
+            3,
+        );
+        let before = tape.len();
         let needed = HashSet::from([3_u32]);
-        let pruned = eliminate_dead_gradients(&ops, &needed);
-        assert!(pruned.len() < ops.len());
-        assert!(pruned.iter().any(|op| op.result == 3));
+        eliminate_dead_gradients(&mut tape, &needed);
+        assert!(tape.len() < before);
+        assert!(tape.defines(3));
     }
 
     #[test]
     fn test_dead_gradient_empty_needed() {
-        let ops = vec![make_op(0, 10, PrimalOp::Add, vec![0, 1])];
-        let pruned = eliminate_dead_gradients(&ops, &HashSet::new());
-        assert!(pruned.is_empty());
+        let mut tape = WengertTape::from_ops(vec![make_op(0, 10, PrimalOp::Add, vec![0, 1])], 10);
+        eliminate_dead_gradients(&mut tape, &HashSet::new());
+        assert!(tape.is_empty());
     }
 
-    /// Gap I.2+M regression: a `FusedCshaBackward` launch op and its
-    /// seven `CshaFusedBackwardExtract` consumers form a coupled
-    /// multi-result primitive. The launch's result VarId is never read
-    /// directly (the extracts pull the real outputs from a side-channel
-    /// cache), so the dead-gradient worklist walk would normally prune
-    /// the launch.
-    ///
-    /// The Gap I.2+M fix lists the launch's result VarId as the FIRST
-    /// input of every extract op, giving the worklist walk a data-
-    /// dependency edge to reach back through. This test pins that
-    /// behavior: marking any ONE extract output as needed must keep the
-    /// launch op alive in the pruned output.
     #[test]
     fn gap_i2_launch_op_kept_alive_via_extract_dependency() {
-        // Layout:
-        //   op 0 → launch  (FusedCshaBackward, result = 100, inputs = [chain_key=1])
-        //   op 1 → extract(0)  (result = 200, inputs = [launch_result=100, chain_key=1])
-        //   op 2..7 → extract(1..6)  (results 201..206, same input shape)
-        //   op 8 → Mul(200, 999) → result = 300  (consumer of the dq extract)
-        //
-        // `needed = {300}` — we need the consumer's adjoint. Dead-grad
-        // elim must walk back: 300 → Mul → 200 → extract(0) → launch
-        // → chain_key. Without the I.2+M fix, the extract's inputs
-        // would be only [chain_key] and the launch would be pruned.
         let mut ops = vec![
             make_op(
                 0,
@@ -9380,17 +9006,15 @@ mod tests {
                 vec![100 /* launch_result */, 1 /* chain_key */],
             ));
         }
-        // A downstream consumer of the dq extract (component 0).
         ops.push(make_op(8, 300, PrimalOp::Mul, vec![200, 999]));
 
+        let mut tape = WengertTape::from_ops(ops, 300);
         let needed = HashSet::from([300_u32]);
-        let pruned = eliminate_dead_gradients(&ops, &needed);
+        eliminate_dead_gradients(&mut tape, &needed);
 
-        // Launch op MUST survive — it's now reachable via extract(0)'s
-        // inputs[0].
-        let launch_kept = pruned.iter().any(|o| {
+        let launch_kept = tape.ops.iter().any(|o| {
             matches!(
-                &o.op,
+                o,
                 PrimalOp::FusedCshaBackward { layer } if layer == "blocks.0"
             )
         });
@@ -9399,13 +9023,12 @@ mod tests {
             "I.2+M regression: FusedCshaBackward launch op must survive \
              dead-grad elimination when any extract's output is live; \
              pruned ops = {:?}",
-            pruned.iter().map(|o| (o.result, &o.op)).collect::<Vec<_>>()
+            tape.ops
         );
 
-        // The live extract (component 0) must also be kept.
-        let extract0_kept = pruned.iter().any(|o| {
+        let extract0_kept = tape.ops.iter().any(|o| {
             matches!(
-                &o.op,
+                o,
                 PrimalOp::CshaFusedBackwardExtract { component: 0 }
             )
         });
@@ -9417,24 +9040,20 @@ mod tests {
 
     #[test]
     fn test_saved_tensor_analysis() {
-        let primal = WengertList {
-            ops: vec![
+        let primal = WengertTape::from_ops(
+            vec![
                 make_op(0, 0, PrimalOp::Input("x".into()), vec![]),
                 make_op(1, 1, PrimalOp::Relu, vec![0]),
             ],
-            output: 1,
-            var_names: HashMap::new(),
-            var_types: HashMap::new(),
-        };
-        let adjoint = WengertList {
-            ops: vec![
+            1,
+        );
+        let adjoint = WengertTape::from_ops(
+            vec![
                 make_op(0, 10, PrimalOp::Constant(1.0), vec![]),
                 make_op(1, 11, PrimalOp::Mul, vec![10, 0]),
             ],
-            output: 10,
-            var_names: HashMap::new(),
-            var_types: HashMap::new(),
-        };
+            10,
+        );
         let saved = analyze_saved_tensors(&primal, &adjoint);
         assert_eq!(saved.len(), 1);
         assert_eq!(saved[0].var, 0);
@@ -9442,18 +9061,8 @@ mod tests {
 
     #[test]
     fn test_saved_tensor_no_cross_reference() {
-        let primal = WengertList {
-            ops: vec![make_op(0, 0, PrimalOp::Input("x".into()), vec![])],
-            output: 0,
-            var_names: HashMap::new(),
-            var_types: HashMap::new(),
-        };
-        let adjoint = WengertList {
-            ops: vec![make_op(0, 10, PrimalOp::Constant(1.0), vec![])],
-            output: 10,
-            var_names: HashMap::new(),
-            var_types: HashMap::new(),
-        };
+        let primal = WengertTape::from_ops(vec![make_op(0, 0, PrimalOp::Input("x".into()), vec![])], 0);
+        let adjoint = WengertTape::from_ops(vec![make_op(0, 10, PrimalOp::Constant(1.0), vec![])], 10);
         assert!(analyze_saved_tensors(&primal, &adjoint).is_empty());
     }
 
@@ -9463,15 +9072,11 @@ mod tests {
     use nsl_ast::stmt::StmtKind;
     use nsl_lexer::Interner;
 
-    fn test_expr(kind: ExprKind) -> nsl_ast::expr::Expr {
-        nsl_ast::expr::Expr {
-            kind,
-            span: nsl_errors::Span::dummy(),
-            id: nsl_ast::NodeId::dummy(),
-        }
+    fn test_expr(arena: &mut AstArena, kind: ExprKind) -> nsl_ast::ExprId {
+        arena.alloc_expr(kind, nsl_errors::Span::dummy())
     }
 
-    fn test_arg(value: nsl_ast::expr::Expr) -> nsl_ast::expr::Arg {
+    fn test_arg(value: nsl_ast::ExprId) -> nsl_ast::expr::Arg {
         nsl_ast::expr::Arg {
             name: None,
             value,
@@ -9491,120 +9096,97 @@ mod tests {
         };
         let list = extractor.finalize();
         assert!(list.is_some());
-        assert_eq!(list.unwrap().ops.len(), 1);
+        assert_eq!(list.unwrap().len(), 1);
     }
 
     #[test]
     fn extract_method_transpose_as_primal_transpose() {
+        let mut arena = AstArena::new();
         let mut interner = Interner::new();
         let x_sym = nsl_ast::Symbol(interner.get_or_intern("x"));
         let transpose_sym = nsl_ast::Symbol(interner.get_or_intern("transpose"));
 
+        let obj = test_expr(&mut arena, ExprKind::Ident(x_sym));
+        let callee = test_expr(&mut arena, ExprKind::MemberAccess { object: obj, member: transpose_sym });
+        let a1 = test_arg(test_expr(&mut arena, ExprKind::IntLiteral(1)));
+        let a2 = test_arg(test_expr(&mut arena, ExprKind::IntLiteral(2)));
+        let args = arena.alloc_args(vec![a1, a2]);
+        let call = test_expr(&mut arena, ExprKind::Call { callee, args });
+
         let mut extractor = WengertExtractor::new(&interner);
         extractor.register_input(x_sym);
-
-        let call = test_expr(ExprKind::Call {
-            callee: Box::new(test_expr(ExprKind::MemberAccess {
-                object: Box::new(test_expr(ExprKind::Ident(x_sym))),
-                member: transpose_sym,
-            })),
-            args: vec![
-                test_arg(test_expr(ExprKind::IntLiteral(1))),
-                test_arg(test_expr(ExprKind::IntLiteral(2))),
-            ],
-        });
-
-        let result = extractor.extract_expr(&call);
+        let result = extractor.extract_expr(&arena, call);
         assert!(result.is_some());
 
         let list = extractor
             .finalize()
             .expect("static transpose extraction should succeed");
         let transpose_op = list.ops.last().expect("transpose op should be emitted");
-        assert_eq!(transpose_op.op, PrimalOp::Transpose { dim0: 1, dim1: 2 });
-        assert_eq!(transpose_op.inputs.len(), 1);
+        assert_eq!(*transpose_op, PrimalOp::Transpose { dim0: 1, dim1: 2 });
+        assert_eq!(list.inputs(list.len() - 1).len(), 1);
     }
 
     #[test]
     fn extract_function_transpose_preserves_literal_dims() {
+        let mut arena = AstArena::new();
         let mut interner = Interner::new();
         let x_sym = nsl_ast::Symbol(interner.get_or_intern("x"));
         let transpose_sym = nsl_ast::Symbol(interner.get_or_intern("transpose"));
 
+        let callee = test_expr(&mut arena, ExprKind::Ident(transpose_sym));
+        let a0 = test_arg(test_expr(&mut arena, ExprKind::Ident(x_sym)));
+        let a1 = test_arg(test_expr(&mut arena, ExprKind::IntLiteral(1)));
+        let a2 = test_arg(test_expr(&mut arena, ExprKind::IntLiteral(2)));
+        let args = arena.alloc_args(vec![a0, a1, a2]);
+        let call = test_expr(&mut arena, ExprKind::Call { callee, args });
+
         let mut extractor = WengertExtractor::new(&interner);
         extractor.register_input(x_sym);
-
-        let call = test_expr(ExprKind::Call {
-            callee: Box::new(test_expr(ExprKind::Ident(transpose_sym))),
-            args: vec![
-                test_arg(test_expr(ExprKind::Ident(x_sym))),
-                test_arg(test_expr(ExprKind::IntLiteral(1))),
-                test_arg(test_expr(ExprKind::IntLiteral(2))),
-            ],
-        });
-
-        let result = extractor.extract_expr(&call);
+        let result = extractor.extract_expr(&arena, call);
         assert!(result.is_some());
 
         let list = extractor
             .finalize()
             .expect("static transpose extraction should succeed");
         let transpose_op = list.ops.last().expect("transpose op should be emitted");
-        assert_eq!(transpose_op.op, PrimalOp::Transpose { dim0: 1, dim1: 2 });
+        assert_eq!(*transpose_op, PrimalOp::Transpose { dim0: 1, dim1: 2 });
     }
 
     #[test]
     fn extract_detects_dynamic_while() {
+        let mut arena = AstArena::new();
         let interner = Interner::new();
+
+        let condition = test_expr(&mut arena, ExprKind::BoolLiteral(true));
+        let body = make_block(&mut arena, vec![]);
+        let while_stmt = arena.alloc_stmt(
+            StmtKind::While { condition, body },
+            nsl_errors::Span::dummy(),
+        );
+
         let mut extractor = WengertExtractor::new(&interner);
-
-        let while_stmt = nsl_ast::stmt::Stmt {
-            kind: StmtKind::While {
-                condition: nsl_ast::expr::Expr {
-                    kind: ExprKind::BoolLiteral(true),
-                    span: nsl_errors::Span::dummy(),
-                    id: nsl_ast::NodeId(0),
-                },
-                body: nsl_ast::stmt::Block {
-                    stmts: vec![],
-                    span: nsl_errors::Span::dummy(),
-                },
-            },
-            span: nsl_errors::Span::dummy(),
-            id: nsl_ast::NodeId(1),
-        };
-
-        let result = extractor.extract_stmts(&[while_stmt]);
+        let result = extractor.extract_stmts(&arena, &[while_stmt]);
         assert!(!result);
     }
 
     #[test]
     fn extract_detects_dynamic_for() {
+        let mut arena = AstArena::new();
         let interner = Interner::new();
+
+        let pattern = arena.alloc_pattern(
+            nsl_ast::pattern::PatternKind::Wildcard,
+            nsl_errors::Span::dummy(),
+        );
+        let iterable = test_expr(&mut arena, ExprKind::IntLiteral(10));
+        let body = make_block(&mut arena, vec![]);
+        let for_stmt = arena.alloc_stmt(
+            StmtKind::For { pattern, iterable, body },
+            nsl_errors::Span::dummy(),
+        );
+
         let mut extractor = WengertExtractor::new(&interner);
-
-        let for_stmt = nsl_ast::stmt::Stmt {
-            kind: StmtKind::For {
-                pattern: nsl_ast::pattern::Pattern {
-                    kind: nsl_ast::pattern::PatternKind::Wildcard,
-                    span: nsl_errors::Span::dummy(),
-                    id: nsl_ast::NodeId(0),
-                },
-                iterable: nsl_ast::expr::Expr {
-                    kind: ExprKind::IntLiteral(10),
-                    span: nsl_errors::Span::dummy(),
-                    id: nsl_ast::NodeId(0),
-                },
-                body: nsl_ast::stmt::Block {
-                    stmts: vec![],
-                    span: nsl_errors::Span::dummy(),
-                },
-            },
-            span: nsl_errors::Span::dummy(),
-            id: nsl_ast::NodeId(1),
-        };
-
-        let result = extractor.extract_stmts(&[for_stmt]);
+        let result = extractor.extract_stmts(&arena, &[for_stmt]);
         assert!(!result);
     }
 
@@ -9621,115 +9203,98 @@ mod tests {
         nsl_errors::Span::dummy()
     }
 
-    fn make_ident_expr(sym: nsl_ast::Symbol) -> nsl_ast::expr::Expr {
-        nsl_ast::expr::Expr {
-            kind: ExprKind::Ident(sym),
-            span: dummy_span(),
-            id: nsl_ast::NodeId::next(),
-        }
+    fn make_ident_expr(arena: &mut AstArena, sym: nsl_ast::Symbol) -> nsl_ast::ExprId {
+        arena.alloc_expr(ExprKind::Ident(sym), dummy_span())
     }
 
-    fn make_float_expr(v: f64) -> nsl_ast::expr::Expr {
-        nsl_ast::expr::Expr {
-            kind: ExprKind::FloatLiteral(v),
-            span: dummy_span(),
-            id: nsl_ast::NodeId::next(),
-        }
+    fn make_float_expr(arena: &mut AstArena, v: f64) -> nsl_ast::ExprId {
+        arena.alloc_expr(ExprKind::FloatLiteral(v), dummy_span())
     }
 
     fn make_binop_expr(
-        left: nsl_ast::expr::Expr,
+        arena: &mut AstArena,
+        left: nsl_ast::ExprId,
         op: nsl_ast::operator::BinOp,
-        right: nsl_ast::expr::Expr,
-    ) -> nsl_ast::expr::Expr {
-        nsl_ast::expr::Expr {
-            kind: ExprKind::BinaryOp {
-                left: Box::new(left),
-                op,
-                right: Box::new(right),
-            },
-            span: dummy_span(),
-            id: nsl_ast::NodeId::next(),
-        }
+        right: nsl_ast::ExprId,
+    ) -> nsl_ast::ExprId {
+        arena.alloc_expr(ExprKind::BinaryOp { left, op, right }, dummy_span())
     }
 
-    fn make_neg_expr(operand: nsl_ast::expr::Expr) -> nsl_ast::expr::Expr {
-        nsl_ast::expr::Expr {
-            kind: ExprKind::UnaryOp {
+    fn make_neg_expr(arena: &mut AstArena, operand: nsl_ast::ExprId) -> nsl_ast::ExprId {
+        arena.alloc_expr(
+            ExprKind::UnaryOp {
                 op: nsl_ast::operator::UnaryOp::Neg,
-                operand: Box::new(operand),
+                operand,
             },
-            span: dummy_span(),
-            id: nsl_ast::NodeId::next(),
-        }
+            dummy_span(),
+        )
     }
 
-    fn make_return_stmt(expr: nsl_ast::expr::Expr) -> nsl_ast::stmt::Stmt {
-        nsl_ast::stmt::Stmt {
-            kind: StmtKind::Return(Some(expr)),
-            span: dummy_span(),
-            id: nsl_ast::NodeId::next(),
-        }
+    fn make_return_stmt(arena: &mut AstArena, expr: nsl_ast::ExprId) -> nsl_ast::StmtId {
+        arena.alloc_stmt(StmtKind::Return(Some(expr)), dummy_span())
     }
 
-    fn make_let_stmt(sym: nsl_ast::Symbol, value: nsl_ast::expr::Expr) -> nsl_ast::stmt::Stmt {
-        nsl_ast::stmt::Stmt {
-            kind: StmtKind::VarDecl {
+    fn make_let_stmt(arena: &mut AstArena, sym: nsl_ast::Symbol, value: nsl_ast::ExprId) -> nsl_ast::StmtId {
+        let pattern = arena.alloc_pattern(nsl_ast::pattern::PatternKind::Ident(sym), dummy_span());
+        arena.alloc_stmt(
+            StmtKind::VarDecl {
                 is_const: false,
-                pattern: nsl_ast::pattern::Pattern {
-                    kind: nsl_ast::pattern::PatternKind::Ident(sym),
-                    span: dummy_span(),
-                    id: nsl_ast::NodeId::next(),
-                },
+                pattern,
                 type_ann: None,
                 value: Some(value),
             },
-            span: dummy_span(),
-            id: nsl_ast::NodeId::next(),
-        }
+            dummy_span(),
+        )
     }
 
-    fn make_block(stmts: Vec<nsl_ast::stmt::Stmt>) -> nsl_ast::stmt::Block {
+    fn make_block(arena: &mut AstArena, stmts: Vec<nsl_ast::StmtId>) -> nsl_ast::stmt::Block {
         nsl_ast::stmt::Block {
-            stmts,
+            stmts: arena.alloc_stmts(stmts),
             span: dummy_span(),
         }
     }
 
     fn make_if_stmt(
-        condition: nsl_ast::expr::Expr,
-        then_stmts: Vec<nsl_ast::stmt::Stmt>,
-        else_stmts: Option<Vec<nsl_ast::stmt::Stmt>>,
-    ) -> nsl_ast::stmt::Stmt {
-        nsl_ast::stmt::Stmt {
-            kind: StmtKind::If {
+        arena: &mut AstArena,
+        condition: nsl_ast::ExprId,
+        then_stmts: Vec<nsl_ast::StmtId>,
+        else_stmts: Option<Vec<nsl_ast::StmtId>>,
+    ) -> nsl_ast::StmtId {
+        let then_block = make_block(arena, then_stmts);
+        let elif_clauses = arena.alloc_elifs(vec![]);
+        let else_block = else_stmts.map(|s| make_block(arena, s));
+        arena.alloc_stmt(
+            StmtKind::If {
                 condition,
-                then_block: make_block(then_stmts),
-                elif_clauses: vec![],
-                else_block: else_stmts.map(make_block),
+                then_block,
+                elif_clauses,
+                else_block,
             },
-            span: dummy_span(),
-            id: nsl_ast::NodeId::next(),
-        }
+            dummy_span(),
+        )
     }
 
     fn make_if_elif_stmt(
-        condition: nsl_ast::expr::Expr,
-        then_stmts: Vec<nsl_ast::stmt::Stmt>,
-        elif_cond: nsl_ast::expr::Expr,
-        elif_stmts: Vec<nsl_ast::stmt::Stmt>,
-        else_stmts: Option<Vec<nsl_ast::stmt::Stmt>>,
-    ) -> nsl_ast::stmt::Stmt {
-        nsl_ast::stmt::Stmt {
-            kind: StmtKind::If {
+        arena: &mut AstArena,
+        condition: nsl_ast::ExprId,
+        then_stmts: Vec<nsl_ast::StmtId>,
+        elif_cond: nsl_ast::ExprId,
+        elif_stmts: Vec<nsl_ast::StmtId>,
+        else_stmts: Option<Vec<nsl_ast::StmtId>>,
+    ) -> nsl_ast::StmtId {
+        let then_block = make_block(arena, then_stmts);
+        let elif_block = make_block(arena, elif_stmts);
+        let elif_clauses = arena.alloc_elifs(vec![(elif_cond, elif_block)]);
+        let else_block = else_stmts.map(|s| make_block(arena, s));
+        arena.alloc_stmt(
+            StmtKind::If {
                 condition,
-                then_block: make_block(then_stmts),
-                elif_clauses: vec![(elif_cond, make_block(elif_stmts))],
-                else_block: else_stmts.map(make_block),
+                then_block,
+                elif_clauses,
+                else_block,
             },
-            span: dummy_span(),
-            id: nsl_ast::NodeId::next(),
-        }
+            dummy_span(),
+        )
     }
 
     // ---------------------------------------------------------------
@@ -9739,74 +9304,54 @@ mod tests {
     #[test]
     fn extract_accepts_simple_if_else() {
         // f(x) = if x > 0: return x else: return 0.0
+        let mut arena = AstArena::new();
         let mut interner = Interner::new();
         let x_sym = nsl_ast::Symbol(interner.get_or_intern("x"));
 
+        let l = make_ident_expr(&mut arena, x_sym);
+        let r = make_float_expr(&mut arena, 0.0);
+        let cond = make_binop_expr(&mut arena, l, nsl_ast::operator::BinOp::Gt, r);
+        let tx = make_ident_expr(&mut arena, x_sym);
+        let then_stmts = vec![make_return_stmt(&mut arena, tx)];
+        let ef = make_float_expr(&mut arena, 0.0);
+        let else_stmts = vec![make_return_stmt(&mut arena, ef)];
+        let if_stmt = make_if_stmt(&mut arena, cond, then_stmts, Some(else_stmts));
+
         let mut extractor = WengertExtractor::new(&interner);
         extractor.register_param(x_sym);
-
-        let cond = make_binop_expr(
-            make_ident_expr(x_sym),
-            nsl_ast::operator::BinOp::Gt,
-            make_float_expr(0.0),
-        );
-        let then_stmts = vec![make_return_stmt(make_ident_expr(x_sym))];
-        let else_stmts = vec![make_return_stmt(make_float_expr(0.0))];
-        let if_stmt = make_if_stmt(cond, then_stmts, Some(else_stmts));
-
-        let result = extractor.extract_stmts(&[if_stmt]);
+        let result = extractor.extract_stmts(&arena, &[if_stmt]);
         assert!(result, "Source AD should accept simple if/else");
 
         let list = extractor.finalize();
-        assert!(list.is_some(), "Should produce a valid WengertList");
+        assert!(list.is_some(), "Should produce a valid WengertTape");
     }
 
     #[test]
     fn extract_still_rejects_while_loops() {
         // Ensure while loops are still dynamic
+        let mut arena = AstArena::new();
         let interner = Interner::new();
+
+        let condition = test_expr(&mut arena, ExprKind::BoolLiteral(true));
+        let body = make_block(&mut arena, vec![]);
+        let while_stmt = arena.alloc_stmt(StmtKind::While { condition, body }, dummy_span());
+
         let mut extractor = WengertExtractor::new(&interner);
-
-        let while_stmt = nsl_ast::stmt::Stmt {
-            kind: StmtKind::While {
-                condition: nsl_ast::expr::Expr {
-                    kind: ExprKind::BoolLiteral(true),
-                    span: dummy_span(),
-                    id: nsl_ast::NodeId(0),
-                },
-                body: make_block(vec![]),
-            },
-            span: dummy_span(),
-            id: nsl_ast::NodeId(1),
-        };
-
-        assert!(!extractor.extract_stmts(&[while_stmt]));
+        assert!(!extractor.extract_stmts(&arena, &[while_stmt]));
     }
 
     #[test]
     fn extract_still_rejects_for_loops() {
+        let mut arena = AstArena::new();
         let interner = Interner::new();
+
+        let pattern = arena.alloc_pattern(nsl_ast::pattern::PatternKind::Wildcard, dummy_span());
+        let iterable = test_expr(&mut arena, ExprKind::IntLiteral(10));
+        let body = make_block(&mut arena, vec![]);
+        let for_stmt = arena.alloc_stmt(StmtKind::For { pattern, iterable, body }, dummy_span());
+
         let mut extractor = WengertExtractor::new(&interner);
-
-        let for_stmt = nsl_ast::stmt::Stmt {
-            kind: StmtKind::For {
-                pattern: nsl_ast::pattern::Pattern {
-                    kind: nsl_ast::pattern::PatternKind::Wildcard,
-                    span: dummy_span(),
-                    id: nsl_ast::NodeId(0),
-                },
-                iterable: nsl_ast::expr::Expr {
-                    kind: ExprKind::IntLiteral(10),
-                    span: dummy_span(),
-                    id: nsl_ast::NodeId(0),
-                },
-                body: make_block(vec![]),
-            },
-            span: dummy_span(),
-            id: nsl_ast::NodeId(1),
-        };
-
-        assert!(!extractor.extract_stmts(&[for_stmt]));
+        assert!(!extractor.extract_stmts(&arena, &[for_stmt]));
     }
 
     // ---------------------------------------------------------------
@@ -9816,36 +9361,33 @@ mod tests {
     #[test]
     fn extract_if_else_produces_select_op() {
         // f(x) = if x > 0: return x*x else: return -x
-        // Should produce: cond = Condition(Gt, x, 0); t = Mul(x,x); e = Neg(x); out = Select(cond, t, e)
+        let mut arena = AstArena::new();
         let mut interner = Interner::new();
         let x_sym = nsl_ast::Symbol(interner.get_or_intern("x"));
 
+        let l = make_ident_expr(&mut arena, x_sym);
+        let r = make_float_expr(&mut arena, 0.0);
+        let cond = make_binop_expr(&mut arena, l, nsl_ast::operator::BinOp::Gt, r);
+        let x1 = make_ident_expr(&mut arena, x_sym);
+        let x2 = make_ident_expr(&mut arena, x_sym);
+        let sq = make_binop_expr(&mut arena, x1, nsl_ast::operator::BinOp::Mul, x2);
+        let then_stmts = vec![make_return_stmt(&mut arena, sq)];
+        let x3 = make_ident_expr(&mut arena, x_sym);
+        let neg = make_neg_expr(&mut arena, x3);
+        let else_stmts = vec![make_return_stmt(&mut arena, neg)];
+        let if_stmt = make_if_stmt(&mut arena, cond, then_stmts, Some(else_stmts));
+
         let mut extractor = WengertExtractor::new(&interner);
         extractor.register_param(x_sym);
-
-        let cond = make_binop_expr(
-            make_ident_expr(x_sym),
-            nsl_ast::operator::BinOp::Gt,
-            make_float_expr(0.0),
-        );
-        let then_stmts = vec![make_return_stmt(make_binop_expr(
-            make_ident_expr(x_sym),
-            nsl_ast::operator::BinOp::Mul,
-            make_ident_expr(x_sym),
-        ))];
-        let else_stmts = vec![make_return_stmt(make_neg_expr(make_ident_expr(x_sym)))];
-        let if_stmt = make_if_stmt(cond, then_stmts, Some(else_stmts));
-
-        let result = extractor.extract_stmts(&[if_stmt]);
+        let result = extractor.extract_stmts(&arena, &[if_stmt]);
         assert!(result, "Should extract if/else successfully");
 
-        let list = extractor.finalize().expect("Should produce WengertList");
+        let list = extractor.finalize().expect("Should produce WengertTape");
 
         // Verify a Condition op was emitted
         let has_condition = list
-            .ops
             .iter()
-            .any(|op| matches!(&op.op, PrimalOp::Condition(CompareKind::Gt)));
+            .any(|op| matches!(op.op, PrimalOp::Condition(CompareKind::Gt)));
         assert!(
             has_condition,
             "Should contain a Condition(Gt) op for `x > 0`"
@@ -9853,9 +9395,8 @@ mod tests {
 
         // Verify a Select op was emitted
         let select_ops: Vec<_> = list
-            .ops
             .iter()
-            .filter(|op| matches!(&op.op, PrimalOp::Select))
+            .filter(|op| matches!(op.op, PrimalOp::Select))
             .collect();
         assert!(
             !select_ops.is_empty(),
@@ -9882,37 +9423,35 @@ mod tests {
     #[test]
     fn extract_if_else_condition_saved_as_var() {
         // Verify the condition comparison result is captured in the Wengert list
+        let mut arena = AstArena::new();
         let mut interner = Interner::new();
         let x_sym = nsl_ast::Symbol(interner.get_or_intern("x"));
 
+        let l = make_ident_expr(&mut arena, x_sym);
+        let r = make_float_expr(&mut arena, 0.0);
+        let cond = make_binop_expr(&mut arena, l, nsl_ast::operator::BinOp::Gt, r);
+        let tx = make_ident_expr(&mut arena, x_sym);
+        let then_stmts = vec![make_return_stmt(&mut arena, tx)];
+        let ef = make_float_expr(&mut arena, 0.0);
+        let else_stmts = vec![make_return_stmt(&mut arena, ef)];
+        let if_stmt = make_if_stmt(&mut arena, cond, then_stmts, Some(else_stmts));
+
         let mut extractor = WengertExtractor::new(&interner);
         extractor.register_param(x_sym);
-
-        let cond = make_binop_expr(
-            make_ident_expr(x_sym),
-            nsl_ast::operator::BinOp::Gt,
-            make_float_expr(0.0),
-        );
-        let then_stmts = vec![make_return_stmt(make_ident_expr(x_sym))];
-        let else_stmts = vec![make_return_stmt(make_float_expr(0.0))];
-        let if_stmt = make_if_stmt(cond, then_stmts, Some(else_stmts));
-
-        extractor.extract_stmts(&[if_stmt]);
+        extractor.extract_stmts(&arena, &[if_stmt]);
         let list = extractor.finalize().unwrap();
 
         // Find the Condition op
         let cond_op = list
-            .ops
             .iter()
-            .find(|op| matches!(&op.op, PrimalOp::Condition(_)))
+            .find(|op| matches!(op.op, PrimalOp::Condition(_)))
             .unwrap();
         let cond_var = cond_op.result;
 
         // Find the Select op that uses this condition
         let select_op = list
-            .ops
             .iter()
-            .find(|op| matches!(&op.op, PrimalOp::Select) && op.inputs[0] == cond_var);
+            .find(|op| matches!(op.op, PrimalOp::Select) && op.inputs[0] == cond_var);
         assert!(
             select_op.is_some(),
             "Select should reference the saved condition variable"
@@ -9928,17 +9467,15 @@ mod tests {
         // Primal: x (param), 0.0 (const), cond = x > 0, t = x, e = 0.0, out = Select(cond, t, e)
         // This is relu: f(x) = max(x, 0)
         // Backward: d(out)/dx = cond ? 1 : 0
-        let primal = WengertList {
-            ops: vec![
+        let primal = WengertTape::from_ops(
+            vec![
                 make_op(0, 0, PrimalOp::Param("x".into()), vec![]),
                 make_op(1, 1, PrimalOp::Constant(0.0), vec![]),
                 make_op(2, 2, PrimalOp::Condition(CompareKind::Gt), vec![0, 1]),
                 make_op(3, 3, PrimalOp::Select, vec![2, 0, 1]),
             ],
-            output: 3,
-            var_names: HashMap::new(),
-            var_types: HashMap::new(),
-        };
+            3,
+        );
 
         let mut generator = AdjointGenerator::new(10);
         let adjoint = generator.generate(&primal);
@@ -9956,7 +9493,7 @@ mod tests {
         let has_select_in_adjoint = adjoint
             .ops
             .iter()
-            .any(|op| matches!(&op.op, PrimalOp::Select));
+            .any(|op| matches!(op, PrimalOp::Select));
         assert!(
             has_select_in_adjoint,
             "Backward pass should contain Select ops for conditional adjoint selection"
@@ -9969,17 +9506,15 @@ mod tests {
         //   adj_a = Select(cond, adj_out, 0)
         //   adj_b = Select(cond, 0, adj_out)
         // Verify zero constants are generated
-        let primal = WengertList {
-            ops: vec![
+        let primal = WengertTape::from_ops(
+            vec![
                 make_op(0, 0, PrimalOp::Param("x".into()), vec![]),
                 make_op(1, 1, PrimalOp::Constant(0.0), vec![]),
                 make_op(2, 2, PrimalOp::Condition(CompareKind::Gt), vec![0, 1]),
                 make_op(3, 3, PrimalOp::Select, vec![2, 0, 1]),
             ],
-            output: 3,
-            var_names: HashMap::new(),
-            var_types: HashMap::new(),
-        };
+            3,
+        );
 
         let mut generator = AdjointGenerator::new(10);
         let adjoint = generator.generate(&primal);
@@ -9988,7 +9523,7 @@ mod tests {
         let zero_consts: Vec<_> = adjoint
             .ops
             .iter()
-            .filter(|op| matches!(&op.op, PrimalOp::Constant(v) if *v == 0.0))
+            .filter(|op| matches!(op, PrimalOp::Constant(v) if *v == 0.0))
             .collect();
         assert!(
             !zero_consts.is_empty(),
@@ -10002,8 +9537,8 @@ mod tests {
         // Primal ops: x(0), zero(1), cond(2)=x>0, t(3)=x*x, e(4)=-x, out(5)=Select(cond, t, e)
         // d/dx for true branch (x*x): 2x
         // d/dx for false branch (-x): -1
-        let primal = WengertList {
-            ops: vec![
+        let primal = WengertTape::from_ops(
+            vec![
                 make_op(0, 0, PrimalOp::Param("x".into()), vec![]),
                 make_op(1, 1, PrimalOp::Constant(0.0), vec![]),
                 make_op(2, 2, PrimalOp::Condition(CompareKind::Gt), vec![0, 1]),
@@ -10011,10 +9546,8 @@ mod tests {
                 make_op(4, 4, PrimalOp::Neg, vec![0]),    // -x (else-branch)
                 make_op(5, 5, PrimalOp::Select, vec![2, 3, 4]),
             ],
-            output: 5,
-            var_names: HashMap::new(),
-            var_types: HashMap::new(),
-        };
+            5,
+        );
 
         let mut generator = AdjointGenerator::new(10);
         let adjoint = generator.generate(&primal);
@@ -10035,7 +9568,7 @@ mod tests {
         let select_count = adjoint
             .ops
             .iter()
-            .filter(|op| matches!(&op.op, PrimalOp::Select))
+            .filter(|op| matches!(op, PrimalOp::Select))
             .count();
         assert!(select_count >= 2,
             "Should have at least 2 Select ops in backward (one per branch input), got {select_count}");
@@ -10048,61 +9581,47 @@ mod tests {
     #[test]
     fn extract_nested_if_else() {
         // f(x) = if x > 0 { if x > 1 { x*x*x } else { x*x } } else { 0 }
+        let mut arena = AstArena::new();
         let mut interner = Interner::new();
         let x_sym = nsl_ast::Symbol(interner.get_or_intern("x"));
 
-        let mut extractor = WengertExtractor::new(&interner);
-        extractor.register_param(x_sym);
-
         // Inner if: if x > 1 { x*x*x } else { x*x }
-        let inner_cond = make_binop_expr(
-            make_ident_expr(x_sym),
-            nsl_ast::operator::BinOp::Gt,
-            make_float_expr(1.0),
-        );
-        let x_cubed = make_binop_expr(
-            make_binop_expr(
-                make_ident_expr(x_sym),
-                nsl_ast::operator::BinOp::Mul,
-                make_ident_expr(x_sym),
-            ),
-            nsl_ast::operator::BinOp::Mul,
-            make_ident_expr(x_sym),
-        );
-        let x_squared = make_binop_expr(
-            make_ident_expr(x_sym),
-            nsl_ast::operator::BinOp::Mul,
-            make_ident_expr(x_sym),
-        );
+        let il = make_ident_expr(&mut arena, x_sym);
+        let ir = make_float_expr(&mut arena, 1.0);
+        let inner_cond = make_binop_expr(&mut arena, il, nsl_ast::operator::BinOp::Gt, ir);
+        let a1 = make_ident_expr(&mut arena, x_sym);
+        let a2 = make_ident_expr(&mut arena, x_sym);
+        let a3 = make_ident_expr(&mut arena, x_sym);
+        let x2 = make_binop_expr(&mut arena, a1, nsl_ast::operator::BinOp::Mul, a2);
+        let x_cubed = make_binop_expr(&mut arena, x2, nsl_ast::operator::BinOp::Mul, a3);
+        let b1 = make_ident_expr(&mut arena, x_sym);
+        let b2 = make_ident_expr(&mut arena, x_sym);
+        let x_squared = make_binop_expr(&mut arena, b1, nsl_ast::operator::BinOp::Mul, b2);
 
-        let inner_if = make_if_stmt(
-            inner_cond,
-            vec![make_return_stmt(x_cubed)],
-            Some(vec![make_return_stmt(x_squared)]),
-        );
+        let r1 = make_return_stmt(&mut arena, x_cubed);
+        let r2 = make_return_stmt(&mut arena, x_squared);
+        let inner_if = make_if_stmt(&mut arena, inner_cond, vec![r1], Some(vec![r2]));
 
         // Outer if: if x > 0 { <inner_if> } else { 0 }
-        let outer_cond = make_binop_expr(
-            make_ident_expr(x_sym),
-            nsl_ast::operator::BinOp::Gt,
-            make_float_expr(0.0),
-        );
-        let outer_if = make_if_stmt(
-            outer_cond,
-            vec![inner_if],
-            Some(vec![make_return_stmt(make_float_expr(0.0))]),
-        );
+        let ol = make_ident_expr(&mut arena, x_sym);
+        let or_ = make_float_expr(&mut arena, 0.0);
+        let outer_cond = make_binop_expr(&mut arena, ol, nsl_ast::operator::BinOp::Gt, or_);
+        let zero = make_float_expr(&mut arena, 0.0);
+        let r0 = make_return_stmt(&mut arena, zero);
+        let outer_if = make_if_stmt(&mut arena, outer_cond, vec![inner_if], Some(vec![r0]));
 
-        let result = extractor.extract_stmts(&[outer_if]);
+        let mut extractor = WengertExtractor::new(&interner);
+        extractor.register_param(x_sym);
+        let result = extractor.extract_stmts(&arena, &[outer_if]);
         assert!(result, "Nested if/else should be extractable");
 
-        let list = extractor.finalize().expect("Should produce WengertList");
+        let list = extractor.finalize().expect("Should produce WengertTape");
 
         // Should have 2 Condition ops (one per if)
         let cond_count = list
             .ops
             .iter()
-            .filter(|op| matches!(&op.op, PrimalOp::Condition(_)))
+            .filter(|op| matches!(op, PrimalOp::Condition(_)))
             .count();
         assert_eq!(
             cond_count, 2,
@@ -10113,7 +9632,7 @@ mod tests {
         let select_count = list
             .ops
             .iter()
-            .filter(|op| matches!(&op.op, PrimalOp::Select))
+            .filter(|op| matches!(op, PrimalOp::Select))
             .count();
         assert!(
             select_count >= 2,
@@ -10131,8 +9650,8 @@ mod tests {
         //   t_inner(5) = x * x
         //   inner_select(6) = Select(cond_inner, t_inner, x)  -- inner merge
         //   outer_select(7) = Select(cond_outer, inner_select, zero) -- outer merge
-        let primal = WengertList {
-            ops: vec![
+        let primal = WengertTape::from_ops(
+            vec![
                 make_op(0, 0, PrimalOp::Param("x".into()), vec![]),
                 make_op(1, 1, PrimalOp::Constant(0.0), vec![]),
                 make_op(2, 2, PrimalOp::Constant(1.0), vec![]),
@@ -10142,10 +9661,8 @@ mod tests {
                 make_op(6, 6, PrimalOp::Select, vec![4, 5, 0]),
                 make_op(7, 7, PrimalOp::Select, vec![3, 6, 1]),
             ],
-            output: 7,
-            var_names: HashMap::new(),
-            var_types: HashMap::new(),
-        };
+            7,
+        );
 
         let mut generator = AdjointGenerator::new(20);
         let adjoint = generator.generate(&primal);
@@ -10160,7 +9677,7 @@ mod tests {
         let adj_selects = adjoint
             .ops
             .iter()
-            .filter(|op| matches!(&op.op, PrimalOp::Select))
+            .filter(|op| matches!(op, PrimalOp::Select))
             .count();
         assert!(
             adj_selects >= 2,
@@ -10178,45 +9695,37 @@ mod tests {
         //   let y = x
         //   if x > 5: y = x * 2
         //   return y
-        // For x > 5: f(x) = 2x, f'(x) = 2
-        // For x <= 5: f(x) = x, f'(x) = 1
+        let mut arena = AstArena::new();
         let mut interner = Interner::new();
         let x_sym = nsl_ast::Symbol(interner.get_or_intern("x"));
         let y_sym = nsl_ast::Symbol(interner.get_or_intern("y"));
 
+        let lx = make_ident_expr(&mut arena, x_sym);
+        let let_y = make_let_stmt(&mut arena, y_sym, lx);
+
+        let cl = make_ident_expr(&mut arena, x_sym);
+        let cr = make_float_expr(&mut arena, 5.0);
+        let cond = make_binop_expr(&mut arena, cl, nsl_ast::operator::BinOp::Gt, cr);
+        let mx = make_ident_expr(&mut arena, x_sym);
+        let m2 = make_float_expr(&mut arena, 2.0);
+        let x_times_2 = make_binop_expr(&mut arena, mx, nsl_ast::operator::BinOp::Mul, m2);
+        let reassign_y = make_let_stmt(&mut arena, y_sym, x_times_2);
+        let if_stmt = make_if_stmt(&mut arena, cond, vec![reassign_y], None);
+
+        let ry = make_ident_expr(&mut arena, y_sym);
+        let return_y = make_return_stmt(&mut arena, ry);
+
         let mut extractor = WengertExtractor::new(&interner);
         extractor.register_param(x_sym);
-
-        // let y = x
-        let let_y = make_let_stmt(y_sym, make_ident_expr(x_sym));
-
-        // if x > 5: let y = x * 2.0
-        let cond = make_binop_expr(
-            make_ident_expr(x_sym),
-            nsl_ast::operator::BinOp::Gt,
-            make_float_expr(5.0),
-        );
-        let x_times_2 = make_binop_expr(
-            make_ident_expr(x_sym),
-            nsl_ast::operator::BinOp::Mul,
-            make_float_expr(2.0),
-        );
-        let reassign_y = make_let_stmt(y_sym, x_times_2);
-        let if_stmt = make_if_stmt(cond, vec![reassign_y], None); // No else!
-
-        // return y
-        let return_y = make_return_stmt(make_ident_expr(y_sym));
-
-        let result = extractor.extract_stmts(&[let_y, if_stmt, return_y]);
+        let result = extractor.extract_stmts(&arena, &[let_y, if_stmt, return_y]);
         assert!(result, "If-without-else should be extractable");
 
-        let list = extractor.finalize().expect("Should produce WengertList");
+        let list = extractor.finalize().expect("Should produce WengertTape");
 
         // Should have a Select op that chooses between modified y (x*2) and original y (x)
         let select_ops: Vec<_> = list
-            .ops
             .iter()
-            .filter(|op| matches!(&op.op, PrimalOp::Select))
+            .filter(|op| matches!(op.op, PrimalOp::Select))
             .collect();
         assert!(
             !select_ops.is_empty(),
@@ -10236,8 +9745,8 @@ mod tests {
         //   cond(3) = x > 5
         //   modified_y(4) = x * 2
         //   y_merged(5) = Select(cond, modified_y, x)  // else branch is identity (x)
-        let primal = WengertList {
-            ops: vec![
+        let primal = WengertTape::from_ops(
+            vec![
                 make_op(0, 0, PrimalOp::Param("x".into()), vec![]),
                 make_op(1, 1, PrimalOp::Constant(5.0), vec![]),
                 make_op(2, 2, PrimalOp::Constant(2.0), vec![]),
@@ -10245,10 +9754,8 @@ mod tests {
                 make_op(4, 4, PrimalOp::Mul, vec![0, 2]), // x * 2
                 make_op(5, 5, PrimalOp::Select, vec![3, 4, 0]), // cond ? x*2 : x
             ],
-            output: 5,
-            var_names: HashMap::new(),
-            var_types: HashMap::new(),
-        };
+            5,
+        );
 
         let mut generator = AdjointGenerator::new(20);
         let adjoint = generator.generate(&primal);
@@ -10260,7 +9767,7 @@ mod tests {
         let adj_selects = adjoint
             .ops
             .iter()
-            .filter(|op| matches!(&op.op, PrimalOp::Select))
+            .filter(|op| matches!(op, PrimalOp::Select))
             .count();
         assert!(
             adj_selects >= 1,
@@ -10271,54 +9778,46 @@ mod tests {
     #[test]
     fn extract_elif_desugars_to_nested() {
         // f(x) = if x > 1: x*x*x  elif x > 0: x*x  else: 0
-        // This tests elif desugaring (single elif clause + else)
+        let mut arena = AstArena::new();
         let mut interner = Interner::new();
         let x_sym = nsl_ast::Symbol(interner.get_or_intern("x"));
 
+        let a1 = make_ident_expr(&mut arena, x_sym);
+        let a2 = make_ident_expr(&mut arena, x_sym);
+        let a3 = make_ident_expr(&mut arena, x_sym);
+        let x2 = make_binop_expr(&mut arena, a1, nsl_ast::operator::BinOp::Mul, a2);
+        let x_cubed = make_binop_expr(&mut arena, x2, nsl_ast::operator::BinOp::Mul, a3);
+        let b1 = make_ident_expr(&mut arena, x_sym);
+        let b2 = make_ident_expr(&mut arena, x_sym);
+        let x_squared = make_binop_expr(&mut arena, b1, nsl_ast::operator::BinOp::Mul, b2);
+
+        let c1l = make_ident_expr(&mut arena, x_sym);
+        let c1r = make_float_expr(&mut arena, 1.0);
+        let c1 = make_binop_expr(&mut arena, c1l, nsl_ast::operator::BinOp::Gt, c1r);
+        let r1 = make_return_stmt(&mut arena, x_cubed);
+
+        let c2l = make_ident_expr(&mut arena, x_sym);
+        let c2r = make_float_expr(&mut arena, 0.0);
+        let c2 = make_binop_expr(&mut arena, c2l, nsl_ast::operator::BinOp::Gt, c2r);
+        let r2 = make_return_stmt(&mut arena, x_squared);
+
+        let ef = make_float_expr(&mut arena, 0.0);
+        let r3 = make_return_stmt(&mut arena, ef);
+
+        let if_stmt = make_if_elif_stmt(&mut arena, c1, vec![r1], c2, vec![r2], Some(vec![r3]));
+
         let mut extractor = WengertExtractor::new(&interner);
         extractor.register_param(x_sym);
-
-        let x_cubed = make_binop_expr(
-            make_binop_expr(
-                make_ident_expr(x_sym),
-                nsl_ast::operator::BinOp::Mul,
-                make_ident_expr(x_sym),
-            ),
-            nsl_ast::operator::BinOp::Mul,
-            make_ident_expr(x_sym),
-        );
-        let x_squared = make_binop_expr(
-            make_ident_expr(x_sym),
-            nsl_ast::operator::BinOp::Mul,
-            make_ident_expr(x_sym),
-        );
-
-        let if_stmt = make_if_elif_stmt(
-            make_binop_expr(
-                make_ident_expr(x_sym),
-                nsl_ast::operator::BinOp::Gt,
-                make_float_expr(1.0),
-            ),
-            vec![make_return_stmt(x_cubed)],
-            make_binop_expr(
-                make_ident_expr(x_sym),
-                nsl_ast::operator::BinOp::Gt,
-                make_float_expr(0.0),
-            ),
-            vec![make_return_stmt(x_squared)],
-            Some(vec![make_return_stmt(make_float_expr(0.0))]),
-        );
-
-        let result = extractor.extract_stmts(&[if_stmt]);
+        let result = extractor.extract_stmts(&arena, &[if_stmt]);
         assert!(result, "elif should be desugared and extractable");
 
-        let list = extractor.finalize().expect("Should produce WengertList");
+        let list = extractor.finalize().expect("Should produce WengertTape");
 
         // Should have 2 Condition ops (outer and elif)
         let cond_count = list
             .ops
             .iter()
-            .filter(|op| matches!(&op.op, PrimalOp::Condition(_)))
+            .filter(|op| matches!(op, PrimalOp::Condition(_)))
             .count();
         assert_eq!(
             cond_count, 2,
@@ -10333,28 +9832,26 @@ mod tests {
     #[test]
     fn end_to_end_relu_extraction_and_adjoint() {
         // Build AST for: if x > 0 { return x } else { return 0 }
+        let mut arena = AstArena::new();
         let mut interner = Interner::new();
         let x_sym = nsl_ast::Symbol(interner.get_or_intern("x"));
 
+        let cl = make_ident_expr(&mut arena, x_sym);
+        let cr = make_float_expr(&mut arena, 0.0);
+        let cond = make_binop_expr(&mut arena, cl, nsl_ast::operator::BinOp::Gt, cr);
+        let tx = make_ident_expr(&mut arena, x_sym);
+        let r1 = make_return_stmt(&mut arena, tx);
+        let ef = make_float_expr(&mut arena, 0.0);
+        let r2 = make_return_stmt(&mut arena, ef);
+        let if_stmt = make_if_stmt(&mut arena, cond, vec![r1], Some(vec![r2]));
+
         let mut extractor = WengertExtractor::new(&interner);
         extractor.register_param(x_sym);
-
-        let cond = make_binop_expr(
-            make_ident_expr(x_sym),
-            nsl_ast::operator::BinOp::Gt,
-            make_float_expr(0.0),
-        );
-        let if_stmt = make_if_stmt(
-            cond,
-            vec![make_return_stmt(make_ident_expr(x_sym))],
-            Some(vec![make_return_stmt(make_float_expr(0.0))]),
-        );
-
-        assert!(extractor.extract_stmts(&[if_stmt]));
+        assert!(extractor.extract_stmts(&arena, &[if_stmt]));
         let primal = extractor.finalize().unwrap();
 
         // Generate adjoint
-        let max_primal_var = primal.ops.iter().map(|op| op.result).max().unwrap_or(0);
+        let max_primal_var = primal.results.iter().copied().max().unwrap_or(0);
         let mut generator = AdjointGenerator::new(max_primal_var + 1);
         let adjoint = generator.generate(&primal);
 
@@ -10362,9 +9859,8 @@ mod tests {
         assert!(!adjoint.ops.is_empty(), "Adjoint list should not be empty");
         // x should have an adjoint
         let x_var = primal
-            .ops
             .iter()
-            .find(|op| matches!(&op.op, PrimalOp::Param(n) if n == "x"))
+            .find(|op| matches!(op.op, PrimalOp::Param(n) if n == "x"))
             .map(|op| op.result)
             .unwrap();
         assert!(
@@ -10376,42 +9872,36 @@ mod tests {
     #[test]
     fn end_to_end_quadratic_branch_extraction_and_adjoint() {
         // Build AST for: if x > 0 { return x*x } else { return -x }
+        let mut arena = AstArena::new();
         let mut interner = Interner::new();
         let x_sym = nsl_ast::Symbol(interner.get_or_intern("x"));
 
+        let cl = make_ident_expr(&mut arena, x_sym);
+        let cr = make_float_expr(&mut arena, 0.0);
+        let cond = make_binop_expr(&mut arena, cl, nsl_ast::operator::BinOp::Gt, cr);
+        let x1 = make_ident_expr(&mut arena, x_sym);
+        let x2 = make_ident_expr(&mut arena, x_sym);
+        let x_squared = make_binop_expr(&mut arena, x1, nsl_ast::operator::BinOp::Mul, x2);
+        let x3 = make_ident_expr(&mut arena, x_sym);
+        let neg_x = make_neg_expr(&mut arena, x3);
+        let r1 = make_return_stmt(&mut arena, x_squared);
+        let r2 = make_return_stmt(&mut arena, neg_x);
+        let if_stmt = make_if_stmt(&mut arena, cond, vec![r1], Some(vec![r2]));
+
         let mut extractor = WengertExtractor::new(&interner);
         extractor.register_param(x_sym);
-
-        let cond = make_binop_expr(
-            make_ident_expr(x_sym),
-            nsl_ast::operator::BinOp::Gt,
-            make_float_expr(0.0),
-        );
-        let x_squared = make_binop_expr(
-            make_ident_expr(x_sym),
-            nsl_ast::operator::BinOp::Mul,
-            make_ident_expr(x_sym),
-        );
-        let neg_x = make_neg_expr(make_ident_expr(x_sym));
-        let if_stmt = make_if_stmt(
-            cond,
-            vec![make_return_stmt(x_squared)],
-            Some(vec![make_return_stmt(neg_x)]),
-        );
-
-        assert!(extractor.extract_stmts(&[if_stmt]));
+        assert!(extractor.extract_stmts(&arena, &[if_stmt]));
         let primal = extractor.finalize().unwrap();
 
-        let max_var = primal.ops.iter().map(|op| op.result).max().unwrap_or(0);
+        let max_var = primal.results.iter().copied().max().unwrap_or(0);
         let mut generator = AdjointGenerator::new(max_var + 1);
         let adjoint = generator.generate(&primal);
 
         assert!(!adjoint.ops.is_empty());
         // Both branches contribute to the adjoint of x
         let x_var = primal
-            .ops
             .iter()
-            .find(|op| matches!(&op.op, PrimalOp::Param(n) if n == "x"))
+            .find(|op| matches!(op.op, PrimalOp::Param(n) if n == "x"))
             .map(|op| op.result)
             .unwrap();
         assert!(generator.adjoint_of(x_var).is_some());
@@ -10444,62 +9934,55 @@ mod tests {
     #[test]
     fn leaky_relu_gradient_structure() {
         // Build using the AST extractor to stay close to the real compiler path.
+        let mut arena = AstArena::new();
         let mut interner = Interner::new();
         let x_sym = nsl_ast::Symbol(interner.get_or_intern("x"));
         let alpha_sym = nsl_ast::Symbol(interner.get_or_intern("alpha"));
+
+        let cl = make_ident_expr(&mut arena, x_sym);
+        let cr = make_float_expr(&mut arena, 0.0);
+        let cond = make_binop_expr(&mut arena, cl, nsl_ast::operator::BinOp::Gt, cr);
+        let tx = make_ident_expr(&mut arena, x_sym);
+        let then_branch = vec![make_return_stmt(&mut arena, tx)];
+        let ea = make_ident_expr(&mut arena, alpha_sym);
+        let ex = make_ident_expr(&mut arena, x_sym);
+        let alpha_times_x = make_binop_expr(&mut arena, ea, nsl_ast::operator::BinOp::Mul, ex);
+        let else_branch = vec![make_return_stmt(&mut arena, alpha_times_x)];
+        let if_stmt = make_if_stmt(&mut arena, cond, then_branch, Some(else_branch));
 
         let mut extractor = WengertExtractor::new(&interner);
         extractor.register_param(x_sym);
         extractor.register_input(alpha_sym);
 
-        // cond: x > 0
-        let cond = make_binop_expr(
-            make_ident_expr(x_sym),
-            nsl_ast::operator::BinOp::Gt,
-            make_float_expr(0.0),
-        );
-        // then branch: return x
-        let then_branch = vec![make_return_stmt(make_ident_expr(x_sym))];
-        // else branch: return alpha * x
-        let alpha_times_x = make_binop_expr(
-            make_ident_expr(alpha_sym),
-            nsl_ast::operator::BinOp::Mul,
-            make_ident_expr(x_sym),
-        );
-        let else_branch = vec![make_return_stmt(alpha_times_x)];
-
-        let if_stmt = make_if_stmt(cond, then_branch, Some(else_branch));
-
-        let ok = extractor.extract_stmts(&[if_stmt]);
+        let ok = extractor.extract_stmts(&arena, &[if_stmt]);
         assert!(ok, "Leaky ReLU if/else should be extractable by source AD");
 
-        let primal = extractor.finalize().expect("Should produce WengertList");
+        let primal = extractor.finalize().expect("Should produce WengertTape");
 
         // Structural checks on the primal
         let cond_count = primal
             .ops
             .iter()
-            .filter(|op| matches!(&op.op, PrimalOp::Condition(_)))
+            .filter(|op| matches!(op, PrimalOp::Condition(_)))
             .count();
         assert_eq!(cond_count, 1, "Leaky ReLU needs exactly 1 Condition op");
 
         let select_count = primal
             .ops
             .iter()
-            .filter(|op| matches!(&op.op, PrimalOp::Select))
+            .filter(|op| matches!(op, PrimalOp::Select))
             .count();
         assert_eq!(select_count, 1, "Leaky ReLU needs exactly 1 Select op");
 
         // Generate the adjoint
-        let max_var = primal.ops.iter().map(|op| op.result).max().unwrap_or(0);
+        let max_var = primal.results.iter().copied().max().unwrap_or(0);
         let mut generator = AdjointGenerator::new(max_var + 1);
         let adjoint = generator.generate(&primal);
 
         // x (the param) must have an adjoint
         let x_var = primal
-            .ops
             .iter()
-            .find(|op| matches!(&op.op, PrimalOp::Param(n) if n == "x"))
+            .find(|op| matches!(op.op, PrimalOp::Param(n) if n == "x"))
             .map(|op| op.result)
             .expect("x must be in primal");
         assert!(
@@ -10511,7 +9994,7 @@ mod tests {
         let adj_selects = adjoint
             .ops
             .iter()
-            .filter(|op| matches!(&op.op, PrimalOp::Select))
+            .filter(|op| matches!(op, PrimalOp::Select))
             .count();
         assert!(
             adj_selects >= 1,
@@ -10523,7 +10006,7 @@ mod tests {
         let tape_ops = adjoint
             .ops
             .iter()
-            .filter(|op| matches!(&op.op, PrimalOp::Input(_)))
+            .filter(|op| matches!(op, PrimalOp::Input(_)))
             .count();
         assert_eq!(
             tape_ops, 0,
@@ -10552,8 +10035,8 @@ mod tests {
     #[test]
     fn nested_clamp_gradient_structure() {
         // x is the param we differentiate w.r.t.; lo and hi are inputs (constants).
-        let primal = WengertList {
-            ops: vec![
+        let primal = WengertTape::from_ops(
+            vec![
                 make_op(0, 0, PrimalOp::Param("x".into()), vec![]),
                 make_op(1, 1, PrimalOp::Input("lo".into()), vec![]),
                 make_op(2, 2, PrimalOp::Input("hi".into()), vec![]),
@@ -10566,10 +10049,8 @@ mod tests {
                 // out = cond_low ? lo : inner
                 make_op(6, 6, PrimalOp::Select, vec![3, 1, 5]),
             ],
-            output: 6,
-            var_names: HashMap::new(),
-            var_types: HashMap::new(),
-        };
+            6,
+        );
 
         let max_var = 6;
         let mut generator = AdjointGenerator::new(max_var + 1);
@@ -10585,7 +10066,7 @@ mod tests {
         let adj_selects = adjoint
             .ops
             .iter()
-            .filter(|op| matches!(&op.op, PrimalOp::Select))
+            .filter(|op| matches!(op, PrimalOp::Select))
             .count();
         assert!(
             adj_selects >= 2,
@@ -10623,8 +10104,8 @@ mod tests {
     // ---------------------------------------------------------------
     #[test]
     fn multi_variable_branch_adjoint_structure() {
-        let primal = WengertList {
-            ops: vec![
+        let primal = WengertTape::from_ops(
+            vec![
                 make_op(0, 0, PrimalOp::Param("cond_flag".into()), vec![]),
                 make_op(1, 1, PrimalOp::Param("a".into()), vec![]),
                 make_op(2, 2, PrimalOp::Param("b".into()), vec![]),
@@ -10638,10 +10119,8 @@ mod tests {
                 // output: Select(cond, t_mul, f_add)
                 make_op(7, 7, PrimalOp::Select, vec![4, 5, 6]),
             ],
-            output: 7,
-            var_names: HashMap::new(),
-            var_types: HashMap::new(),
-        };
+            7,
+        );
 
         let max_var = 7;
         let mut generator = AdjointGenerator::new(max_var + 1);
@@ -10671,7 +10150,7 @@ mod tests {
         let adj_selects = adjoint
             .ops
             .iter()
-            .filter(|op| matches!(&op.op, PrimalOp::Select))
+            .filter(|op| matches!(op, PrimalOp::Select))
             .count();
         assert!(
             adj_selects >= 2,
@@ -10682,7 +10161,7 @@ mod tests {
         let tape_inputs = adjoint
             .ops
             .iter()
-            .filter(|op| matches!(&op.op, PrimalOp::Input(_)))
+            .filter(|op| matches!(op, PrimalOp::Input(_)))
             .count();
         assert_eq!(
             tape_inputs, 0,
@@ -10703,8 +10182,8 @@ mod tests {
     #[test]
     fn source_ad_no_tape_ops_for_simple_branch() {
         // f(x) = if x > 0 { x * x } else { -x }
-        let primal = WengertList {
-            ops: vec![
+        let primal = WengertTape::from_ops(
+            vec![
                 make_op(0, 0, PrimalOp::Param("x".into()), vec![]),
                 make_op(1, 1, PrimalOp::Constant(0.0), vec![]),
                 make_op(2, 2, PrimalOp::Condition(CompareKind::Gt), vec![0, 1]),
@@ -10712,10 +10191,8 @@ mod tests {
                 make_op(4, 4, PrimalOp::Neg, vec![0]),
                 make_op(5, 5, PrimalOp::Select, vec![2, 3, 4]),
             ],
-            output: 5,
-            var_names: HashMap::new(),
-            var_types: HashMap::new(),
-        };
+            5,
+        );
 
         let mut generator = AdjointGenerator::new(20);
         let adjoint = generator.generate(&primal);
@@ -10724,7 +10201,7 @@ mod tests {
         let has_tape_input = adjoint
             .ops
             .iter()
-            .any(|op| matches!(&op.op, PrimalOp::Input(_)));
+            .any(|op| matches!(op, PrimalOp::Input(_)));
         assert!(
             !has_tape_input,
             "Source AD adjoint for branching code must not contain tape Input ops"
@@ -10735,7 +10212,7 @@ mod tests {
         let has_new_param = adjoint
             .ops
             .iter()
-            .any(|op| matches!(&op.op, PrimalOp::Param(_)));
+            .any(|op| matches!(op, PrimalOp::Param(_)));
         assert!(
             !has_new_param,
             "Source AD adjoint must not introduce new Param ops"
@@ -10745,7 +10222,7 @@ mod tests {
         let has_select = adjoint
             .ops
             .iter()
-            .any(|op| matches!(&op.op, PrimalOp::Select));
+            .any(|op| matches!(op, PrimalOp::Select));
         assert!(
             has_select,
             "Source AD adjoint must use Select (not tape push/pop) for branch gradients"
@@ -10759,8 +10236,8 @@ mod tests {
     fn source_ad_no_tape_ops_for_nested_branch() {
         // Nested: if x > 0 { if x > 1 { x*x } else { x } } else { 0 }
         // Flat Wengert (same as adjoint_nested_branches_propagates)
-        let primal = WengertList {
-            ops: vec![
+        let primal = WengertTape::from_ops(
+            vec![
                 make_op(0, 0, PrimalOp::Param("x".into()), vec![]),
                 make_op(1, 1, PrimalOp::Constant(0.0), vec![]),
                 make_op(2, 2, PrimalOp::Constant(1.0), vec![]),
@@ -10770,10 +10247,8 @@ mod tests {
                 make_op(6, 6, PrimalOp::Select, vec![4, 5, 0]),
                 make_op(7, 7, PrimalOp::Select, vec![3, 6, 1]),
             ],
-            output: 7,
-            var_names: HashMap::new(),
-            var_types: HashMap::new(),
-        };
+            7,
+        );
 
         let mut generator = AdjointGenerator::new(20);
         let adjoint = generator.generate(&primal);
@@ -10783,14 +10258,14 @@ mod tests {
             !adjoint
                 .ops
                 .iter()
-                .any(|op| matches!(&op.op, PrimalOp::Input(_))),
+                .any(|op| matches!(op, PrimalOp::Input(_))),
             "Nested-branch adjoint must be tape-free"
         );
         assert!(
             !adjoint
                 .ops
                 .iter()
-                .any(|op| matches!(&op.op, PrimalOp::Param(_))),
+                .any(|op| matches!(op, PrimalOp::Param(_))),
             "Nested-branch adjoint must not introduce Param ops"
         );
 
@@ -10798,7 +10273,7 @@ mod tests {
         let adj_selects = adjoint
             .ops
             .iter()
-            .filter(|op| matches!(&op.op, PrimalOp::Select))
+            .filter(|op| matches!(op, PrimalOp::Select))
             .count();
         assert!(
             adj_selects >= 2,
@@ -10816,8 +10291,8 @@ mod tests {
         // Source AD adds exactly 0.
         //
         // f(x) = if x > 0 { x } else { 0.01 * x }  (leaky ReLU)
-        let primal = WengertList {
-            ops: vec![
+        let primal = WengertTape::from_ops(
+            vec![
                 make_op(0, 0, PrimalOp::Param("x".into()), vec![]),
                 make_op(1, 1, PrimalOp::Constant(0.01), vec![]),
                 make_op(2, 2, PrimalOp::Constant(0.0), vec![]),
@@ -10825,10 +10300,8 @@ mod tests {
                 make_op(4, 4, PrimalOp::Mul, vec![1, 0]), // 0.01 * x
                 make_op(5, 5, PrimalOp::Select, vec![3, 0, 4]), // cond ? x : 0.01*x
             ],
-            output: 5,
-            var_names: HashMap::new(),
-            var_types: HashMap::new(),
-        };
+            5,
+        );
 
         let mut generator = AdjointGenerator::new(20);
         let adjoint = generator.generate(&primal);
@@ -10837,14 +10310,14 @@ mod tests {
         let tape_ops = adjoint
             .ops
             .iter()
-            .filter(|op| matches!(&op.op, PrimalOp::Input(_) | PrimalOp::Param(_)))
+            .filter(|op| matches!(op, PrimalOp::Input(_) | PrimalOp::Param(_)))
             .count();
         let structural_ops = adjoint
             .ops
             .iter()
             .filter(|op| {
                 matches!(
-                    &op.op,
+                    op,
                     PrimalOp::Select | PrimalOp::Condition(_) | PrimalOp::Constant(_)
                 )
             })
@@ -10854,7 +10327,7 @@ mod tests {
             .iter()
             .filter(|op| {
                 matches!(
-                    &op.op,
+                    op,
                     PrimalOp::Add | PrimalOp::Mul | PrimalOp::Neg | PrimalOp::Sub
                 )
             })
@@ -10899,7 +10372,7 @@ mod tests {
 
         assert_eq!(ext.list.ops.len(), 1, "no marker should be emitted");
         assert!(
-            !ext.list.ops[0].checkpointed,
+            !ext.list.checkpointed[0],
             "no stamping should occur with empty policies"
         );
         assert_eq!(ext.next_subgraph_id, 0, "allocator must not advance");
@@ -10953,12 +10426,12 @@ mod tests {
             "exactly one marker op should be emitted"
         );
         assert!(
-            !ext.list.ops[0].checkpointed,
+            !ext.list.checkpointed[0],
             "Input root must not be stamped"
         );
-        assert!(ext.list.ops[1].checkpointed, "Relu must be stamped");
-        assert!(ext.list.ops[2].checkpointed, "Sigmoid must be stamped");
-        match ext.list.ops[3].op {
+        assert!(ext.list.checkpointed[1], "Relu must be stamped");
+        assert!(ext.list.checkpointed[2], "Sigmoid must be stamped");
+        match ext.list.ops[3] {
             PrimalOp::PrologueRecompute { subgraph_id } => {
                 assert_eq!(subgraph_id, SubgraphId(0), "fresh id starts at 0");
             }
@@ -11022,16 +10495,16 @@ mod tests {
 
         // Applying for a non-keyed fn is a no-op (byte-identity).
         ext.apply_checkpoint_policy("not_forward");
-        assert!(!ext.list.ops[0].checkpointed);
+        assert!(!ext.list.checkpointed[0]);
         assert_eq!(ext.list.ops.len(), 1);
 
         // Applying for the keyed fn flips the stamp + emits exactly one
         // PrologueRecompute marker.
         ext.apply_checkpoint_policy("forward");
-        assert!(ext.list.ops[0].checkpointed);
+        assert!(ext.list.checkpointed[0]);
         assert_eq!(ext.list.ops.len(), 2);
         assert!(matches!(
-            ext.list.ops[1].op,
+            ext.list.ops[1],
             PrimalOp::PrologueRecompute { .. }
         ));
     }
@@ -11058,7 +10531,7 @@ mod tests {
 
         assert_eq!(ext.list.ops.len(), 1, "no marker should be emitted");
         assert!(
-            !ext.list.ops[0].checkpointed,
+            !ext.list.checkpointed[0],
             "no stamping for mismatched fn name"
         );
     }

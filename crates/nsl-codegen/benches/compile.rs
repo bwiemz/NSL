@@ -20,8 +20,8 @@ use std::path::{Path, PathBuf};
 use std::time::Duration;
 
 use criterion::{criterion_group, criterion_main, Criterion, Throughput};
-use nsl_ast::stmt::{Stmt, StmtKind};
-use nsl_ast::{Module, Symbol};
+use nsl_ast::stmt::StmtKind;
+use nsl_ast::{Module, StmtId, Symbol};
 use nsl_codegen::{cfie_serve, compile, pass_trace, CompileOptions};
 use nsl_errors::{FileId, Level};
 use nsl_lexer::Interner;
@@ -66,20 +66,29 @@ fn skip_reason(src: &str) -> Option<&'static str> {
 /// carrying CFIE keys (`CfieServeConfig::requests_cfie`).
 fn has_cfie_serve(module: &Module, interner: &Interner) -> bool {
     let resolve = |sym: Symbol| -> String { interner.resolve(sym.0).unwrap_or("").to_string() };
-    fn is_cfie_serve(stmt: &Stmt, resolve: &dyn Fn(Symbol) -> String) -> bool {
-        match &stmt.kind {
-            StmtKind::ServeBlock(sb) => cfie_serve::extract(sb, resolve).requests_cfie(),
+    fn is_cfie_serve(
+        arena: &nsl_ast::arena::AstArena,
+        stmt_id: StmtId,
+        resolve: &dyn Fn(Symbol) -> String,
+    ) -> bool {
+        match arena.stmt_kind(stmt_id) {
+            StmtKind::ServeBlock(sb) => cfie_serve::extract(arena, sb, resolve).requests_cfie(),
             StmtKind::Decorated { decorators, stmt } => {
-                is_cfie_serve(stmt, resolve)
-                    || (matches!(stmt.kind, StmtKind::ServeBlock(_))
-                        && decorators
-                            .iter()
-                            .any(|d| d.name.len() == 1 && resolve(d.name[0]) == "cfie"))
+                is_cfie_serve(arena, *stmt, resolve)
+                    || (matches!(arena.stmt_kind(*stmt), StmtKind::ServeBlock(_))
+                        && arena.decorators(*decorators).iter().any(|d| {
+                            let names = arena.symbols(d.name);
+                            names.len() == 1 && resolve(names[0]) == "cfie"
+                        }))
             }
             _ => false,
         }
     }
-    module.stmts.iter().any(|s| is_cfie_serve(s, &resolve))
+    module
+        .arena
+        .stmts(module.stmts)
+        .iter()
+        .any(|&s| is_cfie_serve(&module.arena, s, &resolve))
 }
 
 fn frontend(src: &str) -> Option<(Module, Interner, TypeMap)> {

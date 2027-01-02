@@ -32,7 +32,7 @@ nsl-codegen.workspace = true
 nsl-env.workspace = true
 # `nsl abi`: the C-API table and its host-language mirrors (dependency-free).
 nsl-abi.workspace = true
-nsl-runtime = { path = "../nsl-runtime", features = ["interop"] }
+nsl-runtime = { path = "../nsl-runtime", optional = true }
 # Diagnostics (`nsl_log!`, roadmap C3): the tracing-only front door.
 nsl-log.workspace = true
 clap.workspace = true
@@ -43,25 +43,50 @@ toml.workspace = true
 safetensors = "0.8"
 half = { version = "2.4", features = ["std"] }
 memmap2 = "0.9"
-tokenizers = { version = "0.21", default-features = false, features = ["onig"] }
+sha2 = "0.11"
+tokenizers = { version = "0.21", default-features = false, features = ["onig"], optional = true }
 
 [features]
 default = []
-cuda = ["nsl-codegen/cuda"]
-nccl = ["cuda", "nsl-codegen/nccl"]
-test-hooks = ["nsl-codegen/test-hooks"]
-# M62b Spec C — passthrough feature so `cargo build -p nsl-cli --features onnx-rt-op`
-# enables nsl-runtime's ONNX Runtime custom-op surface (`RegisterCustomOps`) in the
-# .so/.dll produced by `nsl build --shared-lib`.
-onnx-rt-op = ["nsl-runtime/onnx-rt-op"]
+cuda = ["nsl-codegen/cuda", "nsl-runtime?/cuda"]
+nccl = ["cuda", "nsl-codegen/nccl", "nsl-runtime?/nccl"]
+test-hooks = ["nsl-codegen/test-hooks", "nsl-runtime?/test-hooks"]
+onnx-rt-op = ["dep:nsl-runtime", "nsl-runtime/onnx-rt-op"]
+interop-hub = ["dep:nsl-runtime", "nsl-runtime/interop-hub"]
+interop-onnx = ["dep:nsl-runtime", "nsl-runtime/interop-onnx"]
+interop = ["interop-hub", "interop-onnx"]
+tokenizer-onig = ["dep:tokenizers", "dep:nsl-runtime", "nsl-runtime/tokenizer-onig"]
+experimental-wggo = ["nsl-codegen/experimental-wggo"]
+experimental-wrga = ["nsl-semantic/experimental-wrga", "nsl-codegen/experimental-wrga", "nsl-runtime?/experimental-wrga"]
+experimental-cep = ["nsl-semantic/experimental-cep", "nsl-codegen/experimental-cep"]
+experimental-cfie = ["nsl-semantic/experimental-cfie", "nsl-codegen/experimental-cfie", "nsl-runtime?/experimental-cfie"]
+experimental-csha = ["nsl-semantic/experimental-csha", "nsl-codegen/experimental-csha", "nsl-runtime?/experimental-csha"]
+experimental-cpdt = ["nsl-semantic/experimental-cpdt", "nsl-codegen/experimental-cpdt", "nsl-runtime?/experimental-cpdt"]
+experimental-cpkd = ["nsl-semantic/experimental-cpkd", "nsl-codegen/experimental-cpkd", "nsl-runtime?/experimental-cpkd"]
+experimental-fase = ["nsl-codegen/experimental-fase", "nsl-runtime?/experimental-fase"]
+experimental-all = [
+    "interop-hub",
+    "interop-onnx",
+    "tokenizer-onig",
+    "experimental-wggo",
+    "experimental-wrga",
+    "experimental-cep",
+    "experimental-cfie",
+    "experimental-csha",
+    "experimental-cpdt",
+    "experimental-cpkd",
+    "experimental-fase",
+    "nsl-semantic/experimental-all",
+    "nsl-codegen/experimental-all",
+    "nsl-runtime/experimental-all",
+]
 # CSHA cycle 19 T1 — propagate to nsl-codegen + nsl-runtime so the CLI
 # builds cleanly with the dS-probe machinery enabled. Non-invasive on
 # default feature configurations.
 
 [dev-dependencies]
+nsl-runtime = { path = "../nsl-runtime" }
 tempfile = "3"
-# corpus_manifest_gate: same version the workspace already carries via nsl-codegen
-sha2 = "0.11"
 assert_cmd = "2"
 predicates = "3"
 criterion.workspace = true

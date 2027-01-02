@@ -1,16 +1,16 @@
 from nsl.nn.losses import cross_entropy
 
 model Inner:
-    w: Tensor = randn([8, 8])
+    param w: Tensor = randn([8, 8])
 
     fn forward(self, x: Tensor) -> Tensor:
         return relu(x @ self.w)
 
 model Outer:
-    embed: Tensor = randn([16, 8])
-    block: Inner = Inner()
-    tail: Inner = Inner()
-    head: Tensor = randn([8, 16])
+    param embed: Tensor = randn([16, 8])
+    param block: Inner = Inner()
+    param tail: Inner = Inner()
+    param head: Tensor = randn([8, 16])
 
     fn forward(self, input_ids: Tensor) -> Tensor:
         let s = input_ids.shape

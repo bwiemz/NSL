@@ -4,8 +4,8 @@
 #   let reshaped = tensor.reshape([batch, dim_val])
 
 model ConfigModel:
-    w: Tensor = randn([8, 4])
-    _hidden: Tensor = full([1], 4.0)
+    param w: Tensor = randn([8, 4])
+    buffer _hidden: Tensor = full([1], 4.0)
 
     fn forward(self, x: Tensor) -> Tensor:
         let h = int(self._hidden.item())

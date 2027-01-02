@@ -1,4 +1,3 @@
-use std::cell::RefCell;
 use std::collections::{HashMap, HashSet};
 
 use crate::list::NslList;
@@ -231,7 +230,7 @@ impl Tape {
         dependent.contains(&id_of(ptr))
     }
 
-    fn new() -> Self {
+    pub(crate) fn new() -> Self {
         Tape {
             ops: Vec::new(),
             param_set: HashSet::new(),
@@ -491,7 +490,7 @@ pub(crate) fn refuse_without_backward_rule(input_ptr: i64, op: &str) {
     if !is_recording() {
         return;
     }
-    if TAPE.with(|t| t.borrow().depends_on_params(input_ptr)) {
+    if crate::context::with_tape(|t| t.depends_on_params(input_ptr)) {
         crate::nsl_log!(ERROR, "tape-ad",
             "nsl: `{op}` has no backward rule, so inside a grad/train block the gradient of \
              everything computed before it would silently be zero. Apply it outside the block, \
@@ -501,44 +500,14 @@ pub(crate) fn refuse_without_backward_rule(input_ptr: i64, op: &str) {
     }
 }
 
-thread_local! {
-    pub(crate) static TAPE: RefCell<Tape> = RefCell::new(Tape::new());
-}
-
-// ---------------------------------------------------------------------------
-// Test-only helpers (gated on `test-hooks`)
-// ---------------------------------------------------------------------------
-//
-// Spec B's headline-invariant contract test
-// (`tests/backward_does_not_consult_live_tape.rs`) needs to inspect the
-// thread-local tape's op count to verify the move-out step left the
-// live tape empty. Exposing the `TAPE` thread_local directly would
-// require making it `pub`, which leaks the autodiff implementation
-// surface to every downstream crate. Instead, expose a narrow
-// inspector function under the `test-hooks` feature.
-
-/// Number of ops currently held in the thread-local tape. Used by
-/// Spec B's headline-invariant contract test to verify forward-grad's
-/// move-out step (§4.2) drains the tape.
 #[cfg(feature = "test-hooks")]
 pub fn test_tape_ops_len() -> usize {
-    TAPE.with(|t| t.borrow().ops.len())
+    crate::context::with_tape(|t| t.ops.len())
 }
 
-/// Drain the thread-local tape's ops into a Vec, also snapshotting the
-/// current `param_set`. Mirrors the move-out step that
-/// `nsl_model_forward_grad` (§4.2) performs at the end of a successful
-/// forward. Used by Spec B's headline-invariant contract test to
-/// construct `GradContext` instances without going through the
-/// `@export` dispatch path (which currently doesn't thread weight
-/// pointers through to the tape — see `c_wrapper.rs:95-97`).
-///
-/// After this call, `recording` is reset to false and `pause_depth` to
-/// 0, matching the RAII drop guard's effect.
 #[cfg(feature = "test-hooks")]
 pub fn test_drain_tape_and_params() -> (Vec<TapeOp>, Vec<i64>) {
-    TAPE.with(|t| {
-        let mut tape = t.borrow_mut();
+    crate::context::with_tape_mut(|tape| {
         let params: Vec<i64> = tape.param_set.iter().copied().collect();
         let ops = std::mem::take(&mut tape.ops);
         tape.recording = false;
@@ -547,39 +516,26 @@ pub fn test_drain_tape_and_params() -> (Vec<TapeOp>, Vec<i64>) {
     })
 }
 
-/// Test hook: directly set the thread-local `TAPE.recording` flag.
-/// Spec B T5 uses this to assert the re-entry guard fires without
-/// actually starting a forward.
-///
-/// Pairs with `is_recording()` for read-back. Does NOT touch
-/// `pause_depth` or `ops` — call `test_drain_tape_and_params` first
-/// (or after) if a fully-clean state is required.
 #[cfg(feature = "test-hooks")]
 #[unsafe(no_mangle)]
 pub extern "C" fn test_set_recording(on: bool) {
-    TAPE.with(|t| t.borrow_mut().recording = on);
+    crate::context::with_tape_mut(|t| t.recording = on);
 }
 
-/// Test hook: read the thread-local `TAPE.pause_depth` value
-/// directly. Spec B T5's RAII guard cleanup test uses this to
-/// verify the guard's Drop body reset pause_depth to 0.
 #[cfg(feature = "test-hooks")]
 pub fn test_tape_pause_depth() -> i32 {
-    TAPE.with(|t| t.borrow().pause_depth)
+    crate::context::with_tape(|t| t.pause_depth)
 }
 
 pub fn is_recording() -> bool {
-    TAPE.with(|t| { let tape = t.borrow(); tape.recording && tape.pause_depth == 0 })
+    crate::context::GradCtx::current().is_recording()
 }
 
-/// Record a transient free that `nsl_tensor_free_transient` skipped because
-/// the tape was recording. The deferred decrement lands in `nsl_tape_stop`
-/// (or is swept as stale by the next `nsl_tape_start`).
 pub(crate) fn defer_transient_free(ptr: i64) {
     if ptr == 0 {
         return;
     }
-    TAPE.with(|t| t.borrow_mut().deferred_transients.push(ptr));
+    crate::context::with_tape_mut(|t| t.deferred_transients.push(ptr));
 }
 
 /// Debug-only invariant check for `desc_to_nsl_tensor`'s tape_id import path.
@@ -632,8 +588,7 @@ pub fn debug_assert_tape_id_in_range(tape_id: i64) {
         tape_id != 0,
         "debug_assert_tape_id_in_range called with tape_id=0; caller must early-return on 0"
     );
-    TAPE.with(|t| {
-        let tape = t.borrow();
+    crate::context::with_tape(|tape| {
         debug_assert!(
             tape_id < tape.next_id,
             "imported desc.tape_id={} >= tape.next_id={} — Tape::next_id monotonicity invariant violated. \
@@ -646,7 +601,7 @@ pub fn debug_assert_tape_id_in_range(tape_id: i64) {
 }
 
 pub fn pop_last_op() {
-    TAPE.with(|t| { t.borrow_mut().ops.pop(); });
+    crate::context::with_tape_mut(|t| { t.ops.pop(); });
 }
 
 /// Leak-hunt trace (`NSL_DEBUG_MEM_TRACE=1`): one-line summary of a tape op's
@@ -693,19 +648,19 @@ fn tape_op_trace(op: &TapeOp) -> String {
 pub(crate) struct TapePause;
 impl TapePause {
     pub(crate) fn new() -> Self {
-        TAPE.with(|t| t.borrow_mut().pause_depth += 1);
+        crate::context::with_tape_mut(|t| t.pause_depth += 1);
         TapePause
     }
 }
 impl Drop for TapePause {
     fn drop(&mut self) {
-        TAPE.with(|t| t.borrow_mut().pause_depth -= 1);
+        crate::context::with_tape_mut(|t| t.pause_depth -= 1);
     }
 }
 
 /// Whether a `grad` block or train step is running (also under `@no_grad`).
 pub(crate) fn is_tape_open() -> bool {
-    TAPE.with(|t| t.borrow().recording)
+    crate::context::with_tape(|t| t.recording)
 }
 
 /// What a value computed inside a train step is, when it is stored into the
@@ -744,8 +699,7 @@ pub(crate) struct Store<'a> {
 /// the program maintains the field by hand, as in a callback, unless it is a
 /// method and the value is not an update.
 pub(crate) fn classify_stored(x: i64, p: i64, store: &Store) -> Stored {
-    TAPE.with(|t| {
-        let tape = t.borrow();
+    crate::context::with_tape(|tape| {
         if !tape.param_set.contains(&p) {
             return Stored::Weight { id: None };
         }
@@ -820,9 +774,8 @@ pub(crate) fn classify_stored(x: i64, p: i64, store: &Store) -> Stored {
 /// Converts identity fields from raw pointers to tape_ids via assign_ids.
 pub fn maybe_record(mut op: TapeOp) {
     if !is_recording() { return; }
-    TAPE.with(|t| {
-        let mut tape = t.borrow_mut();
-        op.assign_ids(&mut tape);
+    crate::context::with_tape_mut(|tape| {
+        op.assign_ids(tape);
         if crate::tensor::tensor_trace_on() {
             crate::nsl_log!(INFO, "tape-trace", "[tape-trace] record {}", tape_op_trace(&op));
         }
@@ -835,7 +788,7 @@ pub fn maybe_record(mut op: TapeOp) {
 /// the step's `nsl_tape_start`.
 #[unsafe(no_mangle)]
 pub extern "C" fn nsl_tape_assert_idle() {
-    if TAPE.with(|t| t.borrow().recording) {
+    if crate::context::with_tape(|t| t.recording) {
         crate::fatal::die(
             crate::fatal::Fatal::Unsupported,
             "nsl: a train block cannot run while a `grad` block or another train step is \
@@ -850,7 +803,7 @@ pub extern "C" fn nsl_tape_assert_idle() {
 /// zero gradients, so it is refused.
 #[unsafe(no_mangle)]
 pub extern "C" fn nsl_tape_begin(param_list: i64) {
-    if TAPE.with(|t| t.borrow().recording) {
+    if crate::context::with_tape(|t| t.recording) {
         crate::nsl_log!(ERROR, "tape-ad",
             "nsl: a `grad` block or train step started inside another one (through a function \
              call). The inner one would discard what the outer one recorded, leaving the outer \
@@ -887,8 +840,7 @@ pub extern "C" fn nsl_tape_start(param_list: i64) {
             }
         }
     }
-    let stale_deferred = TAPE.with(|t| {
-        let mut tape = t.borrow_mut();
+    let stale_deferred = crate::context::with_tape_mut(|tape| {
         // Release any saved tensor refs from a previous tape session
         // (prevents refcount leaks if tape_start is called without tape_stop)
         release_tape_op_refs(&tape.ops);
@@ -903,8 +855,7 @@ pub extern "C" fn nsl_tape_start(param_list: i64) {
     for ptr in stale_deferred {
         crate::tensor::nsl_tensor_free_if_valid(ptr);
     }
-    TAPE.with(|t| {
-        let mut tape = t.borrow_mut();
+    crate::context::with_tape_mut(|tape| {
         tape.recording = true;
         tape.pause_depth = 0;
         // Do NOT reset next_id — parameters retain their tape_ids across steps.
@@ -1145,13 +1096,12 @@ pub(crate) fn record_index_write(target_ptr: i64, region: &[(usize, usize)], kee
     // A write under `@no_grad` is not recorded, but the one over a saved
     // tensor is refused there too: the backward would read the new values.
     let (recording, paused) =
-        TAPE.with(|t| (t.borrow().recording, t.borrow().pause_depth > 0));
+        crate::context::with_tape(|t| (t.recording, t.pause_depth > 0));
     if !recording {
         return;
     }
     let owner = storage_owner(target_ptr);
-    TAPE.with(|t| {
-        let mut tape = t.borrow_mut();
+    crate::context::with_tape_mut(|tape| {
         for op in &tape.ops {
             let mut hit = false;
             for_each_saved_ref(op, |p| hit |= p != 0 && storage_owner(p) == owner);
@@ -1203,8 +1153,8 @@ fn keep_saved_values(owner: i64) {
     let in_storage = |p: i64| p != 0 && storage_owner(p) == owner;
     // One copy per saved handle; not made under the borrow of the tape.
     let mut copies = HashMap::new();
-    TAPE.with(|t| {
-        for op in &t.borrow().ops {
+    crate::context::with_tape(|tape| {
+        for op in &tape.ops {
             if !matches!(op, TapeOp::FlashAttention { .. }) {
                 for_each_saved_ref(op, |p| {
                     if in_storage(p) {
@@ -1223,8 +1173,8 @@ fn keep_saved_values(owner: i64) {
         .map(|p| (p, (crate::tensor::nsl_tensor_clone(p), false)))
         .collect();
     let mut released = Vec::new();
-    TAPE.with(|t| {
-        for op in &mut t.borrow_mut().ops {
+    crate::context::with_tape_mut(|tape| {
+        for op in &mut tape.ops {
             if matches!(op, TapeOp::FlashAttention { .. }) {
                 continue;
             }
@@ -1251,7 +1201,7 @@ fn keep_saved_values(owner: i64) {
 /// in its own shape. A value an earlier op saved is kept aside
 /// ([`keep_saved_values`]). A no-op while the tape is not recording.
 pub(crate) fn record_copy(dst_ptr: i64, src_ptr: i64) {
-    if !TAPE.with(|t| t.borrow().recording) {
+    if !crate::context::with_tape(|t| t.recording) {
         return;
     }
     keep_saved_values(storage_owner(dst_ptr));
@@ -1279,8 +1229,7 @@ pub extern "C" fn nsl_tape_stop() {
     // then free the deferred transients AFTER dropping it — a free can
     // re-enter tape code (is_recording checks in the tensor layer), and
     // recording is already false so re-entrant frees take the normal path.
-    let deferred = TAPE.with(|t| {
-        let mut tape = t.borrow_mut();
+    let deferred = crate::context::with_tape_mut(|tape| {
         tape.recording = false;
         tape.pause_depth = 0;
 
@@ -1303,18 +1252,17 @@ pub extern "C" fn nsl_tape_stop() {
 /// Pause recording (used by @no_grad). Increments pause depth.
 #[unsafe(no_mangle)]
 pub extern "C" fn nsl_tape_pause() {
-    TAPE.with(|t| {
-        t.borrow_mut().pause_depth += 1;
+    crate::context::with_tape_mut(|t| {
+        t.pause_depth += 1;
     });
 }
 
 /// Resume recording after a pause. Decrements pause depth.
 #[unsafe(no_mangle)]
 pub extern "C" fn nsl_tape_resume() {
-    TAPE.with(|t| {
-        let mut tape = t.borrow_mut();
-        if tape.pause_depth > 0 {
-            tape.pause_depth -= 1;
+    crate::context::with_tape_mut(|t| {
+        if t.pause_depth > 0 {
+            t.pause_depth -= 1;
         }
     });
 }

@@ -6,6 +6,8 @@
 //! friends parsed cleanly but had zero codegen effect. These tests pin the
 //! new side-table API that downstream codegen consults.
 
+#![cfg(feature = "experimental-csha")]
+
 use nsl_errors::FileId;
 use nsl_lexer::Interner;
 

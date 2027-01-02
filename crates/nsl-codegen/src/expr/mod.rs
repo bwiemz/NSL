@@ -18,15 +18,16 @@ use crate::compiler::Compiler;
 use crate::context::FuncState;
 use crate::error::CodegenError;
 use crate::ownership_expr::Ownership;
-use crate::types::is_float_type;
-use nsl_ast::expr::{Arg, Expr, ExprKind};
+use crate::types::{is_block_filled, is_float_type};
+use nsl_ast::arena::{AstArena, ExprId};
+use nsl_ast::expr::{Arg, ExprKind, FStringPart};
 use nsl_ast::operator::{BinOp, UnaryOp};
 use nsl_semantic::types::Type;
 
 /// `expr` without the parentheses around it: `(x.max(0))` owns its result as
 /// `x.max(0)` does.
-fn unparenthesized(mut expr: &Expr) -> &Expr {
-    while let ExprKind::Paren(inner) = &expr.kind {
+fn unparenthesized(arena: &AstArena, mut expr: ExprId) -> ExprId {
+    while let ExprKind::Paren(inner) = *arena.expr_kind(expr) {
         expr = inner;
     }
     expr
@@ -68,6 +69,7 @@ pub(crate) fn builtin_returns_owned_ref(name: &str) -> bool {
             | "log_softmax"
             | "mean"
             | "sum"
+            | "matmul"
             // The attention family always finishes on a fresh
             // `nsl_tensor_matmul(attn_weights, v)` (or the fused
             // flash kernel's fresh output), so the result is an
@@ -119,11 +121,18 @@ pub(crate) fn builtin_returns_owned_ref(name: &str) -> bool {
             // 1 block/call while the free-function spelling
             // `contiguous(x.transpose(0,1)).sum()` retained 2
             // — same runtime call, different books.
+            // - squeeze → nsl_tensor_squeeze: view via new_view_i64.
+            // - reshape/transpose → nsl_tensor_{reshape,transpose}: view/owned.
             | "contiguous"
             | "unsqueeze"
+            | "squeeze"
+            | "reshape"
+            | "transpose"
             | "tensor_slice"
+            | "slice"
             | "stack"
             | "tensor_cat"
+            | "cat"
             | "cumsum"
             | "argmax"
             | "causal_mask"
@@ -272,7 +281,7 @@ pub(crate) fn tensor_method_returns_owned_ref(method: &str) -> Option<bool> {
         // A "view" is still an OWNING reference: `NslTensor::new_view_i64`
         // allocates a fresh handle AND bumps the root owner's refcount, so the
         // caller holds a real reference and must release it.
-        "reshape" | "transpose" | "unsqueeze" => true,
+        "reshape" | "transpose" | "unsqueeze" | "squeeze" => true,
         // `expand` likewise shares the data pointer and bumps the root's
         // refcount (shape_ops.rs, "ZERO-COPY: share data pointer, bump the
         // root owner's refcount to keep it alive").
@@ -326,16 +335,11 @@ impl Compiler<'_> {
     fn compile_module_const(
         &mut self,
         builder: &mut FunctionBuilder,
-        expr: &Expr,
+        expr: ExprId,
         c: &crate::compiler::ModuleConst,
     ) -> Result<Value, CodegenError> {
         use crate::compiler::ModuleConst as C;
-        let ty = self.node_type(expr.id).clone();
-        // The machine type every other use of a value of this type has
-        // (`nsl_type_to_cl`): an `int16` is an i16, an `fp16` an f32. Picking
-        // it by hand for a few types left `int16`/`int8` consts as i64 and
-        // `fp16`/`bf16` ones as f64, which failed Cranelift's verifier at a
-        // `return` or a call typed by the signature.
+        let ty = self.node_type(self.arena.expr_id(expr)).clone();
         let numeric = matches!(
             ty,
             Type::Int
@@ -354,8 +358,6 @@ impl Compiler<'_> {
                 | Type::Fp8E5m2
         );
         let cl = if numeric { crate::types::nsl_type_to_cl(&ty) } else { cl_types::I64 };
-        // A narrow integer immediate is given in its own width (Cranelift
-        // refuses a sign-extended negative one).
         let int_const = |builder: &mut FunctionBuilder, t: cl_types::Type, v: i64| {
             let bits = t.bits();
             let v = if bits < 64 { v & ((1i64 << bits) - 1) } else { v };
@@ -388,11 +390,12 @@ impl Compiler<'_> {
         &mut self,
         builder: &mut FunctionBuilder,
         state: &mut FuncState,
-        expr: &Expr,
+        expr: ExprId,
     ) -> Result<Value, CodegenError> {
+        let span = self.arena.expr_span(expr);
         let value = self
             .compile_expr_dispatch(builder, state, expr)
-            .map_err(|e| e.with_span_if_unset(expr.span))?;
+            .map_err(|e| e.with_span_if_unset(span))?;
         self.take_tuple_reference(builder, state, expr, value)?;
         self.take_statement_hold(builder, state, expr, value)?;
         Ok(value)
@@ -402,38 +405,39 @@ impl Compiler<'_> {
         &mut self,
         builder: &mut FunctionBuilder,
         state: &mut FuncState,
-        expr: &Expr,
+        expr: ExprId,
     ) -> Result<Value, CodegenError> {
         // Auto-fusion: check for fusible chains before normal dispatch
         if let Some(fused_result) = self.try_auto_fuse(builder, state, expr)? {
             return Ok(fused_result);
         }
 
-        match &expr.kind {
-            ExprKind::IntLiteral(n) => Ok(builder.ins().iconst(cl_types::I64, *n)),
-            ExprKind::FloatLiteral(f) => Ok(builder.ins().f64const(*f)),
+        let expr_node_id = self.arena.expr_id(expr);
+        let expr_span = self.arena.expr_span(expr);
+        match *self.arena.expr_kind(expr) {
+            ExprKind::IntLiteral(n) => Ok(builder.ins().iconst(cl_types::I64, n)),
+            ExprKind::FloatLiteral(f) => Ok(builder.ins().f64const(f)),
             ExprKind::BoolLiteral(b) => {
-                Ok(builder.ins().iconst(cl_types::I8, if *b { 1 } else { 0 }))
+                Ok(builder.ins().iconst(cl_types::I8, if b { 1 } else { 0 }))
             }
-            ExprKind::StringLiteral(s) => self.compile_string_literal(builder, s),
+            ExprKind::StringLiteral(s) => {
+                let s = self.arena.str(s).to_string();
+                self.compile_string_literal(builder, &s)
+            }
             ExprKind::NoneLiteral => Ok(builder.ins().iconst(cl_types::I64, 0)),
 
             ExprKind::Ident(sym) => {
-                if state.dataloader_symbols.contains(sym) && !state.flags.loader_handle_ok {
+                if state.dataloader_symbols.contains(&sym) && !state.flags.loader_handle_ok {
                     return Err(CodegenError::new(format!(
                         "`{}` is a data loader, which cannot be stored in a value; iterate it with \
                          `for batch in {0}:` in the function that creates it",
-                        self.resolve_sym(*sym)
+                        self.resolve_sym(sym)
                     )));
                 }
-                if let Some((var, _)) = state.variables.get(sym) {
+                if let Some((var, _)) = state.variables.get(&sym) {
                     let var = *var;
                     let val = builder.use_var(var);
-                    // ELTLS: register tensor-typed Ident references as
-                    // BorrowedFromVar for ownership tracking. Must be done
-                    // BEFORE the M38b linear-consume path below because
-                    // subsequent consumer commits may inspect the map.
-                    let ident_ty = self.node_type(expr.id).clone();
+                    let ident_ty = self.node_type(expr_node_id).clone();
                     if ident_ty.is_tensor() || ident_ty.is_indeterminate() {
                         self.set_ownership(
                             builder,
@@ -442,45 +446,34 @@ impl Compiler<'_> {
                             Ownership::BorrowedFromVar(var),
                         );
                     }
-                    // M38b: If ownership lowering says this linear binding should be
-                    // freed at consumption, enqueue it for post-statement cleanup.
-                    // The actual nsl_tensor_free is emitted in free_linear_consumes()
-                    // after the statement finishes using the value.
                     if let Some(ref lowering) = state.ownership.lowering
-                        && lowering.should_free_at_consumption(sym)
-                        && !state.param_symbols.contains(sym)
-                        && !state.non_owning_symbols.contains(sym)
+                        && lowering.should_free_at_consumption(&sym)
+                        && !state.param_symbols.contains(&sym)
+                        && !state.non_owning_symbols.contains(&sym)
                     {
                         state.ownership.linear_consume_pending.push(val);
                     }
                     Ok(val)
                 } else {
-                    let name = self.resolve_sym(*sym).to_string();
-                    // Device constants for .to(device) calls
+                    let name = self.resolve_sym(sym).to_string();
                     if name == "cuda" {
                         return Ok(builder.ins().iconst(cl_types::I64, 1));
                     }
                     if name == "cpu" {
                         return Ok(builder.ins().iconst(cl_types::I64, 0));
                     }
-                    // Check if it's a custom dtype constant (for .to(CustomDtype) etc.)
                     if let Some(dtype_id) = self.resolve_custom_dtype(&name) {
                         return Ok(builder.ins().iconst(cl_types::I64, dtype_id as i64));
                     }
-                    // A module-level `const` with a literal value, read
-                    // from a function, a model method or a field
-                    // initialiser, which do not see `main`'s variables.
-                    if let Some(c) = self.types.module_consts.get(sym).cloned() {
+                    if let Some(c) = self.types.module_consts.get(&sym).cloned() {
                         return self.compile_module_const(builder, expr, &c);
                     }
-                    // Check if it's an enum variant
                     if let Some(tag) = self.lookup_enum_variant_tag(&name) {
                         self.refuse_variant_constructor_value(expr, &name)?;
                         Ok(builder.ins().iconst(cl_types::I64, tag))
                     } else if let Some(&(func_id, _)) = self.registry.functions.get(&name) {
-                        // A function used as a value: `map(f, xs)`.
                         self.function_reference(builder, expr, func_id)
-                    } else if self.types.module_bindings.contains_key(&(expr.span.file_id, *sym)) {
+                    } else if self.types.module_bindings.contains_key(&(expr_span.file_id, sym)) {
                         Err(unseen_module_binding(&name))
                     } else {
                         Err(CodegenError::new(format!("undefined variable '{name}'")))
@@ -489,33 +482,30 @@ impl Compiler<'_> {
             }
 
             ExprKind::BinaryOp { left, op, right } => {
-                // A comparison only reads; `+` keeps what is in its operands.
                 if matches!(op, BinOp::Eq | BinOp::NotEq) && self.is_tuple(left) {
-                    Self::read_tuple(state, left);
-                    Self::read_tuple(state, right);
+                    Self::read_tuple(&self.arena, state, left);
+                    Self::read_tuple(&self.arena, state, right);
                 }
-                self.compile_binary_op(builder, state, left, *op, right, expr)
+                self.compile_binary_op(builder, state, left, op, right, expr)
             }
-            ExprKind::UnaryOp { op, operand } => self.compile_unary_op(builder, state, *op, operand),
+            ExprKind::UnaryOp { op, operand } => self.compile_unary_op(builder, state, op, operand),
             ExprKind::Call { callee, args } => {
-                // ELTLS v2a: after the dispatch returns, classify its result
-                // from the ffi_ownership table when it is provably the fresh
-                // output of the FFI the dispatch emitted — see
-                // register_dispatch_result_ownership for the proof shape.
+                let args = self.arena.args(args).to_vec();
                 let ffi_counter_before = self.ffi_emission_counter;
-                let passed = self.pass_tuples(state, callee, args.iter().map(|a| &a.value));
-                let result = self.compile_call(builder, state, callee, args, expr)?;
+                let passed = self.pass_tuples(state, callee, args.iter().map(|a| a.value));
+                let result = self.compile_call(builder, state, callee, &args, expr)?;
                 self.register_dispatch_result_ownership(builder, state, result, ffi_counter_before);
                 self.release_passed_tuples(builder, state, passed)?;
                 Ok(result)
             }
             ExprKind::MemberAccess { object, member } => {
-                self.compile_member_access(builder, state, object, *member, expr)
+                self.compile_member_access(builder, state, object, member, expr)
             }
             ExprKind::ListLiteral(elements) => {
-                let ty = self.node_type(expr.id).clone();
-                let takes = state.owned.takes_tensors(expr.id);
-                self.compile_list_literal(builder, state, elements, &ty, takes)
+                let elements = self.arena.exprs(elements).to_vec();
+                let ty = self.node_type(expr_node_id).clone();
+                let takes = state.owned.takes_tensors(expr_node_id);
+                self.compile_list_literal(builder, state, &elements, &ty, takes)
             }
             ExprKind::Subscript { object, index } => {
                 self.compile_subscript(builder, state, object, index, expr)
@@ -524,35 +514,39 @@ impl Compiler<'_> {
                 element,
                 generators,
             } => {
-                let takes = if state.owned.takes_tensors(expr.id) {
+                let generators = self.arena.comp_gens(generators).to_vec();
+                let takes = if state.owned.takes_tensors(expr_node_id) {
                     Elements::Held
                 } else {
                     Elements::Stored
                 };
-                self.compile_list_comp(builder, state, element, generators, takes)
+                self.compile_list_comp(builder, state, element, &generators, takes)
             }
             ExprKind::Lambda { params, body } => {
-                self.compile_lambda(builder, state, expr.id, params, body)
+                self.compile_lambda(builder, state, expr_node_id, params, body)
             }
-            ExprKind::BlockExpr(block) => self.compile_block_expr(builder, state, block),
+            ExprKind::BlockExpr(block) => self.compile_block_expr(builder, state, &block),
             ExprKind::TupleLiteral(elements) => {
-                let ty = self.node_type(expr.id).clone();
-                self.compile_tuple_literal(builder, state, elements, &ty)
+                let elements = self.arena.exprs(elements).to_vec();
+                let ty = self.node_type(expr_node_id).clone();
+                self.compile_tuple_literal(builder, state, &elements, &ty)
             }
             ExprKind::DictLiteral(pairs) => {
-                let ty = self.node_type(expr.id).clone();
-                self.compile_dict_literal(builder, state, pairs, &ty)
+                let pairs = self.arena.pair_exprs(pairs).to_vec();
+                let ty = self.node_type(expr_node_id).clone();
+                self.compile_dict_literal(builder, state, &pairs, &ty)
             }
             ExprKind::Range { .. } => self.compile_range_list(builder, state, expr),
             ExprKind::FString(parts) => {
-                for part in parts {
-                    if let nsl_ast::expr::FStringPart::Expr(value) = part
+                let parts = self.arena.fstring_parts(parts).to_vec();
+                for &part in &parts {
+                    if let FStringPart::Expr(value) = part
                         && self.is_tuple(value)
                     {
-                        Self::read_tuple(state, value);
+                        Self::read_tuple(&self.arena, state, value);
                     }
                 }
-                self.compile_fstring(builder, state, parts)
+                self.compile_fstring(builder, state, &parts)
             }
             ExprKind::Paren(inner) => self.compile_expr(builder, state, inner),
             ExprKind::IfExpr {
@@ -561,11 +555,11 @@ impl Compiler<'_> {
                 else_expr,
             } => self.compile_if_expr(builder, state, condition, then_expr, else_expr, expr),
             ExprKind::Pipe { left, right } => {
-                let (callee, rest) = match &right.kind {
-                    ExprKind::Call { callee, args } => (callee, args.as_slice()),
-                    _ => (right, &[][..]),
+                let (callee, rest): (ExprId, Vec<Arg>) = match *self.arena.expr_kind(right) {
+                    ExprKind::Call { callee, args } => (callee, self.arena.args(args).to_vec()),
+                    _ => (right, Vec::new()),
                 };
-                let args = std::iter::once(left.as_ref()).chain(rest.iter().map(|a| &a.value));
+                let args = std::iter::once(left).chain(rest.iter().map(|a| a.value));
                 let passed = self.pass_tuples(state, callee, args);
                 let result = self.compile_pipe(builder, state, left, right, expr)?;
                 self.release_passed_tuples(builder, state, passed)?;
@@ -575,7 +569,6 @@ impl Compiler<'_> {
             ExprKind::SelfRef => {
                 match &state.self_resolution {
                     crate::context::SelfResolution::StructPointer => {
-                        // Find the "self" variable in state (set by model method compilation)
                         for (sym, (var, _ty)) in &state.variables {
                             if self.resolve_sym(*sym) == "self" {
                                 return Ok(builder.use_var(*var));
@@ -591,30 +584,262 @@ impl Compiler<'_> {
                 }
             }
 
+            ExprKind::TryPropagate(inner) => {
+                let val = self.compile_expr(builder, state, inner)?;
+                let has = self.compile_call_by_name(builder, "nsl_error_has", &[])?;
+                let zero_i8 = builder.ins().iconst(cl_types::I8, 0);
+                let is_err = builder.ins().icmp(IntCC::NotEqual, has, zero_i8);
+                let err_block = builder.create_block();
+                let ok_block = builder.create_block();
+                builder.ins().brif(is_err, err_block, &[], ok_block, &[]);
+
+                builder.switch_to_block(err_block);
+                builder.seal_block(err_block);
+                state.current_block = Some(err_block);
+                if state.in_main && state.catch_depth == 0 {
+                    self.compile_call_by_name(builder, "nsl_error_abort_if_uncaught", &[])?;
+                    builder.ins().jump(ok_block, &[]);
+                } else if !state.in_main {
+                    self.emit_dummy_fail_return(builder, state)?;
+                } else {
+                    builder.ins().jump(ok_block, &[]);
+                }
+
+                builder.switch_to_block(ok_block);
+                builder.seal_block(ok_block);
+                state.current_block = Some(ok_block);
+                Ok(val)
+            }
+            ExprKind::Catch { expr: inner, arms } => {
+                state.catch_depth += 1;
+                let val = self.compile_expr(builder, state, inner);
+                state.catch_depth -= 1;
+                let val = val?;
+                let arms_vec = self.arena.catch_arms(arms).to_vec();
+                if arms_vec.is_empty() {
+                    return Ok(val);
+                }
+
+                let val_cl_type = builder.func.dfg.value_type(val);
+                let has = self.compile_call_by_name(builder, "nsl_error_has", &[])?;
+                let zero_i8 = builder.ins().iconst(cl_types::I8, 0);
+                let is_err = builder.ins().icmp(IntCC::NotEqual, has, zero_i8);
+
+                let no_err_block = builder.create_block();
+                let on_err_block = builder.create_block();
+                let join_block = builder.create_block();
+                builder.append_block_param(join_block, val_cl_type);
+                builder.ins().brif(is_err, on_err_block, &[], no_err_block, &[]);
+
+                builder.switch_to_block(no_err_block);
+                builder.seal_block(no_err_block);
+                builder.ins().jump(join_block, &[val.into()]);
+
+                builder.switch_to_block(on_err_block);
+                builder.seal_block(on_err_block);
+                state.current_block = Some(on_err_block);
+
+                let tag = self.compile_call_by_name(builder, "nsl_error_tag", &[])?;
+                let err_val = self.compile_call_by_name(builder, "nsl_error_take", &[])?;
+
+                let mut terminated = false;
+                for arm in &arms_vec {
+                    let match_info = self.classify_catch_pattern(arm.pattern);
+                    match match_info {
+                        CatchPatternMatch::Always { bind_err } => {
+                            let saved = bind_err.map(|sym| (sym, state.variables.get(&sym).copied(), state.variable_types.get(&sym).cloned()));
+                            if let Some(sym) = bind_err {
+                                let var = builder.declare_var(cl_types::I64);
+                                builder.def_var(var, err_val);
+                                state.variables.insert(sym, (var, cl_types::I64));
+                                state.variable_types.insert(sym, Type::Unknown);
+                            }
+                            let arm_val_raw = self.compile_expr(builder, state, arm.body)?;
+                            if let Some((sym, prev_v, prev_t)) = saved {
+                                match prev_v {
+                                    Some(v) => { state.variables.insert(sym, v); }
+                                    None => { state.variables.remove(&sym); }
+                                }
+                                match prev_t {
+                                    Some(t) => { state.variable_types.insert(sym, t); }
+                                    None => { state.variable_types.remove(&sym); }
+                                }
+                            }
+                            let cur = state.current_block.unwrap_or(on_err_block);
+                            if !is_block_filled(builder, cur) {
+                                let coerced = self.coerce_arg(builder, arm_val_raw, val_cl_type);
+                                builder.ins().jump(join_block, &[coerced.into()]);
+                            }
+                            terminated = true;
+                            break;
+                        }
+                        CatchPatternMatch::Tags { tag_names, bind_msg } => {
+                            let zero_i64 = builder.ins().iconst(cl_types::I64, 0);
+                            let mut any_match = builder.ins().iconst(cl_types::I8, 0);
+                            for tname in &tag_names {
+                                let expected_ptr = self.compile_string_literal(builder, tname)?;
+                                let eq = self.compile_call_by_name(builder, "nsl_str_eq", &[tag, expected_ptr])?;
+                                let is_eq = builder.ins().icmp(IntCC::NotEqual, eq, zero_i64);
+                                any_match = builder.ins().bor(any_match, is_eq);
+                            }
+                            let matched_i8 = any_match;
+                            let arm_match_block = builder.create_block();
+                            let arm_next_block = builder.create_block();
+                            builder.ins().brif(matched_i8, arm_match_block, &[], arm_next_block, &[]);
+
+                            builder.switch_to_block(arm_match_block);
+                            builder.seal_block(arm_match_block);
+                            state.current_block = Some(arm_match_block);
+                            let saved = bind_msg.map(|sym| (sym, state.variables.get(&sym).copied(), state.variable_types.get(&sym).cloned()));
+                            if let Some(sym) = bind_msg {
+                                let empty_msg = self.compile_string_literal(builder, "")?;
+                                let has_ptr = builder.ins().icmp(IntCC::NotEqual, err_val, zero_i64);
+                                let load_blk = builder.create_block();
+                                let no_ptr_blk = builder.create_block();
+                                let msg_join = builder.create_block();
+                                builder.append_block_param(msg_join, cl_types::I64);
+                                builder.ins().brif(has_ptr, load_blk, &[], no_ptr_blk, &[]);
+                                builder.switch_to_block(load_blk);
+                                builder.seal_block(load_blk);
+                                let loaded = builder.ins().load(cl_types::I64, MemFlagsData::trusted(), err_val, 0);
+                                builder.ins().jump(msg_join, &[loaded.into()]);
+                                builder.switch_to_block(no_ptr_blk);
+                                builder.seal_block(no_ptr_blk);
+                                builder.ins().jump(msg_join, &[empty_msg.into()]);
+                                builder.switch_to_block(msg_join);
+                                builder.seal_block(msg_join);
+                                state.current_block = Some(msg_join);
+                                let msg_val = builder.block_params(msg_join)[0];
+                                let var = builder.declare_var(cl_types::I64);
+                                builder.def_var(var, msg_val);
+                                state.variables.insert(sym, (var, cl_types::I64));
+                                state.variable_types.insert(sym, Type::Str);
+                            }
+                            let arm_val_raw = self.compile_expr(builder, state, arm.body)?;
+                            if let Some((sym, prev_v, prev_t)) = saved {
+                                match prev_v {
+                                    Some(v) => { state.variables.insert(sym, v); }
+                                    None => { state.variables.remove(&sym); }
+                                }
+                                match prev_t {
+                                    Some(t) => { state.variable_types.insert(sym, t); }
+                                    None => { state.variable_types.remove(&sym); }
+                                }
+                            }
+                            let cur = state.current_block.unwrap_or(arm_match_block);
+                            if !is_block_filled(builder, cur) {
+                                let coerced = self.coerce_arg(builder, arm_val_raw, val_cl_type);
+                                builder.ins().jump(join_block, &[coerced.into()]);
+                            }
+
+                            builder.switch_to_block(arm_next_block);
+                            builder.seal_block(arm_next_block);
+                            state.current_block = Some(arm_next_block);
+                        }
+                    }
+                }
+
+                if !terminated {
+                    let cur = state.current_block.unwrap_or(on_err_block);
+                    if !is_block_filled(builder, cur) {
+                        let zero_i64 = builder.ins().iconst(cl_types::I64, 0);
+                        self.compile_call_by_name(builder, "nsl_error_set", &[tag, zero_i64, err_val])?;
+                        if !state.in_main {
+                            self.emit_dummy_fail_return(builder, state)?;
+                        } else {
+                            if state.catch_depth == 0 {
+                                self.compile_call_by_name(builder, "nsl_error_abort_if_uncaught", &[])?;
+                            }
+                            builder.ins().jump(join_block, &[val.into()]);
+                        }
+                    }
+                }
+
+                builder.switch_to_block(join_block);
+                builder.seal_block(join_block);
+                state.current_block = Some(join_block);
+                Ok(builder.block_params(join_block)[0])
+            }
+            ExprKind::Coalesce { lhs, rhs } => {
+                state.catch_depth += 1;
+                let lval = self.compile_expr(builder, state, lhs);
+                state.catch_depth -= 1;
+                let lval = lval?;
+                let l_cl_ty = builder.func.dfg.value_type(lval);
+
+                let rhs_block = builder.create_block();
+                let keep_block = builder.create_block();
+                let join_block = builder.create_block();
+                builder.append_block_param(join_block, l_cl_ty);
+
+                let has_err = self.compile_call_by_name(builder, "nsl_error_has", &[])?;
+                let zero_i8 = builder.ins().iconst(cl_types::I8, 0);
+                let is_err = builder.ins().icmp(IntCC::NotEqual, has_err, zero_i8);
+                let err_clear_block = builder.create_block();
+                let check_null_block = builder.create_block();
+                builder.ins().brif(is_err, err_clear_block, &[], check_null_block, &[]);
+
+                builder.switch_to_block(err_clear_block);
+                builder.seal_block(err_clear_block);
+                state.current_block = Some(err_clear_block);
+                self.compile_call_by_name(builder, "nsl_error_take", &[])?;
+                builder.ins().jump(rhs_block, &[]);
+
+                builder.switch_to_block(check_null_block);
+                builder.seal_block(check_null_block);
+                state.current_block = Some(check_null_block);
+                if l_cl_ty == cl_types::I64
+                    && matches!(
+                        self.node_type(self.arena.expr_id(lhs)),
+                        Type::Optional(_) | Type::NoneType | Type::Unknown
+                    )
+                {
+                    let is_null = builder.ins().icmp_imm_s(IntCC::Equal, lval, 0);
+                    builder.ins().brif(is_null, rhs_block, &[], keep_block, &[]);
+                } else {
+                    builder.ins().jump(keep_block, &[]);
+                }
+
+                builder.switch_to_block(rhs_block);
+                builder.seal_block(rhs_block);
+                state.current_block = Some(rhs_block);
+                let rval_raw = self.compile_expr(builder, state, rhs)?;
+                let cur_rhs = state.current_block.unwrap_or(rhs_block);
+                if !is_block_filled(builder, cur_rhs) {
+                    let coerced = self.coerce_arg(builder, rval_raw, l_cl_ty);
+                    builder.ins().jump(join_block, &[coerced.into()]);
+                }
+
+                builder.switch_to_block(keep_block);
+                builder.seal_block(keep_block);
+                builder.ins().jump(join_block, &[lval.into()]);
+
+                builder.switch_to_block(join_block);
+                builder.seal_block(join_block);
+                state.current_block = Some(join_block);
+                Ok(builder.block_params(join_block)[0])
+            }
             ExprKind::Error => Ok(builder.ins().iconst(cl_types::I64, 0)),
         }
     }
 
-    /// A call, in a function or method, of a name the module binds above it:
-    /// the checker resolved it to that binding, which is not visible here.
-    /// Dispatching by name ran the builtin of that name instead
-    /// (`let cos = |x| x`, then `cos(t)` in a function).
     pub(crate) fn refuse_hidden_module_binding(
         &self,
         state: &FuncState,
-        callee: &Expr,
+        callee: ExprId,
     ) -> Result<(), CodegenError> {
-        let ExprKind::Ident(sym) = &callee.kind else {
+        let ExprKind::Ident(sym) = *self.arena.expr_kind(callee) else {
             return Ok(());
         };
-        let name = self.resolve_sym(*sym);
+        let name = self.resolve_sym(sym);
+        let span = self.arena.expr_span(callee);
         let bound_above = self
             .types
             .module_bindings
-            .get(&(callee.span.file_id, *sym))
-            .is_some_and(|at| *at < callee.span.start);
+            .get(&(span.file_id, sym))
+            .is_some_and(|at| *at < span.start);
         if bound_above
-            && !state.variables.contains_key(sym)
+            && !state.variables.contains_key(&sym)
             && !self.registry.functions.contains_key(name)
         {
             return Err(unseen_module_binding(name));
@@ -627,22 +852,17 @@ impl Compiler<'_> {
         &mut self,
         builder: &mut FunctionBuilder,
         state: &mut FuncState,
-        left: &Expr,
-        right: &Expr,
-        pipe: &Expr,
+        left: ExprId,
+        right: ExprId,
+        pipe: ExprId,
     ) -> Result<Value, CodegenError> {
-        match &right.kind {
-            // A tensor field of the model whose method this is multiplies;
-            // the name is not the module's.
-            ExprKind::Ident(sym) if self.is_tensor_field(self.resolve_sym(*sym)) => {}
+        match *self.arena.expr_kind(right) {
+            ExprKind::Ident(sym) if self.is_tensor_field(self.resolve_sym(sym)) => {}
             ExprKind::Ident(_) => self.refuse_hidden_module_binding(state, right)?,
             ExprKind::Call { callee, .. } => self.refuse_hidden_module_binding(state, callee)?,
             _ => {}
         }
-        match &right.kind {
-            // `x |> f` where `f` holds a function. It may hand back what it
-            // was given with no reference of its own, so the result is left
-            // alone.
+        match *self.arena.expr_kind(right) {
             ExprKind::Ident(_) if self.is_local_function_value(state, right) => {
                 let left_val = self.compile_expr(builder, state, left)?;
                 let function = self.compile_callee(builder, state, right)?;
@@ -655,12 +875,7 @@ impl Compiler<'_> {
                     if let Some(result) =
                         self.try_compile_model_tensor_pipe(builder, state, &name, left_val)?
                     {
-                        // A matmul with the field, so a new tensor. The
-                        // checker may not type the pipe, and then nothing
-                        // that stores it takes a reference: it is left to
-                        // them, and released only as an operand; see
-                        // `compile_nested_expr`.
-                        if self.node_type(pipe.id).is_tensor() {
+                        if self.node_type(self.arena.expr_id(pipe)).is_tensor() {
                             self.own_new_tensor(builder, state, result);
                         }
                         return Ok(result);
@@ -676,15 +891,16 @@ impl Compiler<'_> {
             }
             ExprKind::Call { callee, args } => {
                 let func_name = self.expr_as_func_name(callee);
+                let args = self.arena.args(args).to_vec();
                 if let Some(name) = func_name {
                     let left_val = self.compile_pipe_argument(builder, state, &name, 0, left)?;
                     self.hold_if_kept(builder, state, &name, 0, left, left_val)?;
                     let mut arg_vals = vec![self.narrow_int_param(builder, &name, 0, left, left_val)];
                     for (i, arg) in args.iter().enumerate() {
                         let v =
-                            self.compile_pipe_argument(builder, state, &name, i + 1, &arg.value)?;
-                        self.hold_if_kept(builder, state, &name, i + 1, &arg.value, v)?;
-                        arg_vals.push(self.narrow_int_param(builder, &name, i + 1, &arg.value, v));
+                            self.compile_pipe_argument(builder, state, &name, i + 1, arg.value)?;
+                        self.hold_if_kept(builder, state, &name, i + 1, arg.value, v)?;
+                        arg_vals.push(self.narrow_int_param(builder, &name, i + 1, arg.value, v));
                     }
                     let result = self.compile_call_by_name(builder, &name, &arg_vals)?;
                     self.own_pipe_result(builder, state, pipe, &name, result);
@@ -697,16 +913,13 @@ impl Compiler<'_> {
         }
     }
 
-    /// Argument `index` of the call a pipe makes to `name`. As for a direct
-    /// call, a result may only be released with the statement where the
-    /// callee is known not to keep it without a reference of its own.
     fn compile_pipe_argument(
         &mut self,
         builder: &mut FunctionBuilder,
         state: &mut FuncState,
         name: &str,
         index: usize,
-        arg: &Expr,
+        arg: ExprId,
     ) -> Result<Value, CodegenError> {
         if !self.registry.functions.contains_key(name)
             || self.releases_argument(name, index, arg)
@@ -717,12 +930,8 @@ impl Compiler<'_> {
         }
     }
 
-    /// Whether a temporary passed as argument `index` of a call of `callee`
-    /// is this statement's to release. A tensor is also released where the
-    /// rules for list slots prove that a function called as written (as those
-    /// slots require) only reads it; see [`crate::escape`].
-    pub(crate) fn releases_argument(&self, callee: &str, index: usize, arg: &Expr) -> bool {
-        if self.node_type(arg.id).is_tensor()
+    pub(crate) fn releases_argument(&self, callee: &str, index: usize, arg: ExprId) -> bool {
+        if self.node_type(self.arena.expr_id(arg)).is_tensor()
             && self.plain_functions.contains(callee)
             && self.library_reads(callee, index)
         {
@@ -732,17 +941,11 @@ impl Compiler<'_> {
         }
     }
 
-    /// The result of the call a pipe makes to `name` is the statement's to
-    /// release where the callee is sure to hand over a reference: a builtin
-    /// that allocates, or a function every return of which is a new tensor or
-    /// a view of its own (`handle_returns`).
-    /// Anything else is left alone: a function typed to return a tensor may
-    /// pass on what a function value handed back with no reference.
     fn own_pipe_result(
         &mut self,
         builder: &FunctionBuilder,
         state: &mut FuncState,
-        pipe: &Expr,
+        pipe: ExprId,
         name: &str,
         result: Value,
     ) {
@@ -751,21 +954,17 @@ impl Compiler<'_> {
         } else {
             builtin_returns_owned_ref(name)
         };
-        if hands_over && self.node_type(pipe.id).is_tensor() {
+        if hands_over && self.node_type(self.arena.expr_id(pipe)).is_tensor() {
             self.own_new_tensor(builder, state, result);
         }
     }
 
-    /// `value` is a tensor this statement made: the statement releases it
-    /// unless something takes it over, as with the result of a binary
-    /// operator.
     pub(crate) fn own_new_tensor(
         &mut self,
         builder: &FunctionBuilder,
         state: &mut FuncState,
         value: Value,
     ) {
-        // In a dtype method a value typed as a tensor may be one element.
         if state.flags.in_dtype_method || builder.func.dfg.value_type(value) != cl_types::I64 {
             return;
         }
@@ -773,18 +972,15 @@ impl Compiler<'_> {
         Self::track_tensor_temporary(state, value);
     }
 
-    /// [`Self::compile_nested_expr`], except that the result of calling a
-    /// function value is left alone: it may hand back what it was given with
-    /// no reference of its own.
     pub(crate) fn compile_released_operand(
         &mut self,
         builder: &mut FunctionBuilder,
         state: &mut FuncState,
-        expr: &Expr,
+        expr: ExprId,
     ) -> Result<Value, CodegenError> {
-        match &unparenthesized(expr).kind {
+        match *self.arena.expr_kind(unparenthesized(&self.arena, expr)) {
             ExprKind::Call { callee, .. }
-                if self.registry.indirect_callees.contains(&callee.id) =>
+                if self.registry.indirect_callees.contains(&self.arena.expr_id(callee)) =>
             {
                 self.compile_expr(builder, state, expr)
             }
@@ -799,14 +995,14 @@ impl Compiler<'_> {
         builder: &mut FunctionBuilder,
         state: &mut FuncState,
         op: UnaryOp,
-        operand: &Expr,
+        operand: ExprId,
     ) -> Result<Value, CodegenError> {
         if let UnaryOp::Not = op {
             let holds = self.compile_condition(builder, state, operand)?;
             return Ok(builder.ins().icmp_imm_s(IntCC::Equal, holds, 0));
         }
         let val = self.compile_released_operand(builder, state, operand)?;
-        let ty = self.node_type(operand.id).clone();
+        let ty = self.node_type(self.arena.expr_id(operand)).clone();
         match op {
             UnaryOp::Neg
                 if ty.is_tensor()
@@ -815,8 +1011,6 @@ impl Compiler<'_> {
                         && !builder.func.dfg.value_type(val).is_float()) =>
             {
                 let result = self.compile_call_by_name(builder, "nsl_tensor_neg", &[val])?;
-                // Of an operand of unknown type the result stays as it was:
-                // it may be in a container that was not given a reference.
                 if ty.is_tensor() {
                     self.own_new_tensor(builder, state, result);
                 }
@@ -830,16 +1024,12 @@ impl Compiler<'_> {
         }
     }
 
-    pub fn expr_as_func_name(&self, expr: &Expr) -> Option<String> {
-        // WRGA B.3 Task 4: fused-adapter rewrite emits synthesized Call
-        // nodes whose callee Ident carries a sentinel Symbol; the real
-        // FFI name lives in `synth_call_names` keyed by the callee's
-        // NodeId.
-        if let Some(name) = self.synth_call_names.get(&expr.id) {
+    pub fn expr_as_func_name(&self, expr: ExprId) -> Option<String> {
+        if let Some(name) = self.synth_call_names.get(&self.arena.expr_id(expr)) {
             return Some(name.clone());
         }
-        match &expr.kind {
-            ExprKind::Ident(sym) => Some(self.resolve_sym(*sym).to_string()),
+        match *self.arena.expr_kind(expr) {
+            ExprKind::Ident(sym) => Some(self.resolve_sym(sym).to_string()),
             _ => None,
         }
     }
@@ -922,107 +1112,67 @@ impl Compiler<'_> {
     pub(crate) fn extremum_hands_back(&self, name: &str, args: &[Arg]) -> bool {
         matches!(name, "min" | "max")
             && args.first().is_some_and(|first| {
-                let ty = self.node_type(first.value.id);
+                let ty = self.node_type(self.arena.expr_id(first.value));
                 !ty.is_tensor() && (args.len() > 1 || matches!(ty.strip_borrow(), Type::List(_)))
             })
     }
 
-    fn expr_result_is_owned_temporary(&self, expr: &Expr) -> bool {
-        match &unparenthesized(expr).kind {
-            // Only calls whose result is a reference of the caller's own are
-            // eligible. Broad call tracking interferes with training lowering
-            // because some calls alias existing buffers (model .to() returns
-            // the model itself) or are already handled by normal statement
-            // ownership paths.
+    fn expr_result_is_owned_temporary(&self, expr: ExprId) -> bool {
+        match *self.arena.expr_kind(unparenthesized(&self.arena, expr)) {
             ExprKind::Call { callee, args } => {
-                if let ExprKind::Ident(sym) = &callee.kind {
-                    let name = self.resolve_sym(*sym);
-                    // A function of the user's by one of these names owns its
-                    // result: `expr_call_returns_owning_ref` says so.
-                    return builtin_returns_owned_ref(name) && !self.extremum_hands_back(name, args);
+                if let ExprKind::Ident(sym) = *self.arena.expr_kind(callee) {
+                    let name = self.resolve_sym(sym);
+                    return builtin_returns_owned_ref(name)
+                        && !self.extremum_hands_back(name, self.arena.args(args));
                 }
-                // Method-form calls. `y.sum()` parses as Call with a
-                // MemberAccess callee — the Ident arm above never matched it,
-                // so statement-position method temps were never registered
-                // and stranded one block per call (the inference-loop
-                // `print(y.sum())` leak).
-                //
-                // Indeterminate (Unknown/Error) receivers are classified by
-                // the SAME table — but only when tensor dispatch is what will
-                // actually run. The dispatcher in `compile_call` defaults an
-                // Unknown-typed receiver to tensor dispatch (the "defaulting
-                // to tensor dispatch" warning path in expr/calls.rs) EXCEPT
-                // for Idents registered as model-array variables, which it
-                // routes to compiled model methods FIRST —
-                // `indeterminate_receiver_takes_tensor_dispatch` mirrors that
-                // precedence. Requiring a proven Tensor type here while the
-                // dispatcher does not was the second half of the item-1 chain
-                // leak: one semantic-table gap (`expand` typed Unknown)
-                // silently switched every later chain link from tracked to
-                // stranded.
-                if let ExprKind::MemberAccess { object, member } = &callee.kind {
-                    let obj_ty = self.node_type(object.id);
+                if let ExprKind::MemberAccess { object, member } = *self.arena.expr_kind(callee) {
+                    let obj_ty = self.node_type(self.arena.expr_id(object));
                     if obj_ty.is_tensor()
                         || (obj_ty.is_indeterminate()
                             && self.indeterminate_receiver_takes_tensor_dispatch(object))
                     {
-                        return tensor_method_returns_owned_ref(self.resolve_sym(*member))
+                        return tensor_method_returns_owned_ref(self.resolve_sym(member))
                             .unwrap_or(false);
                     }
-                    // Model methods are compiled NSL functions, whose Return
-                    // arm always hands back an owning reference (Owned
-                    // results transfer; Borrowed/Unknown are retained before
-                    // return). The one exception is .to(device), which
-                    // returns the model value itself.
                     if matches!(obj_ty, Type::Model { .. }) {
-                        return self.resolve_sym(*member) != "to";
+                        return self.resolve_sym(member) != "to";
                     }
                 }
                 false
             }
             // `x.T` is a view with its own reference, as `x.transpose(0, 1)`.
             ExprKind::MemberAccess { .. } => self.is_tensor_transpose_property(expr),
-            _ => self.is_tensor_copy_subscript(unparenthesized(expr)),
+            _ => self.is_tensor_copy_subscript(unparenthesized(&self.arena, expr)),
         }
     }
 
-    /// Whether `expr` is `x.T` of a tensor, which hands back a reference of
-    /// its own, unlike a read of a field.
-    pub(crate) fn is_tensor_transpose_property(&self, expr: &Expr) -> bool {
+    pub(crate) fn is_tensor_transpose_property(&self, expr: ExprId) -> bool {
         matches!(
-            &unparenthesized(expr).kind,
+            *self.arena.expr_kind(unparenthesized(&self.arena, expr)),
             ExprKind::MemberAccess { object, member }
-                if self.resolve_sym(*member) == "T" && self.node_type(object.id).is_tensor()
+                if self.resolve_sym(member) == "T" && self.node_type(self.arena.expr_id(object)).is_tensor()
         )
     }
 
     /// True when `expr` is a call whose result is guaranteed to be an OWNING
     /// reference: either a fresh-tensor builtin (allowlist above) or a call
     /// to a compiled NSL function (`registry.functions` — user code and the
-    /// NSL-level stdlib). A compiled function's Return arm always hands back
-    /// an owning ref (Owned results transfer; Borrowed/Unknown results are
-    /// retained before return), so treating the call result as Unknown and
-    /// retaining AGAIN double-owns it — the caller then frees once and one
-    /// reference strands. That double-own was the last per-step leak on the
-    /// tape path (mse_loss's `return mean(...)`) and a per-call leak for any
-    /// user fn returning another user fn's result.
-    pub(crate) fn expr_call_returns_owning_ref(&self, expr: &Expr) -> bool {
-        let expr = unparenthesized(expr);
+    /// NSL-level stdlib).
+    pub(crate) fn expr_call_returns_owning_ref(&self, expr: ExprId) -> bool {
+        let expr = unparenthesized(&self.arena, expr);
         if self.expr_result_is_owned_temporary(expr) {
             return true;
         }
-        if let ExprKind::Call { callee, .. } = &expr.kind {
-            // Every function value's code returns as a compiled function does,
-            // except where it may hand back an argument of unknown type.
-            if self.registry.indirect_callees.contains(&callee.id) {
-                return !self.lent_calls.lends(callee.id);
+        if let ExprKind::Call { callee, .. } = *self.arena.expr_kind(expr) {
+            let callee_node_id = self.arena.expr_id(callee);
+            if self.registry.indirect_callees.contains(&callee_node_id) {
+                return !self.lent_calls.lends(callee_node_id);
             }
-            if let ExprKind::Ident(sym) = &callee.kind {
-                let name = self.resolve_sym(*sym);
-                // `m(x)` on a model instance is a call of its compiled `forward`.
+            if let ExprKind::Ident(sym) = *self.arena.expr_kind(callee) {
+                let name = self.resolve_sym(sym);
                 return self.registry.functions.contains_key(name)
-                    || (matches!(self.node_type(callee.id), Type::Model { .. })
-                        && self.node_type(expr.id).is_tensor());
+                    || (matches!(self.node_type(callee_node_id), Type::Model { .. })
+                        && self.node_type(self.arena.expr_id(expr)).is_tensor());
             }
         }
         false
@@ -1032,27 +1182,23 @@ impl Compiler<'_> {
     pub(crate) fn function_reference(
         &mut self,
         builder: &mut FunctionBuilder,
-        expr: &Expr,
+        expr: ExprId,
         func_id: cranelift_module::FuncId,
     ) -> Result<Value, CodegenError> {
-        let ty = self.node_type(expr.id);
+        let ty = self.node_type(self.arena.expr_id(expr));
         if matches!(ty, Type::Function { .. }) || ty.is_indeterminate() {
             return self.named_function_value(builder, func_id);
         }
-        // A struct or model constructor named as something that is not a
-        // function: it cannot be called, so it is left as an address.
         let func = self.module.declare_func_in_func(func_id, builder.func);
         Ok(builder.ins().func_addr(crate::types::pointer_type(), func))
     }
 
-    /// A variant that carries values has no function behind it: its tag used
-    /// as one would be called, or counted, as an address.
     pub(crate) fn refuse_variant_constructor_value(
         &self,
-        expr: &Expr,
+        expr: ExprId,
         name: &str,
     ) -> Result<(), CodegenError> {
-        if matches!(self.node_type(expr.id), Type::Function { .. }) {
+        if matches!(self.node_type(self.arena.expr_id(expr)), Type::Function { .. }) {
             return Err(CodegenError::new(format!(
                 "enum variant '{name}' carries values, which compiled programs do not support yet"
             )));
@@ -1060,72 +1206,36 @@ impl Compiler<'_> {
         Ok(())
     }
 
-    /// Mirror of the dispatcher's precedence for an indeterminate-typed
-    /// method receiver (`compile_call`, expr/calls.rs): an Unknown/Error-typed
-    /// IDENT that is a registered model-array loop variable
-    /// (`models.model_var_types`, populated at the `for blk in self.blocks`
-    /// lowering) dispatches to `compile_model_method_call` — a compiled NSL
-    /// function, NOT an `nsl_tensor_*` FFI — so the tensor ownership table
-    /// must not classify it. A model method that happens to share a table
-    /// name (`fn mean(self) -> int`) returns an I64 that is not a tensor
-    /// handle; tracking it would make statement cleanup call
-    /// `nsl_tensor_free` on it — memory corruption, not a leak (review
-    /// finding on 734c548e). Everything else genuinely falls through to
-    /// tensor dispatch.
-    fn indeterminate_receiver_takes_tensor_dispatch(&self, object: &Expr) -> bool {
-        if let ExprKind::Ident(sym) = &object.kind
-            && self.models.model_var_types.contains_key(sym)
+    fn indeterminate_receiver_takes_tensor_dispatch(&self, object: ExprId) -> bool {
+        if let ExprKind::Ident(sym) = *self.arena.expr_kind(object)
+            && self.models.model_var_types.contains_key(&sym)
         {
             return false;
         }
         true
     }
 
-    /// True when `expr` is a tensor-METHOD call whose method the ownership
-    /// table (`tensor_method_returns_owned_ref`) marks owning, on a receiver
-    /// that is tensor-typed — or indeterminate AND actually bound for tensor
-    /// dispatch (`indeterminate_receiver_takes_tensor_dispatch`). This is the
-    /// ONLY shape for which an indeterminate RESULT type may still be
-    /// tracked: whatever the checker failed to infer, the dispatcher lowers
-    /// these to `nsl_tensor_*` calls that return real tensor handles.
-    /// Ident-callee builtins and compiled NSL functions do NOT qualify — an
-    /// Unknown-typed `neg(i)` is an integer at runtime, and an unannotated
-    /// user fn can return a list; freeing either as a tensor is memory
-    /// corruption, so those keep the strict tensor-type requirement
-    /// (leak-not-crash).
-    pub(crate) fn expr_is_owning_tensor_method_call(&self, expr: &Expr) -> bool {
-        if let ExprKind::Call { callee, .. } = &expr.kind
-            && let ExprKind::MemberAccess { object, member } = &callee.kind
+    pub(crate) fn expr_is_owning_tensor_method_call(&self, expr: ExprId) -> bool {
+        if let ExprKind::Call { callee, .. } = *self.arena.expr_kind(expr)
+            && let ExprKind::MemberAccess { object, member } = *self.arena.expr_kind(callee)
         {
-            let obj_ty = self.node_type(object.id);
+            let obj_ty = self.node_type(self.arena.expr_id(object));
             if obj_ty.is_tensor()
                 || (obj_ty.is_indeterminate()
                     && self.indeterminate_receiver_takes_tensor_dispatch(object))
             {
-                return tensor_method_returns_owned_ref(self.resolve_sym(*member))
+                return tensor_method_returns_owned_ref(self.resolve_sym(member))
                     == Some(true);
             }
         }
         false
     }
 
-    /// Call-like expression lowering bypasses the per-op temporary registration
-    /// used by binary tensor ops. Track those owned tensor results here so
-    /// anonymous subexpressions participate in statement cleanup.
-    ///
-    /// Uses the full owning-ref predicate: fresh-result builtins, method
-    /// forms, AND compiled NSL functions — a user fn's result in nested or
-    /// statement position (`print(user_fn(x))`, bare `user_fn(x)`) has no
-    /// other owner and stranded before this. The tensor-type filter below
-    /// keeps non-tensor results out of the free list either way; an
-    /// indeterminate result type is accepted only for the tensor-method form
-    /// (see `expr_is_owning_tensor_method_call`), and never for a non-pointer
-    /// Cranelift value.
     fn track_owned_tensor_expr_result(
         &self,
         builder: &FunctionBuilder,
         state: &mut FuncState,
-        expr: &Expr,
+        expr: ExprId,
         value: Value,
     ) {
         if self.expr_result_is_owned_tensor(builder, state, expr, value) {
@@ -1133,39 +1243,23 @@ impl Compiler<'_> {
         }
     }
 
-    /// Whether `value`, the result of compiling `expr`, is an owning tensor
-    /// temporary. Decided from the emission as well as the checker's type,
-    /// so it is also the answer to "is this value a tensor" for an
-    /// expression the checker could not type (`print` uses it for that).
     pub(crate) fn expr_result_is_owned_tensor(
         &self,
         builder: &FunctionBuilder,
         state: &FuncState,
-        expr: &Expr,
+        expr: ExprId,
         value: Value,
     ) -> bool {
-        // ELTLS v2a: a value the dispatch boundary registered as the fresh
-        // output of a table-classified FFI DURING THIS STATEMENT is an
-        // owning anonymous temporary even when its NSL-level name has no
-        // allowlist entry (the recurring drift class: reduce_max, and every
-        // future arm composing table-listed FFIs). The Call-shape
-        // requirement matters: dispatch_fresh is keyed by Cranelift Value,
-        // and a variable READ can be the same SSA value as its defining
-        // statement's RHS — but an Ident expr never enters here as owning.
-        let dispatch_fresh_call = matches!(unparenthesized(expr).kind, ExprKind::Call { .. })
-            && state.cleanup.dispatch_fresh.contains(&value);
+        let dispatch_fresh_call =
+            matches!(self.arena.expr_kind(unparenthesized(&self.arena, expr)), ExprKind::Call { .. })
+                && state.cleanup.dispatch_fresh.contains(&value);
         if !self.expr_call_returns_owning_ref(expr) && !dispatch_fresh_call {
             return false;
         }
         if builder.func.dfg.value_type(value) != cl_types::I64 {
             return false;
         }
-        let ty = self.node_type(expr.id);
-        // For dispatch-fresh values the emission is ground truth — the
-        // table only classifies tensor-returning externs — so an
-        // indeterminate checker type is acceptable (the `expand`-typed-
-        // Unknown lesson). A CONCRETE non-tensor type still refuses:
-        // when the checker and the emission disagree, leak-not-crash.
+        let ty = self.node_type(self.arena.expr_id(expr));
         ty.is_tensor()
             || (ty.is_indeterminate()
                 && (dispatch_fresh_call || self.expr_is_owning_tensor_method_call(expr)))
@@ -1175,20 +1269,18 @@ impl Compiler<'_> {
         &mut self,
         builder: &mut FunctionBuilder,
         state: &mut FuncState,
-        expr: &Expr,
+        expr: ExprId,
     ) -> Result<Value, CodegenError> {
         let value = self.compile_expr(builder, state, expr)?;
         self.track_nested_result(builder, state, expr, value);
         Ok(value)
     }
 
-    /// Mark `value`, the result of compiling `expr`, as this statement's to
-    /// free if it is a tensor the statement owns, for a use that only reads it.
     pub(crate) fn track_nested_result(
         &mut self,
         builder: &mut FunctionBuilder,
         state: &mut FuncState,
-        expr: &Expr,
+        expr: ExprId,
         value: Value,
     ) {
         if self.is_field_tensor_pipe(state, expr) {
@@ -1198,20 +1290,16 @@ impl Compiler<'_> {
         }
     }
 
-    /// Whether `expr` is `x |> w`, `w` being a tensor field of the model
-    /// whose method this is: a matmul, typed or not.
-    fn is_field_tensor_pipe(&self, state: &FuncState, expr: &Expr) -> bool {
+    fn is_field_tensor_pipe(&self, state: &FuncState, expr: ExprId) -> bool {
         matches!(
-            &unparenthesized(expr).kind,
+            *self.arena.expr_kind(unparenthesized(&self.arena, expr)),
             ExprKind::Pipe { right, .. }
-                if matches!(right.kind, ExprKind::Ident(_))
+                if matches!(self.arena.expr_kind(right), ExprKind::Ident(_))
                     && !self.is_local_function_value(state, right)
                     && self.expr_as_func_name(right).is_some_and(|name| self.is_tensor_field(&name))
         )
     }
 
-    /// Whether the model whose method is being compiled has a tensor field
-    /// of that name.
     fn is_tensor_field(&self, field_name: &str) -> bool {
         self.current_method_model_name.as_ref().is_some_and(|model| {
             self.models
@@ -1223,42 +1311,23 @@ impl Compiler<'_> {
 
     // ── Trace instrumentation (M45) ─────────────────────────────────
 
-    /// FBIP Phase 2: Select inplace or normal variant for a unary tensor op.
-    /// Returns `nsl_tensor_{op}_inplace` when the argument is a single-use Ident
-    /// binding and we're not in a tape-recording region, otherwise `nsl_tensor_{op}`.
-    ///
-    /// M38b: Also selects inplace when ownership lowering proves the binding is
-    /// linear with no borrows or shared ownership — the compiler guarantees
-    /// exclusive access so the runtime refcount check can be bypassed entirely.
     pub(crate) fn fbip_select_variant(
         &self,
         state: &FuncState,
-        arg_expr: &nsl_ast::expr::Expr,
+        arg_expr: ExprId,
         op_name: &str,
     ) -> String {
-        // Only optimize when not recording autodiff tape
         if !state.flags.in_tape_region
-            && let nsl_ast::expr::ExprKind::Ident(sym) = &arg_expr.kind
+            && let ExprKind::Ident(sym) = *self.arena.expr_kind(arg_expr)
         {
-            // M38b: Ownership lowering can prove exclusive access even when
-            // use-count heuristics cannot (e.g., multi-use linear binding
-            // where all but this use have already been consumed).
             if let Some(ref lowering) = state.ownership.lowering
-                && lowering.should_use_inplace(sym)
+                && lowering.should_use_inplace(&sym)
             {
                 let inplace = format!("nsl_tensor_{op_name}_inplace");
                 if self.registry.functions.contains_key(&inplace) {
                     return inplace;
                 }
             }
-            // The use-count heuristic fallback that used to live here
-            // (`uc.is_single_use(sym)`) is removed: a textually single-use
-            // Ident is not proof of exclusive ownership — `sym` may be
-            // bound to a model field or another live alias whose owner
-            // is reachable elsewhere (see the identical-class fix in
-            // `expr/advanced.rs`'s `.clone()` handling and ad59b929).
-            // Only the ownership-lowering branch above, which proves the
-            // absence of borrows/sharing, may select the inplace variant.
         }
         format!("nsl_tensor_{op_name}")
     }
@@ -1325,4 +1394,78 @@ impl Compiler<'_> {
             _ => 255, // unknown op
         }
     }
+
+    fn classify_catch_pattern(&self, pattern: nsl_ast::PatternId) -> CatchPatternMatch {
+        use nsl_ast::pattern::PatternKind;
+        match *self.arena.pattern_kind(pattern) {
+            PatternKind::Wildcard => CatchPatternMatch::Always { bind_err: None },
+            PatternKind::Ident(sym) => {
+                let name = self.resolve_sym(sym).to_string();
+                if self.types.struct_layouts.contains_key(&name) {
+                    if name == "Error" {
+                        CatchPatternMatch::Always { bind_err: None }
+                    } else {
+                        CatchPatternMatch::Tags {
+                            tag_names: vec![name],
+                            bind_msg: None,
+                        }
+                    }
+                } else {
+                    CatchPatternMatch::Always {
+                        bind_err: Some(sym),
+                    }
+                }
+            }
+            PatternKind::Constructor { path, args } => {
+                let path_syms = self.arena.symbols(path).to_vec();
+                let tag_name = path_syms
+                    .last()
+                    .map(|s| self.resolve_sym(*s).to_string())
+                    .unwrap_or_else(|| "Error".to_string());
+                let bind_msg = self.arena.patterns(args).iter().find_map(|&p| {
+                    match *self.arena.pattern_kind(p) {
+                        PatternKind::Ident(s) => Some(s),
+                        _ => None,
+                    }
+                });
+                if tag_name == "Error" {
+                    CatchPatternMatch::Always { bind_err: None }
+                } else {
+                    CatchPatternMatch::Tags {
+                        tag_names: vec![tag_name],
+                        bind_msg,
+                    }
+                }
+            }
+            PatternKind::Or(ps) => {
+                let sub = self.arena.patterns(ps).to_vec();
+                let mut tags = Vec::new();
+                for p in sub {
+                    match self.classify_catch_pattern(p) {
+                        CatchPatternMatch::Always { .. } => {
+                            return CatchPatternMatch::Always { bind_err: None };
+                        }
+                        CatchPatternMatch::Tags { tag_names, .. } => {
+                            tags.extend(tag_names);
+                        }
+                    }
+                }
+                CatchPatternMatch::Tags {
+                    tag_names: tags,
+                    bind_msg: None,
+                }
+            }
+            _ => CatchPatternMatch::Always { bind_err: None },
+        }
+    }
+}
+
+enum CatchPatternMatch {
+    Always {
+        bind_err: Option<nsl_ast::Symbol>,
+    },
+    Tags {
+        tag_names: Vec<String>,
+        bind_msg: Option<nsl_ast::Symbol>,
+    },
 }

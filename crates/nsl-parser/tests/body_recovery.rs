@@ -56,19 +56,19 @@ fn messages(diags: &[nsl_errors::Diagnostic]) -> Vec<&str> {
     diags.iter().map(|d| d.message.as_str()).collect()
 }
 
-fn dataset(module: &nsl_ast::Module) -> &DatasetDef {
-    let StmtKind::DatasetDef(def) = &module.stmts[0].kind else {
-        panic!("expected a dataset def, got {:?}", module.stmts);
+fn dataset(module: &nsl_ast::Module) -> DatasetDef {
+    let StmtKind::DatasetDef(def) = *module.arena.stmt_kind(module.stmts()[0]) else {
+        panic!("expected a dataset def, got {:?}", module.stmts());
     };
     def
 }
 
-fn quant(module: &nsl_ast::Module) -> &QuantBlock {
-    let [stmt] = module.stmts.as_slice() else {
-        panic!("expected one top-level statement, got {:?}", module.stmts);
+fn quant(module: &nsl_ast::Module) -> QuantBlock {
+    let [stmt] = module.stmts() else {
+        panic!("expected one top-level statement, got {:?}", module.stmts());
     };
-    let StmtKind::QuantBlock(block) = &stmt.kind else {
-        panic!("expected a quant block, got {:?}", stmt.kind);
+    let StmtKind::QuantBlock(block) = *module.arena.stmt_kind(*stmt) else {
+        panic!("expected a quant block, got {:?}", module.arena.stmt_kind(*stmt));
     };
     block
 }
@@ -113,11 +113,11 @@ fn bad_line_at_the_end_of_a_body_ends_the_body() {
     // statement after the body is parsed at the top level, not swallowed.
     let (module, diags) = parse("dataset d(source):\n    if b\nlet x = 1\n");
     assert_eq!(messages(&diags), BAD_FIELD);
-    assert_eq!(module.stmts.len(), 2, "{:?}", module.stmts);
+    assert_eq!(module.stmts().len(), 2, "{:?}", module.stmts());
     assert!(
-        matches!(module.stmts[1].kind, StmtKind::VarDecl { .. }),
+        matches!(module.arena.stmt_kind(module.stmts()[1]), StmtKind::VarDecl { .. }),
         "{:?}",
-        module.stmts[1].kind
+        module.arena.stmt_kind(module.stmts()[1])
     );
 }
 

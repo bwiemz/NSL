@@ -3,7 +3,7 @@
 # but cannot handle m.forward() method dispatch.
 
 model Linear:
-    w: Tensor = randn([4, 1])
+    param w: Tensor = randn([4, 1])
 
 let m = Linear()
 let x = randn([8, 4])

@@ -64,17 +64,21 @@ pub(crate) fn run_autotune(file: &Path, elements: usize, freeze: Option<&Path>) 
     // Friendly refusal before any compile work: decorated statements parse
     // as `StmtKind::Decorated` wrapping the KernelDef, so @autotune is found
     // on the wrapper.
-    let has_autotune_kernel = parse_result.module.stmts.iter().any(|s| {
-        if let nsl_ast::stmt::StmtKind::Decorated { decorators, stmt } = &s.kind {
-            matches!(stmt.kind, nsl_ast::stmt::StmtKind::KernelDef(_))
-                && decorators.iter().any(|d| {
-                    d.name.len() == 1
-                        && interner.resolve(d.name[0].0).unwrap_or("") == "autotune"
-                })
-        } else {
-            false
-        }
-    });
+    let has_autotune_kernel = {
+        let arena = &parse_result.module.arena;
+        arena.stmts(parse_result.module.stmts).iter().any(|&s| {
+            if let nsl_ast::stmt::StmtKind::Decorated { decorators, stmt } = *arena.stmt_kind(s) {
+                matches!(*arena.stmt_kind(stmt), nsl_ast::stmt::StmtKind::KernelDef(_))
+                    && arena.decorators(decorators).iter().any(|d| {
+                        let name = arena.symbols(d.name);
+                        name.len() == 1
+                            && interner.resolve(name[0].0).unwrap_or("") == "autotune"
+                    })
+            } else {
+                false
+            }
+        })
+    };
     if !has_autotune_kernel {
         nsl_log::nsl_log!(ERROR, "cli", 
             "error: no @autotune kernels in '{}' — nothing to measure",

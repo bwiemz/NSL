@@ -45,7 +45,7 @@
 
 use std::collections::{HashMap, HashSet};
 
-use crate::wengert::{PrimalOp, VarId, WengertOp, WengertType};
+use crate::wengert::{PrimalOp, VarId, WengertTape, WengertType};
 
 /// Fused-chain step opcodes. u8-stable: byte values are the descriptor v1
 /// wire format shared with the runtime (`nsl_fused_ew_chain`).
@@ -322,8 +322,8 @@ fn arith_opcode(op: &PrimalOp) -> EwOpcode {
     }
 }
 
-fn is_rts(op: &WengertOp) -> bool {
-    matches!(&op.op, PrimalOp::Passthrough(n) if n == "reduce_to_shape") && op.inputs.len() == 2
+fn is_rts(op: &PrimalOp, inputs: &[VarId]) -> bool {
+    matches!(op, PrimalOp::Passthrough(n) if n == "reduce_to_shape") && inputs.len() == 2
 }
 
 /// A chain under construction / accepted.
@@ -357,57 +357,41 @@ impl Chain {
 /// See the module docs for the full contract. Returns anti-vacuity stats;
 /// `NSL_FUSE_ELEMENTWISE_BWD=0` (compile-time env) disables and returns zeros.
 pub fn run_backward_ew_fusion(
-    ops: &mut Vec<WengertOp>,
+    tape: &mut WengertTape,
     needed: &HashSet<VarId>,
-    var_types: &HashMap<VarId, WengertType>,
 ) -> FuseStats {
     if std::env::var("NSL_FUSE_ELEMENTWISE_BWD").ok().as_deref() == Some("0") {
         return FuseStats::default();
     }
-    // These take a BARE `&mut Vec<WengertOp>`, and both `adjoint.ops` and
-    // `primal.ops` have that type — passing the primal here would renumber
-    // primal ids into the adjoint half with nothing to say so (see the
-    // sibling peepholes for the full account).
-    crate::wengert::assert_ids_in_space(
-        ops,
+    tape.assert_ids_in_space(
         crate::wengert::IdSpace::Adjoint,
         "ew_chain_fusion::run_backward_ew_fusion (argument)",
     );
     debug_assert!(
-        !ops.iter().any(|op| matches!(op.op, PrimalOp::FreeTensor)),
+        !tape.ops.iter().any(|op| matches!(op, PrimalOp::FreeTensor)),
         "run_backward_ew_fusion must run before free insertion"
     );
 
     let mut reads: HashMap<VarId, usize> = HashMap::new();
-    let mut producer: HashMap<VarId, usize> = HashMap::new();
-    for (i, op) in ops.iter().enumerate() {
-        for inp in &op.inputs {
-            *reads.entry(*inp).or_default() += 1;
+    for op in tape.iter() {
+        for &inp in op.inputs {
+            *reads.entry(inp).or_default() += 1;
         }
-        producer.insert(op.result, i);
     }
-    // The baseline binary lowering dispatches on var_types (Integer+Integer
-    // folds to Cranelift ALU, Scalar promotes to a tensor); the fused/scalar
-    // paths pass raw values as tensor handles. Adjoint arithmetic is
-    // Tensor-typed today, but nothing upstream guarantees it — so a
-    // non-Tensor-typed operand or result is a hard barrier (review finding
-    // N2). Missing entries default to Tensor, matching the lowering's own
-    // `unwrap_or(WengertType::Tensor)` convention.
     let is_tensor = |v: VarId| -> bool {
         matches!(
-            var_types.get(&v).copied().unwrap_or(WengertType::Tensor),
+            tape.var_type(v).unwrap_or(WengertType::Tensor),
             WengertType::Tensor
         )
     };
 
-    let mut claimed = vec![false; ops.len()];
+    let mut claimed = vec![false; tape.len()];
     let mut chains: Vec<Chain> = Vec::new();
 
-    for start in 0..ops.len() {
-        if claimed[start] || !is_fusable_arith(&ops[start].op) {
+    for start in 0..tape.len() {
+        if claimed[start] || !is_fusable_arith(&tape.ops[start]) {
             continue;
         }
-        // Build the candidate chain starting at `start`.
         let mut chain = Chain {
             members: Vec::new(),
             steps: Vec::new(),
@@ -416,33 +400,28 @@ pub fn run_backward_ew_fusion(
             imms: 0,
             arith_steps: 0,
         };
-        // `flowing` = the VarId produced by the last accepted member; its
-        // step index is steps.len()-1 (an RtsCheck aliases its lhs register
-        // in the kernel, but is still a step for Prev addressing).
         let mut flowing: Option<VarId> = None;
 
         let mut idx = start;
         loop {
-            if !is_tensor(ops[idx].result)
-                || !ops[idx].inputs.iter().all(|&v| is_tensor(v))
+            if !is_tensor(tape.results[idx])
+                || !tape.inputs(idx).iter().all(|&v| is_tensor(v))
             {
                 break;
             }
             let accepted = try_join(
-                &mut chain, ops, idx, flowing, needed, &reads, &producer, &claimed,
+                &mut chain, tape, idx, flowing, needed, &reads, &claimed,
             );
             if !accepted {
                 break;
             }
             chain.members.push(idx);
-            flowing = Some(ops[idx].result);
-            let cur = ops[idx].result;
-            // Stop growing if the flowing value cannot be an interior:
-            // multi-reader, needed, or no consumer within the lookahead.
+            let cur = tape.results[idx];
+            flowing = Some(cur);
             if reads.get(&cur).copied() != Some(1) || needed.contains(&cur) {
                 break;
             }
-            let Some(next) = find_unique_consumer(ops, idx, cur) else {
+            let Some(next) = find_unique_consumer(tape, idx, cur) else {
                 break;
             };
             if claimed[next] {
@@ -469,10 +448,6 @@ pub fn run_backward_ew_fusion(
         return FuseStats::default();
     }
 
-    // Rewrite: tail op becomes the fused Passthrough (result VarId kept —
-    // downstream readers, `needed` membership, FASE hook keys, and the CCR
-    // consumer scan are all untouched); every other member + absorbed
-    // Constant is deleted. Deletion-only: nothing is inserted.
     let mut stats = FuseStats::default();
     let mut removed: HashSet<usize> = HashSet::new();
     for chain in &chains {
@@ -481,8 +456,8 @@ pub fn run_backward_ew_fusion(
             n_inputs: chain.externals.len() as u8,
             steps: chain.steps.clone(),
         };
-        ops[tail].op = PrimalOp::Passthrough(sig.encode_name());
-        ops[tail].inputs = chain.externals.clone();
+        tape.ops[tail] = PrimalOp::Passthrough(sig.encode_name());
+        tape.set_inputs(tail, &chain.externals);
         for &m in &chain.members {
             if m != tail {
                 removed.insert(m);
@@ -496,47 +471,29 @@ pub fn run_backward_ew_fusion(
         stats.reduces_absorbed += chain.steps.len() - chain.arith_steps;
         stats.imms_baked += chain.imms;
     }
-    let mut idx = 0;
-    ops.retain(|_| {
-        let keep = !removed.contains(&idx);
-        idx += 1;
-        keep
-    });
-    crate::wengert::renumber_adjoint_ops(ops);
+    tape.retain(|idx| !removed.contains(&idx));
+    tape.renumber_adjoint();
     stats
 }
 
-/// Locate the single consumer of `v` after `from`, within LOOKAHEAD tape
-/// positions. The caller has already established `reads[v] == 1`, so the
-/// first hit is the only one; beyond the lookahead the chain simply ends
-/// (bounds the liveness extension of external inputs).
-fn find_unique_consumer(ops: &[WengertOp], from: usize, v: VarId) -> Option<usize> {
-    let end = (from + 1 + LOOKAHEAD).min(ops.len());
-    (from + 1..end).find(|&j| ops[j].inputs.contains(&v))
+fn find_unique_consumer(tape: &WengertTape, from: usize, v: VarId) -> Option<usize> {
+    let end = (from + 1 + LOOKAHEAD).min(tape.len());
+    (from + 1..end).find(|&j| tape.inputs(j).contains(&v))
 }
 
-/// Attempt to append `ops[idx]` to the chain. TRANSACTIONAL: on rejection
-/// the chain is rolled back to its entry state, so a partially-resolved op
-/// can never leave phantom externals/imms behind (the fused op's input list
-/// and the encoded signature must correspond exactly).
-// The argument list mirrors the matcher's full context (tape, maps, claim
-// state) — bundling them into a struct would be a struct used by exactly one
-// fn; the lint's advice does not improve this call site.
 #[allow(clippy::too_many_arguments)]
 fn try_join(
     chain: &mut Chain,
-    ops: &[WengertOp],
+    tape: &WengertTape,
     idx: usize,
     flowing: Option<VarId>,
     needed: &HashSet<VarId>,
     reads: &HashMap<VarId, usize>,
-    producer: &HashMap<VarId, usize>,
     claimed: &[bool],
 ) -> bool {
     if claimed[idx] {
         return false;
     }
-    // Transaction snapshot.
     let snap_externals = chain.externals.len();
     let snap_consts = chain.const_members.len();
     let snap_imms = chain.imms;
@@ -547,24 +504,20 @@ fn try_join(
         false
     };
 
-    let op = &ops[idx];
+    let op = tape.op_view(idx);
     let flowing_operand = chain
         .steps
         .len()
         .checked_sub(1)
         .map(|k| Operand::Prev(k as u8));
     let const_info = |v: VarId| -> Option<(usize, f64)> {
-        let &j = producer.get(&v)?;
-        match ops[j].op {
+        let j = tape.find_producer_idx(v)?;
+        match tape.ops[j] {
             PrimalOp::Constant(c) => Some((j, c)),
             _ => None,
         }
     };
 
-    // Map one tape operand to a chain Operand. The flowing value maps to
-    // Prev(last); a RIGHT-slot Constant with one reader (and not needed)
-    // bakes as an Imm (and its tape op is claimed for deletion); anything
-    // else registers as an external Input.
     let resolve = |v: VarId, is_rhs: bool, chain: &mut Chain| -> Option<Operand> {
         if flowing == Some(v) {
             return flowing_operand;
@@ -580,34 +533,17 @@ fn try_join(
                 return Some(Operand::Imm((c as f32).to_bits()));
             }
             if !is_rhs {
-                // Constant LEFT operand: the baseline computes this op (and
-                // everything downstream of it) in host f64 — a device-f32
-                // kernel is not bit-exact here. Hard barrier.
                 return None;
             }
-            // Multi-reader / needed constant on the right: treat as an
-            // ordinary external (the runtime replay reproduces it), unless
-            // slots are exhausted.
         }
         chain.input_slot(v).map(Operand::Input)
     };
 
-    if is_rts(op) {
-        // reduce_to_shape is a BARRIER (measured decision, 2026-08-25): rts
-        // chain membership was tried — same-shape like-refs would ride free
-        // as identities — but on the 500M prod tape EVERY absorbed rts was a
-        // REAL reduce (48/micro-batch, the GQA K/V expand backward), so all
-        // 48 chains refused the uniform-shape gate and replayed every step:
-        // 11,712 fallbacks per 30-update round, pure overhead, zero fused
-        // launches. Until a compile-time shape filter exists (the
-        // transient-arena size-info follow-up recorded in the campaign
-        // notes), an rts ends the chain before it. The RtsCheck descriptor/
-        // kernel/replay machinery stays — the wire contract is unchanged and
-        // the shape-filtered revival will reuse it.
+    if is_rts(op.op, op.inputs) {
         return false;
     }
 
-    if !is_fusable_arith(&op.op) || chain.arith_steps >= MAX_ARITH_STEPS {
+    if !is_fusable_arith(op.op) || chain.arith_steps >= MAX_ARITH_STEPS {
         return false;
     }
     match op.op {
@@ -628,8 +564,6 @@ fn try_join(
             if op.inputs.len() != 2 {
                 return false;
             }
-            // A continuation must consume the flowing value in some slot
-            // (the start op's operands are all external/imm).
             if let Some(f) = flowing
                 && op.inputs[0] != f && op.inputs[1] != f
             {
@@ -642,7 +576,7 @@ fn try_join(
                 return rollback(chain);
             };
             chain.steps.push(ChainStep {
-                op: arith_opcode(&op.op),
+                op: arith_opcode(op.op),
                 lhs,
                 rhs: Some(rhs),
             });
@@ -668,64 +602,57 @@ fn register_belt_ok(chain: &Chain) -> bool {
 /// launch. Runs AFTER the chain fuser (chains absorb constants first).
 /// `NSL_FUSE_SCALAR_IMM=0` (compile-time env) disables.
 pub fn rewrite_scalar_immediates(
-    ops: &mut Vec<WengertOp>,
+    tape: &mut WengertTape,
     needed: &HashSet<VarId>,
-    var_types: &HashMap<VarId, WengertType>,
 ) -> usize {
     if std::env::var("NSL_FUSE_SCALAR_IMM").ok().as_deref() == Some("0") {
         return 0;
     }
-    crate::wengert::assert_ids_in_space(
-        ops,
+    tape.assert_ids_in_space(
         crate::wengert::IdSpace::Adjoint,
         "ew_chain_fusion::rewrite_scalar_immediates (argument)",
     );
     debug_assert!(
-        !ops.iter().any(|op| matches!(op.op, PrimalOp::FreeTensor)),
+        !tape.ops.iter().any(|op| matches!(op, PrimalOp::FreeTensor)),
         "rewrite_scalar_immediates must run before free insertion"
     );
 
     let mut reads: HashMap<VarId, usize> = HashMap::new();
-    let mut producer: HashMap<VarId, usize> = HashMap::new();
-    for (i, op) in ops.iter().enumerate() {
-        for inp in &op.inputs {
-            *reads.entry(*inp).or_default() += 1;
+    for op in tape.iter() {
+        for &inp in op.inputs {
+            *reads.entry(inp).or_default() += 1;
         }
-        producer.insert(op.result, i);
     }
 
     let mut rewrites: Vec<(usize, usize, String, VarId)> = Vec::new();
-    for i in 0..ops.len() {
-        let name = match ops[i].op {
+    for i in 0..tape.len() {
+        let name = match tape.ops[i] {
             PrimalOp::Mul => "mul_scalar_rhs",
             PrimalOp::Add => "add_scalar_rhs",
             PrimalOp::Div => "div_scalar_rhs",
             PrimalOp::Sub => "sub_scalar_rhs",
             _ => continue,
         };
-        if ops[i].inputs.len() != 2 {
+        if tape.inputs(i).len() != 2 {
             continue;
         }
-        let (x, c) = (ops[i].inputs[0], ops[i].inputs[1]);
-        // Same Tensor-type guard as the chain fuser (review finding N2).
+        let (x, c) = (tape.inputs(i)[0], tape.inputs(i)[1]);
         let tensor_typed = |v: VarId| {
             matches!(
-                var_types.get(&v).copied().unwrap_or(WengertType::Tensor),
+                tape.var_type(v).unwrap_or(WengertType::Tensor),
                 WengertType::Tensor
             )
         };
-        if !tensor_typed(x) || !tensor_typed(ops[i].result) {
+        if !tensor_typed(x) || !tensor_typed(tape.results[i]) {
             continue;
         }
-        let Some(&j) = producer.get(&c) else { continue };
-        let PrimalOp::Constant(v) = ops[j].op else {
+        let Some(j) = tape.find_producer_idx(c) else { continue };
+        let PrimalOp::Constant(v) = tape.ops[j] else {
             continue;
         };
-        // The LEFT operand must not itself be a constant (host-math barrier;
-        // also Constant(c) OP Constant(c) is a fold, not a rewrite).
-        if producer
-            .get(&x)
-            .is_some_and(|&k| matches!(ops[k].op, PrimalOp::Constant(_)))
+        if tape
+            .find_producer_idx(x)
+            .is_some_and(|k| matches!(tape.ops[k], PrimalOp::Constant(_)))
         {
             continue;
         }
@@ -743,27 +670,20 @@ pub fn rewrite_scalar_immediates(
     let count = rewrites.len();
     let mut removed: HashSet<usize> = HashSet::new();
     for (i, j, name, x) in rewrites {
-        ops[i].op = PrimalOp::Passthrough(name);
-        ops[i].inputs = vec![x];
+        tape.ops[i] = PrimalOp::Passthrough(name);
+        tape.set_inputs(i, &[x]);
         removed.insert(j);
     }
-    let mut idx = 0;
-    ops.retain(|_| {
-        let keep = !removed.contains(&idx);
-        idx += 1;
-        keep
-    });
-    crate::wengert::renumber_adjoint_ops(ops);
+    tape.retain(|idx| !removed.contains(&idx));
+    tape.renumber_adjoint();
     count
 }
 
-/// Op-kind histogram of an adjoint list (shared by the pre-/post-fusion
-/// `[adjoint-profile]` prints in stmt.rs).
-pub fn histogram(ops: &[WengertOp]) -> Vec<(String, usize)> {
+pub fn histogram(tape: &WengertTape) -> Vec<(String, usize)> {
     use std::collections::BTreeMap;
     let mut hist: BTreeMap<String, usize> = BTreeMap::new();
-    for op in ops {
-        let key = match &op.op {
+    for op in &tape.ops {
+        let key = match op {
             PrimalOp::Passthrough(n) => format!("Passthrough({n})"),
             other => format!("{other:?}")
                 .split(['(', ' ', '{'])
@@ -778,17 +698,14 @@ pub fn histogram(ops: &[WengertOp]) -> Vec<(String, usize)> {
     rows
 }
 
-/// Count binary ops whose LEFT operand is a Constant — the D2b population
-/// (host-f64 pull-down sites the v1 fuser must skip). Printed under
-/// `NSL_PROFILE_ADJOINT` so the campaign record can size the deferred fix.
-pub fn const_left_binary_sites(ops: &[WengertOp]) -> usize {
+pub fn const_left_binary_sites(tape: &WengertTape) -> usize {
     let mut const_results: HashSet<VarId> = HashSet::new();
-    for op in ops {
+    for op in tape.iter() {
         if matches!(op.op, PrimalOp::Constant(_)) {
             const_results.insert(op.result);
         }
     }
-    ops.iter()
+    tape.iter()
         .filter(|op| {
             matches!(
                 op.op,
@@ -802,13 +719,9 @@ pub fn const_left_binary_sites(ops: &[WengertOp]) -> usize {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::wengert::renumber_adjoint_ops;
+    use crate::wengert::WengertOp;
     use std::sync::Mutex;
 
-    /// The kill-switch envs are process-global and the fuser reads them on
-    /// entry, so every test that calls the fuser (or sets an env) serializes
-    /// on this lock — a parallel test seeing a sibling's env window would
-    /// spuriously observe zero chains.
     static ENV_LOCK: Mutex<()> = Mutex::new(());
 
     fn op(result: VarId, op: PrimalOp, inputs: Vec<VarId>) -> WengertOp {
@@ -822,14 +735,10 @@ mod tests {
         }
     }
 
-    fn adjoint(mut ops: Vec<WengertOp>) -> Vec<WengertOp> {
-        renumber_adjoint_ops(&mut ops);
-        ops
-    }
-
-    /// Empty map = every var defaults to Tensor (the lowering's convention).
-    fn no_types() -> HashMap<VarId, WengertType> {
-        HashMap::new()
+    fn adjoint(ops: Vec<WengertOp>) -> WengertTape {
+        let mut tape = WengertTape::from_ops(ops, 0);
+        tape.renumber_adjoint();
+        tape
     }
 
     #[test]
@@ -921,13 +830,13 @@ mod tests {
             op(11, PrimalOp::Add, vec![10, 2]),
         ]);
         let needed: HashSet<VarId> = [11].into_iter().collect();
-        let stats = run_backward_ew_fusion(&mut ops, &needed, &no_types());
+        let stats = run_backward_ew_fusion(&mut ops, &needed);
         assert_eq!(stats.chains, 1);
         assert_eq!(stats.device_ops_elided, 1);
         assert_eq!(ops.len(), 1);
-        assert_eq!(ops[0].result, 11);
-        assert_eq!(ops[0].inputs, vec![0, 1, 2]);
-        let PrimalOp::Passthrough(name) = &ops[0].op else {
+        assert_eq!(ops.results[0], 11);
+        assert_eq!(ops.inputs(0), &[0, 1, 2]);
+        let PrimalOp::Passthrough(name) = &ops.ops[0] else {
             panic!("expected fused passthrough");
         };
         assert_eq!(name, "fused_ew:v1:mul(i0,i1);add(p0,i2)");
@@ -943,7 +852,7 @@ mod tests {
             op(12, PrimalOp::Add, vec![10, 3]),
         ]);
         let needed: HashSet<VarId> = [11, 12].into_iter().collect();
-        let stats = run_backward_ew_fusion(&mut ops, &needed, &no_types());
+        let stats = run_backward_ew_fusion(&mut ops, &needed);
         assert_eq!(stats.chains, 0);
         assert_eq!(ops.len(), 3);
     }
@@ -957,7 +866,7 @@ mod tests {
             op(11, PrimalOp::Add, vec![10, 2]),
         ]);
         let needed: HashSet<VarId> = [10, 11].into_iter().collect();
-        let stats = run_backward_ew_fusion(&mut ops, &needed, &no_types());
+        let stats = run_backward_ew_fusion(&mut ops, &needed);
         assert_eq!(stats.chains, 0);
     }
 
@@ -970,9 +879,9 @@ mod tests {
             op(11, PrimalOp::Neg, vec![10]),
         ]);
         let needed: HashSet<VarId> = [11].into_iter().collect();
-        let stats = run_backward_ew_fusion(&mut ops, &needed, &no_types());
+        let stats = run_backward_ew_fusion(&mut ops, &needed);
         assert_eq!(stats.chains, 1);
-        assert_eq!(ops[0].result, 11);
+        assert_eq!(ops.results[0], 11);
     }
 
     #[test]
@@ -984,18 +893,18 @@ mod tests {
             op(11, PrimalOp::Add, vec![10, 1]),
         ]);
         let needed: HashSet<VarId> = [11].into_iter().collect();
-        let stats = run_backward_ew_fusion(&mut ops, &needed, &no_types());
+        let stats = run_backward_ew_fusion(&mut ops, &needed);
         assert_eq!(stats.chains, 1);
         assert_eq!(stats.imms_baked, 1);
         assert_eq!(ops.len(), 1);
-        let PrimalOp::Passthrough(name) = &ops[0].op else {
+        let PrimalOp::Passthrough(name) = &ops.ops[0] else {
             panic!()
         };
         assert_eq!(
             name,
             &format!("fused_ew:v1:mul(i0,x{:08x});add(p0,i1)", 0.5f32.to_bits())
         );
-        assert_eq!(ops[0].inputs, vec![0, 1]);
+        assert_eq!(ops.inputs(0), &[0, 1]);
     }
 
     #[test]
@@ -1009,21 +918,16 @@ mod tests {
             op(12, PrimalOp::Add, vec![11, 2]),
         ]);
         let needed: HashSet<VarId> = [12].into_iter().collect();
-        let stats = run_backward_ew_fusion(&mut ops, &needed, &no_types());
+        let stats = run_backward_ew_fusion(&mut ops, &needed);
         // The Div can't join; Mul->Add still fuses.
         assert_eq!(stats.chains, 1);
-        assert!(ops.iter().any(|o| matches!(o.op, PrimalOp::Div)));
-        assert!(ops.iter().any(|o| matches!(o.op, PrimalOp::Constant(_))));
+        assert!(ops.ops.iter().any(|o| matches!(o, PrimalOp::Div)));
+        assert!(ops.ops.iter().any(|o| matches!(o, PrimalOp::Constant(_))));
     }
 
     #[test]
     fn rts_is_a_barrier_and_never_joins() {
         let _guard = ENV_LOCK.lock().unwrap_or_else(|e| e.into_inner());
-        // Mul -> reduce_to_shape -> Add: on the 500M prod tape every rts
-        // reachable from a chain was a REAL reduce (GQA expand backward), so
-        // absorbing them produced fallback-only chains (11,712 replays per
-        // 30-update round). Measured decision: rts ends the chain, and a
-        // 1-arith remnant dissolves — the tape lowers exactly as baseline.
         let mut ops = adjoint(vec![
             op(10, PrimalOp::Mul, vec![0, 1]),
             op(
@@ -1034,7 +938,7 @@ mod tests {
             op(12, PrimalOp::Add, vec![11, 3]),
         ]);
         let needed: HashSet<VarId> = [12].into_iter().collect();
-        let stats = run_backward_ew_fusion(&mut ops, &needed, &no_types());
+        let stats = run_backward_ew_fusion(&mut ops, &needed);
         assert_eq!(stats.chains, 0);
         assert_eq!(stats.reduces_absorbed, 0);
         assert_eq!(ops.len(), 3, "the tape must be untouched");
@@ -1043,9 +947,6 @@ mod tests {
     #[test]
     fn rts_never_starts_a_chain_and_matmul_reduce_untouched() {
         let _guard = ENV_LOCK.lock().unwrap_or_else(|e| e.into_inner());
-        // Transpose -> Matmul -> reduce_to_shape (the wgrad triple) must
-        // survive byte-identical: rts can only join by following a fusable
-        // member's flow.
         let mut ops = adjoint(vec![
             op(
                 10,
@@ -1060,7 +961,7 @@ mod tests {
             ),
         ]);
         let needed: HashSet<VarId> = [12].into_iter().collect();
-        let stats = run_backward_ew_fusion(&mut ops, &needed, &no_types());
+        let stats = run_backward_ew_fusion(&mut ops, &needed);
         assert_eq!(stats.chains, 0);
         assert_eq!(ops.len(), 3);
     }
@@ -1068,7 +969,6 @@ mod tests {
     #[test]
     fn caps_respected() {
         let _guard = ENV_LOCK.lock().unwrap_or_else(|e| e.into_inner());
-        // 8 chained Adds with fresh externals -> capped at 6 arith steps.
         let mut v = 100;
         let mut ops_v = vec![op(v, PrimalOp::Add, vec![0, 1])];
         for k in 2..9 {
@@ -1078,10 +978,10 @@ mod tests {
         }
         let mut ops = adjoint(ops_v);
         let needed: HashSet<VarId> = [v].into_iter().collect();
-        let stats = run_backward_ew_fusion(&mut ops, &needed, &no_types());
+        let stats = run_backward_ew_fusion(&mut ops, &needed);
         assert!(stats.chains >= 1);
-        for o in &ops {
-            if let PrimalOp::Passthrough(name) = &o.op {
+        for o in &ops.ops {
+            if let PrimalOp::Passthrough(name) = o {
                 let sig = ChainSig::parse(name).expect("valid sig");
                 assert!(sig.steps.len() <= MAX_ARITH_STEPS + MAX_INPUTS);
                 assert!(
@@ -1106,11 +1006,10 @@ mod tests {
         ]);
         let mut ops = ops_before.clone();
         let needed: HashSet<VarId> = [11, 12].into_iter().collect();
-        run_backward_ew_fusion(&mut ops, &needed, &no_types());
+        run_backward_ew_fusion(&mut ops, &needed);
         assert!(ops.len() < ops_before.len());
-        // Every surviving result VarId existed before.
-        let before: HashSet<VarId> = ops_before.iter().map(|o| o.result).collect();
-        assert!(ops.iter().all(|o| before.contains(&o.result)));
+        let before: HashSet<VarId> = ops_before.results.iter().copied().collect();
+        assert!(ops.results.iter().all(|o| before.contains(o)));
     }
 
     #[test]
@@ -1122,7 +1021,7 @@ mod tests {
             op(11, PrimalOp::Add, vec![10, 2]),
         ]);
         let needed: HashSet<VarId> = [11].into_iter().collect();
-        let stats = run_backward_ew_fusion(&mut ops, &needed, &no_types());
+        let stats = run_backward_ew_fusion(&mut ops, &needed);
         unsafe { std::env::remove_var("NSL_FUSE_ELEMENTWISE_BWD") };
         assert_eq!(stats.chains, 0);
         assert_eq!(ops.len(), 2);
@@ -1136,15 +1035,15 @@ mod tests {
             op(10, PrimalOp::Mul, vec![0, 9]),
         ]);
         let needed: HashSet<VarId> = [10].into_iter().collect();
-        let n = rewrite_scalar_immediates(&mut ops, &needed, &no_types());
+        let n = rewrite_scalar_immediates(&mut ops, &needed);
         assert_eq!(n, 1);
         assert_eq!(ops.len(), 1);
-        let PrimalOp::Passthrough(name) = &ops[0].op else {
+        let PrimalOp::Passthrough(name) = &ops.ops[0] else {
             panic!()
         };
         assert_eq!(name, &format!("mul_scalar_rhs:{}", 2.0f64.to_bits()));
-        assert_eq!(ops[0].inputs, vec![0]);
-        assert_eq!(ops[0].result, 10);
+        assert_eq!(ops.inputs(0), &[0]);
+        assert_eq!(ops.results[0], 10);
     }
 
     #[test]
@@ -1158,7 +1057,7 @@ mod tests {
             op(12, PrimalOp::Mul, vec![2, 8]), // 8 read twice: skip both
         ]);
         let needed: HashSet<VarId> = [10, 11, 12].into_iter().collect();
-        let n = rewrite_scalar_immediates(&mut ops, &needed, &no_types());
+        let n = rewrite_scalar_immediates(&mut ops, &needed);
         assert_eq!(n, 0);
         assert_eq!(ops.len(), 5);
     }

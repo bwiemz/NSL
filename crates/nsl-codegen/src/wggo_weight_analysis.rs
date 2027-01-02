@@ -420,7 +420,7 @@ fn add_row_scores(
 mod tests {
     use super::*;
     use crate::wggo_graph::{build as build_graph, OptGraph};
-    use crate::wengert::{PrimalOp, WengertOp, WengertList};
+    use crate::wengert::{PrimalOp, WengertOp, WengertTape};
     use std::collections::HashMap;
 
     /// Test-only provider backed by a `HashMap`.
@@ -472,12 +472,7 @@ mod tests {
             op(1, PrimalOp::Param("blocks.0.attn.wq".into()), vec![]),
             op(2, PrimalOp::Matmul, vec![1, 0]),
         ];
-        let wl = WengertList {
-            ops,
-            output: 2,
-            var_names: HashMap::new(),
-            var_types: HashMap::new(),
-        };
+        let wl = WengertTape::from_ops(ops, 2);
         build_graph(&wl)
     }
 

@@ -25,11 +25,11 @@ let target_ids = tensor_slice(encoded, 0, 1, 11)
 # TinyLM: embed → layernorm → gelu → linear projection to vocab
 # vocab_size=256 (byte-level), hidden_dim=64
 model TinyLM:
-    embed_w: Tensor = randn([256, 64])
-    ln_w: Tensor = ones([64])
-    ln_b: Tensor = zeros([64])
-    proj_w: Tensor = randn([256, 64])
-    proj_b: Tensor = zeros([256])
+    param embed_w: Tensor = randn([256, 64])
+    param ln_w: Tensor = ones([64])
+    param ln_b: Tensor = zeros([64])
+    param proj_w: Tensor = randn([256, 64])
+    param proj_b: Tensor = zeros([256])
 
     fn forward(self, x: Tensor) -> Tensor:
         let h = embedding_lookup(self.embed_w, x)

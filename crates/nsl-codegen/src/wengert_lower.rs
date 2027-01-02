@@ -1,4 +1,4 @@
-//! M40: Lower a WengertList (symbolic backward graph) to Cranelift IR.
+//! M40: Lower a WengertTape (symbolic backward graph) to Cranelift IR.
 //!
 //! Each `PrimalOp` variant is dispatched to the corresponding runtime FFI call.
 //! The result is a map from all VarIds (primal + adjoint) to Cranelift `Value`s.
@@ -6,8 +6,19 @@
 use crate::compiler::Compiler;
 use crate::context::FuncState;
 use crate::wengert::{
-    CompareKind, ConvGradKind, PrimalOp, VarId, WengertList, WengertOp, WengertType,
+    CompareKind, ConvGradKind, PrimalOp, VarId, VarTypeTable, WengertOp, WengertOpRef, WengertTape,
+    WengertType,
 };
+
+#[inline]
+fn get_var_type(var_types: &VarTypeTable, var: VarId) -> Option<WengertType> {
+    var_types.get(var)
+}
+
+#[inline]
+fn set_var_type(var_types: &mut VarTypeTable, var: VarId, ty: WengertType) {
+    var_types.set(var, ty);
+}
 use crate::CodegenError;
 use cranelift_codegen::ir::{condcodes::IntCC, types as cl_types, BlockArg, InstBuilder, Value};
 use cranelift_frontend::FunctionBuilder;
@@ -51,13 +62,13 @@ pub struct LoweredWengert {
 
 /// Build a human-readable "producer chain" for one or more unresolved input
 /// VarIds: walk backward through the ops that were supposed to produce each
-/// missing value (via [`WengertList::find_producer`]) so the diagnostic shows
+/// missing value (via [`WengertTape::find_producer`]) so the diagnostic shows
 /// WHY the value never materialized — a leaf ghost adjoint that never received
 /// a gradient, or a producer that was itself skipped because ITS input was
 /// unresolved (a cascade). Bounded in depth and de-duplicated so it stays a
 /// short, readable trace even on large tapes.
 fn describe_producer_chain(
-    wengert: &WengertList,
+    wengert: &WengertTape,
     missing: &[VarId],
     var_map: &VarMap,
 ) -> String {
@@ -128,7 +139,7 @@ fn mx_sharing_enabled() -> bool {
 /// handle never outlives the range that made it.
 fn plan_mx_sharing(
     compiler: &Compiler,
-    wengert: &WengertList,
+    wengert: &WengertTape,
     range: std::ops::Range<usize>,
     wgrad_plan: &crate::wgrad_fusion::WgradFusionPlan,
     hooks: bool,
@@ -145,7 +156,8 @@ fn plan_mx_sharing(
         e.0 |= side;
         e.1 += 1;
     };
-    for op in &wengert.ops[range] {
+    for idx in range {
+        let op = wengert.op_view(idx);
         if wgrad_plan.suppressed.contains(&op.result) {
             continue;
         }
@@ -165,9 +177,7 @@ fn plan_mx_sharing(
         let Some(&storage) = compiler.storage_out.get(&op.result) else {
             continue;
         };
-        // Exactly the readers `lower_storage_op` lowers MXFP8: a planned
-        // matmul, and a summed input gradient on route 4 (a bf16 sum is route 3).
-        let mx_reader = match &op.op {
+        let mx_reader = match op.op {
             PrimalOp::Matmul => true,
             PrimalOp::Passthrough(name) if name == "matmul_acc" => storage != Storage::Bf16,
             _ => false,
@@ -245,7 +255,7 @@ fn mx_share_done(
     Ok(())
 }
 
-/// Lower a WengertList to Cranelift IR by dispatching each PrimalOp to its runtime FFI call.
+/// Lower a WengertTape to Cranelift IR by dispatching each PrimalOp to its runtime FFI call.
 ///
 /// `primal_vars` maps VarIds from the forward pass to their Cranelift Values (i64 tensor pointers).
 /// Returns a map from all VarIds (including adjoint) to Cranelift Values.
@@ -395,7 +405,7 @@ pub fn compile_wengert_ops(
     compiler: &mut Compiler,
     builder: &mut FunctionBuilder,
     state: &mut FuncState,
-    wengert: &WengertList,
+    wengert: &WengertTape,
     primal_vars: &VarMap,
     on_param_grad: Option<(
         &std::collections::HashSet<VarId>,
@@ -421,7 +431,7 @@ pub fn compile_wengert_ops(
         builder,
         state,
         wengert,
-        0..wengert.ops.len(),
+        0..wengert.len(),
         &mut var_map,
         &mut var_types,
         &mut owned_values,
@@ -467,10 +477,10 @@ pub fn compile_wengert_ops_range(
     compiler: &mut Compiler,
     builder: &mut FunctionBuilder,
     state: &mut FuncState,
-    wengert: &WengertList,
+    wengert: &WengertTape,
     range: std::ops::Range<usize>,
     var_map: &mut VarMap,
-    var_types: &mut HashMap<VarId, WengertType>,
+    var_types: &mut VarTypeTable,
     owned_values: &mut Vec<(VarId, Value, WengertType)>,
     hook_freed_input_vars: &mut std::collections::HashSet<VarId>,
     explicit_freed_vars: &mut std::collections::HashSet<VarId>,
@@ -486,52 +496,28 @@ pub fn compile_wengert_ops_range(
         ) -> Result<(), CodegenError>,
     )>,
 ) -> Result<(), CodegenError> {
-    // FASE hook only: the last op index (over the WHOLE tape) at which each
-    // VarId is read as an input. Lets the hook decide, when it fires on a
-    // parameter gradient, whether that tensor is STILL needed by a later
-    // adjoint op — the shared-intermediate case (a bias whose grad == d_out,
-    // also consumed by the weight-grad matmul). Computed once, O(inputs);
-    // skipped entirely when no hook is present (CSLA/forward/free-list).
     let last_input_use: Option<HashMap<VarId, usize>> = on_param_grad.as_ref().map(|_| {
         let mut m = HashMap::new();
-        for (i, op) in wengert.ops.iter().enumerate() {
-            for &inp in &op.inputs {
-                m.insert(inp, i); // later index overwrites earlier → keeps the max
+        for op in wengert.iter() {
+            for &inp in op.inputs {
+                m.insert(inp, op.idx); // later index overwrites earlier → keeps the max
             }
         }
         m
     });
-    // Item 7 (`--fuse-wgrad-accum`): which weight-gradient chains collapse
-    // into a single accumulating GEMM. Planned once over the whole tape, not
-    // per-slice — `plan` needs global reader counts to prove the elided
-    // intermediates have no other consumer, and a CSLA slice boundary must
-    // not be able to make a chain look dead when it is not.
-    let wgrad_plan = match (&on_param_grad, compiler.compile_options.fusion.wgrad_accum) {
+    let wgrad_active = compiler.wgrad_fusion_active();
+    let wgrad_plan = match (&on_param_grad, wgrad_active) {
         (Some((param_set, _)), true) => crate::wgrad_fusion::plan(wengert, param_set),
         _ => crate::wgrad_fusion::WgradFusionPlan::default(),
     };
-    // The fusion's contiguity proof is a property of TAPE INDICES, but
-    // `compile_wengert_ops_range` exists precisely so a caller can emit FFI
-    // (weight-stream upload/evict) BETWEEN slices. If a hooked caller ever
-    // passed a partial range with a boundary between the suppressed matmul and
-    // the reduce, "nothing runs in between" would stay true on the tape and
-    // become false in the emitted code. Today the only ranged caller passes no
-    // hook, and `--layerwise-accum` is refused at the CLI — but that guard
-    // lives three crates away, so state the assumption where it is relied on.
     debug_assert!(
-        wgrad_plan.is_empty() || (range.start == 0 && range.end == wengert.ops.len()),
+        wgrad_plan.is_empty() || (range.start == 0 && range.end == wengert.len()),
         "wgrad fusion requires a whole-tape lowering; got range {}..{} of {} ops. \
          A slice boundary inside a fused chain would break the contiguity proof.",
         range.start,
         range.end,
-        wengert.ops.len()
+        wengert.len()
     );
-    // A tied embedding's gradient accumulated in place (see
-    // `crate::tied_embed_fusion`): planned only inside the FASE hook
-    // lowering, which publishes device-resident accumulation buffers, and
-    // never when the gradient must be observed (grad-integrity) or lives on
-    // the host (optimizer-state offload). Whole-tape only, like the wgrad
-    // plan: the two contributions are lowered far apart.
     let tied_plan = match &on_param_grad {
         Some((param_set, _))
             if compiler.fase_inplace.is_some()
@@ -539,7 +525,7 @@ pub fn compile_wengert_ops_range(
                 && !compiler.compile_options.diagnostics.grad_integrity
                 && !compiler.compile_options.train.optim_state_offload
                 && range.start == 0
-                && range.end == wengert.ops.len() =>
+                && range.end == wengert.len() =>
         {
             let (dtype_tag, _) = fused_ce_dtype_for_compiler(compiler);
             let gemm_route =
@@ -584,10 +570,10 @@ fn compile_wengert_ops_range_inner(
     compiler: &mut Compiler,
     builder: &mut FunctionBuilder,
     state: &mut FuncState,
-    wengert: &WengertList,
+    wengert: &WengertTape,
     range: std::ops::Range<usize>,
     var_map: &mut VarMap,
-    var_types: &mut HashMap<VarId, WengertType>,
+    var_types: &mut VarTypeTable,
     owned_values: &mut Vec<(VarId, Value, WengertType)>,
     hook_freed_input_vars: &mut std::collections::HashSet<VarId>,
     explicit_freed_vars: &mut std::collections::HashSet<VarId>,
@@ -605,29 +591,13 @@ fn compile_wengert_ops_range_inner(
     last_input_use: Option<HashMap<VarId, usize>>,
     wgrad_plan: crate::wgrad_fusion::WgradFusionPlan,
 ) -> Result<(), CodegenError> {
-    if compiler.compile_options.fusion.wgrad_accum && on_param_grad.is_some() {
-        // Non-vacuity signal for the parity gate: a flag-on-vs-flag-off loss
-        // comparison passes trivially if the fusion never fired. Print the
-        // count so the gate can assert it is non-zero, and so a tape change
-        // that quietly stops matching the pattern is visible as a lost
-        // speedup rather than as nothing at all.
-        //
-        // Gated on the hook being present: without it `wgrad_plan` is empty by
-        // construction, and printing "0 chain(s) fused out of N adjoint ops"
-        // for the forward primal, the CCR free-list and every weight-stream
-        // slice would be both noisy and wrong (those N are PRIMAL ops).
+    if compiler.wgrad_fusion_active() && on_param_grad.is_some() {
         nsl_log::nsl_log!(INFO, "wgrad-fusion", 
             "[wgrad-fusion] {} chain(s) fused out of {} adjoint ops",
             wgrad_plan.by_reduce_result.len(),
-            wengert.ops.len()
+            wengert.len()
         );
     }
-    // P5 item 19 (`--cuda-graphs`): bracket this contiguous lowering as one
-    // capture region. Each static invocation claims a fresh id, so a
-    // region's identity is its code location — the same emitted code runs
-    // every step, letting the runtime accumulate digest history per region.
-    // Weight-stream transfers and optimizer updates are emitted by the
-    // CALLERS around this function, so they land outside the region.
     let graph_region_id = if compiler.compile_options.train.cuda_graphs {
         let id = compiler.next_cuda_graph_region_id;
         compiler.next_cuda_graph_region_id += 1;
@@ -637,31 +607,15 @@ fn compile_wengert_ops_range_inner(
     } else {
         None
     };
-    let range_start = range.start;
-    // The fused SwiGLU's adjoints (and the backward's own `swiglu` of the
-    // same operands), lowered as ONE launch where they are in this range
-    // (see `swiglu_backward_groups`). `swiglu_stash` carries the up adjoint's
-    // (and the forward value's) Value from the launch at the gate op to the
-    // op that defines it.
     let swiglu_groups = swiglu_backward_groups(compiler, wengert, range.clone());
     let mut swiglu_stash: HashMap<VarId, Value> = HashMap::new();
-    // Round 3: an RMSNorm's input gradient and its gain gradient, lowered as one
-    // pass at the dx op (`norm_backward_groups`); the gain gradient waits in
-    // `norm_bwd_stash` until its op.
     let norm_bwd_groups = norm_backward_groups(compiler, wengert, range.clone());
     let mut norm_bwd_stash: HashMap<VarId, Value> = HashMap::new();
-    // Round-2 item 6: a residual `Add` and the `RMSNorm` of its sum, lowered as one
-    // launch at the Add (`add_rmsnorm_groups`). The norm's output waits in
-    // `compiler.add_norm_stash` until its op. A caller that splits one list into
-    // ranges with code between them plans the groups over the whole list
-    // (`compiler.add_norm_groups`); otherwise this range plans its own.
     let add_norm_local = compiler.add_norm_groups.is_none();
     let add_norm_groups: HashMap<VarId, WengertOp> = match &compiler.add_norm_groups {
         Some(g) => g.clone(),
         None => add_rmsnorm_groups(wengert, range.clone()),
     };
-    // MXFP8 GEMMs: a value several of this range's GEMMs read is quantized
-    // once (`plan_mx_sharing`).
     debug_assert!(
         compiler.mx_share.is_empty(),
         "a lowering range began inside another"
@@ -673,8 +627,8 @@ fn compile_wengert_ops_range_inner(
         &wgrad_plan,
         on_param_grad.is_some(),
     );
-    for (rel_i, op) in wengert.ops[range].iter().enumerate() {
-        let abs_i = range_start + rel_i;
+    for abs_i in range {
+        let op = wengert.op_view(abs_i);
         // Item 7: the transpose and batched matmul of a fused weight-gradient
         // chain emit NOTHING and their results stay UNMAPPED.
         //
@@ -878,7 +832,7 @@ fn compile_wengert_ops_range_inner(
             // present end-of-backward lifetime; they hold no device memory.
             let is_tensor_ptr = builder.func.dfg.value_type(victim_val) == cl_types::I64
                 && matches!(
-                    var_types.get(&victim_vid),
+                    get_var_type(var_types, victim_vid),
                     Some(WengertType::Tensor) | None
                 );
             if is_tensor_ptr {
@@ -887,7 +841,46 @@ fn compile_wengert_ops_range_inner(
             }
             let placeholder = builder.ins().iconst(cl_types::I64, 0);
             var_map.insert(op.result, placeholder);
-            var_types.insert(op.result, WengertType::Integer);
+            set_var_type(var_types, op.result, WengertType::Integer);
+            continue;
+        }
+        // Direct untied `embedding_backward` into `m_partial`: avoids
+        // allocating, memsetting, and `scalar_mul_add_inplace` copying the
+        // `[vocab, embed_dim]` gradient buffer (~98 MB + ~0.47 ms/step).
+        if matches!(&op.op, PrimalOp::Passthrough(name) if name == "embedding_backward")
+            && !compiler.arena_placements.contains_key(&op.result)
+            && let Some(ref mut hook) = on_param_grad
+            && hook.0.contains(&op.result)
+            && !last_input_use
+                .as_ref()
+                .and_then(|m| m.get(&op.result))
+                .is_some_and(|&last| last > abs_i)
+            && compiler
+                .fase_inplace
+                .as_ref()
+                .is_some_and(|ctx| ctx.idx_of.contains_key(&op.result))
+        {
+            let inputs: Vec<Value> = op.inputs.iter().map(|vid| var_map[vid]).collect();
+            let (m_partial, scale) = fase_inplace_target(compiler, builder, op.result)?;
+            let scale_v = builder.ins().f64const(scale);
+            call(
+                compiler,
+                builder,
+                "nsl_embedding_backward_accum",
+                &[m_partial, inputs[0], inputs[1], scale_v],
+            )?;
+            let placeholder = builder.ins().iconst(cl_types::I64, 0);
+            var_map.insert(op.result, placeholder);
+            let (_, cb) = hook;
+            cb(
+                compiler,
+                op.result,
+                ParamGradSource::AccumulatedInPlace,
+                false,
+                builder,
+            )?;
+            hook_freed_param_vars.insert(op.result);
+            set_var_type(var_types, op.result, WengertType::Integer);
             continue;
         }
         // Stage-2B: give this op's result its planned address.
@@ -992,7 +985,7 @@ fn compile_wengert_ops_range_inner(
                 builder,
             )?;
             hook_freed_param_vars.insert(op.result);
-            var_types.insert(op.result, WengertType::Integer);
+            set_var_type(var_types, op.result, WengertType::Integer);
             continue;
         }
         // FASE hook: consume parameter gradients immediately during lowering.
@@ -1069,11 +1062,11 @@ fn compile_wengert_ops_range_inner(
                 }
             }
         }
-        let result_type = crate::wengert::result_type(op, var_types);
-        if should_cleanup_result(&op.op, result_type) {
+        let result_type = crate::wengert::result_type(op.op, op.result, op.inputs, var_types);
+        if should_cleanup_result(op.op, result_type) {
             owned_values.push((op.result, result_val, result_type));
         }
-        var_types.insert(op.result, result_type);
+        set_var_type(var_types, op.result, result_type);
     }
     if !norm_bwd_stash.is_empty() {
         // Both ops of every group are in this range, and a dgamma op reads only what
@@ -1138,33 +1131,33 @@ fn compile_wengert_ops_range_inner(
 /// entries are compiler-side extras, not tape results — callers exclude
 /// them when comparing.
 pub fn infer_primal_owned(
-    wengert: &WengertList,
+    wengert: &WengertTape,
     seed_resolved: &std::collections::HashSet<VarId>,
 ) -> HashMap<VarId, WengertType> {
     let mut resolved = seed_resolved.clone();
     let mut var_types = wengert.var_types.clone();
     let mut owned: HashMap<VarId, WengertType> = HashMap::new();
-    for op in &wengert.ops {
+    for op in wengert.iter() {
         if !op.inputs.iter().all(|vid| resolved.contains(vid)) {
             continue;
         }
         if matches!(op.op, PrimalOp::FreeTensor) {
             resolved.insert(op.result);
-            var_types.insert(op.result, WengertType::Integer);
+            set_var_type(&mut var_types, op.result, WengertType::Integer);
             continue;
         }
-        let result_type = crate::wengert::result_type(op, &var_types);
+        let result_type = crate::wengert::result_type(op.op, op.result, op.inputs, &var_types);
         resolved.insert(op.result);
-        if should_cleanup_result(&op.op, result_type) {
+        if should_cleanup_result(op.op, result_type) {
             owned.insert(op.result, result_type);
         }
-        var_types.insert(op.result, result_type);
+        set_var_type(&mut var_types, op.result, result_type);
     }
     owned
 }
 
 /// Resolve all input VarIds for a WengertOp to their Cranelift Values.
-fn resolve_inputs(op: &WengertOp, var_map: &VarMap) -> Result<Vec<Value>, CodegenError> {
+fn resolve_inputs(op: WengertOpRef<'_>, var_map: &VarMap) -> Result<Vec<Value>, CodegenError> {
     op.inputs
         .iter()
         .map(|vid| {
@@ -1447,15 +1440,15 @@ fn scalar_operand_f64(
 fn number_input(
     compiler: &mut Compiler,
     builder: &mut FunctionBuilder,
-    op: &WengertOp,
+    op: WengertOpRef<'_>,
     inputs: &[Value],
-    var_types: &HashMap<VarId, WengertType>,
+    var_types: &VarTypeTable,
     i: usize,
 ) -> Result<Value, CodegenError> {
-    let Some((&val, var)) = inputs.get(i).zip(op.inputs.get(i)) else {
+    let Some((&val, &var)) = inputs.get(i).zip(op.inputs.get(i)) else {
         return Err(CodegenError::new(format!("internal: {:?} has no input {i}", op.op)));
     };
-    let ty = var_types.get(var).copied().unwrap_or(WengertType::Tensor);
+    let ty = get_var_type(var_types, var).unwrap_or(WengertType::Tensor);
     scalar_operand_f64(compiler, builder, val, ty)
 }
 
@@ -1463,12 +1456,12 @@ fn number_input(
 fn whole_number_input(
     compiler: &mut Compiler,
     builder: &mut FunctionBuilder,
-    op: &WengertOp,
+    op: WengertOpRef<'_>,
     inputs: &[Value],
-    var_types: &HashMap<VarId, WengertType>,
+    var_types: &VarTypeTable,
     i: usize,
 ) -> Result<Value, CodegenError> {
-    if op.inputs.get(i).and_then(|v| var_types.get(v)) == Some(&WengertType::Integer) {
+    if op.inputs.get(i).and_then(|&v| get_var_type(var_types, v)) == Some(WengertType::Integer) {
         return Ok(inputs[i]);
     }
     let number = number_input(compiler, builder, op, inputs, var_types, i)?;
@@ -1510,7 +1503,7 @@ fn whole_number_input(
 fn emit_fused_forward_under_claim(
     compiler: &mut Compiler,
     builder: &mut FunctionBuilder,
-    op: &WengertOp,
+    op: WengertOpRef<'_>,
     inputs: &[Value],
     var_map: &VarMap,
     layer: &str,
@@ -2078,16 +2071,15 @@ fn passthrough_norm_eps(
 /// op by op. `NSL_FUSE_NORM_DGAMMA=0` (compile time): none.
 fn norm_backward_groups(
     compiler: &Compiler,
-    wengert: &WengertList,
+    wengert: &WengertTape,
     range: std::ops::Range<usize>,
 ) -> HashMap<VarId, VarId> {
     let mut pairs = HashMap::new();
     if std::env::var("NSL_FUSE_NORM_DGAMMA").ok().as_deref() == Some("0") {
         return pairs;
     }
-    // (eps suffix, dy, x, gamma, run-time eps) of a dx op; `None` for anything else.
-    fn dx_key(op: &WengertOp) -> Option<(&str, VarId, VarId, VarId, Option<VarId>)> {
-        let PrimalOp::Passthrough(name) = &op.op else {
+    fn dx_key<'a>(op: WengertOpRef<'a>) -> Option<(&'a str, VarId, VarId, VarId, Option<VarId>)> {
+        let PrimalOp::Passthrough(name) = op.op else {
             return None;
         };
         let (sfx, fixed) = if let Some(s) = name.strip_prefix("rmsnorm_dx_backward_add:") {
@@ -2111,9 +2103,9 @@ fn norm_backward_groups(
     let free = |v: VarId| {
         !compiler.storage_out.contains_key(&v) && !compiler.arena_placements.contains_key(&v)
     };
-    let ops = &wengert.ops[range];
     let mut taken: std::collections::HashSet<VarId> = std::collections::HashSet::new();
-    for (i, dx) in ops.iter().enumerate() {
+    for i in range.clone() {
+        let dx = wengert.op_view(i);
         let Some((sfx, dy, x, gamma, eps)) = dx_key(dx) else {
             continue;
         };
@@ -2123,12 +2115,15 @@ fn norm_backward_groups(
         let want = format!("rmsnorm_dgamma_backward:{sfx}");
         let mut inputs = vec![dy, x, gamma];
         inputs.extend(eps);
-        let Some(dg) = ops[i + 1..].iter().find(|g| {
-            matches!(&g.op, PrimalOp::Passthrough(n) if *n == want)
-                && g.inputs == inputs
-                && !taken.contains(&g.result)
-                && free(g.result)
-        }) else {
+        let Some(dg) = ((i + 1)..range.end)
+            .map(|j| wengert.op_view(j))
+            .find(|g| {
+                matches!(g.op, PrimalOp::Passthrough(n) if *n == want)
+                    && g.inputs == inputs.as_slice()
+                    && !taken.contains(&g.result)
+                    && free(g.result)
+            })
+        else {
             continue;
         };
         taken.insert(dg.result);
@@ -2142,11 +2137,11 @@ fn norm_backward_groups(
 fn lower_norm_backward_group(
     compiler: &mut Compiler,
     builder: &mut FunctionBuilder,
-    op: &WengertOp,
+    op: WengertOpRef<'_>,
     var_map: &VarMap,
 ) -> Result<(Value, Value), CodegenError> {
     let inputs = resolve_inputs(op, var_map)?;
-    let PrimalOp::Passthrough(name) = &op.op else {
+    let PrimalOp::Passthrough(name) = op.op else {
         return Err(CodegenError::new(
             "internal: an RMSNorm backward group without its dx op",
         ));
@@ -2176,45 +2171,37 @@ fn lower_norm_backward_group(
     Ok((dx, dg))
 }
 
-/// The fused SwiGLU's adjoint groups of `wengert.ops[range]` that lower as
-/// one launch: `swiglu_gate_backward(grad, up, gate)`, a LATER
-/// `swiglu_up_backward(grad, gate)` reading the same `grad` and `gate`, and,
-/// when there is one later still, a `swiglu(gate, up)` of the same operands
-/// (the forward value the backward recomputes for the down projection's
-/// weight gradient, `source_ad::fuse_swiglu_recompute_into_backward`). All
-/// with the same planned storage (bf16 plan) or all unplanned, and none
-/// pinned by the transient arena (a pin is single-allocation; the grouped
-/// launch makes several). Maps the gate op's result to the up op's and the
-/// recompute's. A group split across two ranges (a CSLA replay boundary)
-/// lowers op by op. `NSL_FUSE_SWIGLU=fwd` disables the grouping.
 fn swiglu_backward_groups(
     compiler: &Compiler,
-    wengert: &WengertList,
+    wengert: &WengertTape,
     range: std::ops::Range<usize>,
 ) -> HashMap<VarId, (VarId, Option<VarId>)> {
     let mut pairs = HashMap::new();
     if crate::source_ad::swiglu_fusion_mode() != crate::source_ad::SwigluFusion::Full {
         return pairs;
     }
-    let is = |op: &WengertOp, name: &str, n: usize| {
-        matches!(&op.op, PrimalOp::Passthrough(p) if p == name) && op.inputs.len() == n
+    let is = |op: WengertOpRef<'_>, name: &str, n: usize| {
+        matches!(op.op, PrimalOp::Passthrough(p) if p == name) && op.inputs.len() == n
     };
-    let ops = &wengert.ops[range];
     let mut taken: std::collections::HashSet<VarId> = std::collections::HashSet::new();
-    for (i, g) in ops.iter().enumerate() {
+    for i in range.clone() {
+        let g = wengert.op_view(i);
         if !is(g, "swiglu_gate_backward", 3) {
             continue;
         }
         let (grad, gate) = (g.inputs[0], g.inputs[2]);
-        let Some(u) = ops[i + 1..].iter().find(|u| {
-            is(u, "swiglu_up_backward", 2)
-                && u.inputs[0] == grad
-                && u.inputs[1] == gate
-                && !taken.contains(&u.result)
-        }) else {
+        let Some(u) = ((i + 1)..range.end)
+            .map(|j| wengert.op_view(j))
+            .find(|u| {
+                is(*u, "swiglu_up_backward", 2)
+                    && u.inputs[0] == grad
+                    && u.inputs[1] == gate
+                    && !taken.contains(&u.result)
+            })
+        else {
             continue;
         };
-        let alike = |o: &WengertOp| {
+        let alike = |o: WengertOpRef<'_>| {
             compiler.storage_out.get(&o.result) == compiler.storage_out.get(&g.result)
                 && !compiler.arena_placements.contains_key(&o.result)
         };
@@ -2222,9 +2209,9 @@ fn swiglu_backward_groups(
             continue;
         }
         let up = g.inputs[1];
-        let h = ops[i + 1..]
-            .iter()
-            .find(|h| is(h, "swiglu", 2) && h.inputs == [gate, up] && !taken.contains(&h.result) && alike(h))
+        let h = ((i + 1)..range.end)
+            .map(|j| wengert.op_view(j))
+            .find(|h| is(*h, "swiglu", 2) && h.inputs == [gate, up] && !taken.contains(&h.result) && alike(*h))
             .map(|h| h.result);
         taken.insert(u.result);
         if let Some(h) = h {
@@ -2235,17 +2222,8 @@ fn swiglu_backward_groups(
     pairs
 }
 
-/// Round-2 item 6: the residual adds of `wengert.ops[scope]` whose sum is normalized by
-/// a later `RMSNorm` in the same scope (operand 0), keyed by the Add's result, with that
-/// norm op. `NSL_FUSE_ADD_RMSNORM=0` (compile time): none.
-///
-/// The launch runs at the Add, so the norm's other operands must exist there: its gain
-/// and a run-time eps are taken only when no op of the list produces them (parameters
-/// and scalar fields, pre-seeded in the var map; a computed gain is left to the norm's
-/// own position). The rest of the conditions are checked where the Add is lowered
-/// (`add_rmsnorm_can_group`), against the lowering's state.
 pub(crate) fn add_rmsnorm_groups(
-    wengert: &WengertList,
+    wengert: &WengertTape,
     scope: std::ops::Range<usize>,
 ) -> HashMap<VarId, WengertOp> {
     let mut groups = HashMap::new();
@@ -2253,21 +2231,22 @@ pub(crate) fn add_rmsnorm_groups(
         return groups;
     }
     let produced: std::collections::HashSet<VarId> = wengert
-        .ops
         .iter()
         .filter(|o| !matches!(o.op, PrimalOp::Param(_) | PrimalOp::Input(_)))
         .map(|o| o.result)
         .collect();
-    let ops = &wengert.ops[scope];
-    for (i, add) in ops.iter().enumerate() {
+    for i in scope.clone() {
+        let add = wengert.op_view(i);
         if !matches!(add.op, PrimalOp::Add) || add.inputs.len() != 2 {
             continue;
         }
-        let Some(norm) = ops[i + 1..].iter().find(|n| {
-            matches!(n.op, PrimalOp::RMSNorm { .. }) && n.inputs.first() == Some(&add.result)
+        let Some(norm_idx) = ((i + 1)..scope.end).find(|&j| {
+            matches!(wengert.ops[j], PrimalOp::RMSNorm { .. })
+                && wengert.inputs(j).first() == Some(&add.result)
         }) else {
             continue;
         };
+        let norm = wengert.op_view(norm_idx);
         let PrimalOp::RMSNorm { eps } = norm.op else {
             unreachable!()
         };
@@ -2278,28 +2257,24 @@ pub(crate) fn add_rmsnorm_groups(
             continue;
         }
         if let crate::wengert::NormEps::Var(v) = eps
-            && produced.contains(&v)
+            && produced.contains(v)
         {
             continue;
         }
-        groups.insert(add.result, norm.clone());
+        groups.insert(add.result, wengert.to_wengert_op(norm_idx));
     }
     groups
 }
 
-/// Whether the Add `op` lowers with its grouped `norm` here: both operands tensors
-/// (the plain Add would otherwise do integer or scalar arithmetic), the norm's gain
-/// and eps already lowered, and no arena placement on either result (a pin places one
-/// allocation; the launch makes two).
 fn add_rmsnorm_can_group(
     compiler: &Compiler,
-    op: &WengertOp,
+    op: WengertOpRef<'_>,
     norm: &WengertOp,
     var_map: &VarMap,
-    var_types: &HashMap<VarId, WengertType>,
+    var_types: &VarTypeTable,
 ) -> bool {
     let tensor =
-        |v: &VarId| var_types.get(v).copied().unwrap_or(WengertType::Tensor) == WengertType::Tensor;
+        |&v: &VarId| get_var_type(var_types, v).unwrap_or(WengertType::Tensor) == WengertType::Tensor;
     let PrimalOp::RMSNorm { eps } = norm.op else {
         return false;
     };
@@ -2315,18 +2290,14 @@ fn add_rmsnorm_can_group(
         && !compiler.arena_placements.contains_key(&norm.result)
 }
 
-/// The route the unfused lowering takes for `v`'s op (`nsl_tensor_add_rmsnorm`'s
-/// `*_route`): 0 = the plain entry point, else the storage plan's output dtype tag.
 fn storage_route(compiler: &Compiler, v: VarId) -> i64 {
     compiler.storage_out.get(&v).map_or(0, |st| st.tag())
 }
 
-/// Lower a grouped residual add `op` and its `norm` as one `nsl_tensor_add_rmsnorm`
-/// launch: `(h, n)`, each stored as the unfused op would have stored it.
 fn lower_add_rmsnorm(
     compiler: &mut Compiler,
     builder: &mut FunctionBuilder,
-    op: &WengertOp,
+    op: WengertOpRef<'_>,
     norm: &WengertOp,
     var_map: &VarMap,
 ) -> Result<(Value, Value), CodegenError> {
@@ -2365,7 +2336,7 @@ fn lower_add_rmsnorm(
 fn lower_swiglu_backward_group(
     compiler: &mut Compiler,
     builder: &mut FunctionBuilder,
-    op: &WengertOp,
+    op: WengertOpRef<'_>,
     recompute: bool,
     var_map: &VarMap,
 ) -> Result<(Value, Value, Option<Value>), CodegenError> {
@@ -2398,7 +2369,7 @@ fn lower_swiglu_backward_group(
 fn lower_storage_op(
     compiler: &mut Compiler,
     builder: &mut FunctionBuilder,
-    op: &WengertOp,
+    op: WengertOpRef<'_>,
     var_map: &VarMap,
     storage: crate::stmt_train::storage_plan::Storage,
 ) -> Result<Value, CodegenError> {
@@ -2595,20 +2566,16 @@ fn lower_storage_op(
 fn lower_single_op(
     compiler: &mut Compiler,
     builder: &mut FunctionBuilder,
-    op: &WengertOp,
+    op: WengertOpRef<'_>,
     var_map: &VarMap,
-    var_types: &HashMap<VarId, WengertType>,
+    var_types: &VarTypeTable,
 ) -> Result<Value, CodegenError> {
     // Marker ops (leaf nodes) — should be in primal_vars
-    match &op.op {
+    match op.op {
         PrimalOp::Input(name) => {
             if let Some(&val) = var_map.get(&op.result) {
                 return Ok(val);
             }
-            // Unresolved Input leaf — this is a real error. Data accesses like
-            // batch.input_ids should be dict_get ops (with the batch as input),
-            // not disconnected Input leaves. Fail with a diagnostic instead of
-            // silently producing a null pointer that crashes at runtime.
             return Err(CodegenError::new(format!(
                 "[source-ad] unresolved Input VarId {} ('{}') — no Cranelift Value in primal_vars. \
                  If this is a struct field access (e.g., batch.field), it should be a dict_get op, \
@@ -2620,18 +2587,13 @@ fn lower_single_op(
             if let Some(&val) = var_map.get(&op.result) {
                 return Ok(val);
             }
-            // A Scalar param is read by value (a norm's run-time eps): a null
-            // placeholder would be a wrong number, not an unused pointer.
-            if var_types.get(&op.result) == Some(&WengertType::Scalar) {
+            if get_var_type(var_types, op.result) == Some(WengertType::Scalar) {
                 return Err(CodegenError::new(format!(
                     "[source-ad] the scalar field '{name}' (VarId {}) could not be loaded \
                      at run time; source AD cannot honour it",
                     op.result
                 )));
             }
-            // Unresolved Param — may be a scalar config field (eps, _d_model)
-            // used only in non-differentiable contexts. Safe to use null for
-            // Passthrough ops that don't need the actual tensor value.
             nsl_log::nsl_log!(WARN, "source-ad", 
                 "[source-ad] note: unresolved Param VarId {} ('{}'), using null placeholder",
                 op.result, name
@@ -2639,28 +2601,18 @@ fn lower_single_op(
             return Ok(builder.ins().iconst(cl_types::I64, 0));
         }
         PrimalOp::Constant(constant_val) => {
-            // If this VarId is already present in var_map (i.e., the caller pre-seeded
-            // it with a real upstream gradient value — e.g., `dy_handle` from the L2
-            // backward wrapper seeded via `loss_seed_var_id`, spec §4.2), use that
-            // value as-is and skip materialising the hardcoded constant.
             if let Some(&val) = var_map.get(&op.result) {
                 return Ok(val);
             }
-            let ty = var_types
-                .get(&op.result)
-                .copied()
-                .unwrap_or(WengertType::Tensor);
+            let ty = get_var_type(var_types, op.result).unwrap_or(WengertType::Tensor);
             match ty {
                 WengertType::Scalar => {
-                    // Raw f64 constant — used as scalar value (e.g., index 0.0 for subscript)
                     return Ok(builder.ins().f64const(*constant_val));
                 }
                 WengertType::Integer => {
-                    // Raw i64 constant — used as integer (e.g., dimension size)
                     return Ok(builder.ins().iconst(cl_types::I64, *constant_val as i64));
                 }
                 WengertType::Tensor | WengertType::List => {
-                    // Scalar tensor for use in tensor ops (default)
                     let v = builder.ins().f64const(*constant_val);
                     let dt = builder.ins().iconst(cl_types::I64, 1); // f32 default
                     return call(compiler, builder, "nsl_tensor_scalar", &[v, dt]);
@@ -2672,19 +2624,15 @@ fn lower_single_op(
 
     let inputs = resolve_inputs(op, var_map)?;
 
-    match &op.op {
+    match op.op {
         // Already handled above
         PrimalOp::Input(_) | PrimalOp::Param(_) | PrimalOp::Constant(_) => unreachable!(),
 
-        // Handled in the compile_wengert_ops main loop (the freed VarId
-        // must be recorded on the lowering result); reaching here means a
-        // FreeTensor leaked into a context that doesn't support it.
         PrimalOp::FreeTensor => unreachable!(
             "PrimalOp::FreeTensor must be intercepted by compile_wengert_ops"
         ),
 
         // === Elementwise unary (11 ops) ===
-        // Promote scalar/integer inputs to tensor before calling tensor ops.
         PrimalOp::Relu
         | PrimalOp::Sigmoid
         | PrimalOp::Tanh
@@ -2695,12 +2643,9 @@ fn lower_single_op(
         | PrimalOp::Sqrt
         | PrimalOp::Abs
         | PrimalOp::Neg => {
-            let a_ty = var_types
-                .get(&op.inputs[0])
-                .copied()
-                .unwrap_or(WengertType::Tensor);
+            let a_ty = get_var_type(var_types, op.inputs[0]).unwrap_or(WengertType::Tensor);
             let (a, free_a) = promote_to_tensor(compiler, builder, inputs[0], a_ty, None)?;
-            let rt_name = match &op.op {
+            let rt_name = match op.op {
                 PrimalOp::Relu => "nsl_tensor_relu",
                 PrimalOp::Sigmoid => "nsl_tensor_sigmoid",
                 PrimalOp::Tanh => "nsl_tensor_tanh_act",
@@ -2729,17 +2674,9 @@ fn lower_single_op(
         }
 
         // === Elementwise binary (4 ops) ===
-        // Check if both inputs are Integer-typed (e.g., shape[0] * shape[1]).
-        // If so, use Cranelift integer arithmetic instead of tensor ops.
         PrimalOp::Add => {
-            let a_ty = var_types
-                .get(&op.inputs[0])
-                .copied()
-                .unwrap_or(WengertType::Tensor);
-            let b_ty = var_types
-                .get(&op.inputs[1])
-                .copied()
-                .unwrap_or(WengertType::Tensor);
+            let a_ty = get_var_type(var_types, op.inputs[0]).unwrap_or(WengertType::Tensor);
+            let b_ty = get_var_type(var_types, op.inputs[1]).unwrap_or(WengertType::Tensor);
             if a_ty == WengertType::Integer && b_ty == WengertType::Integer {
                 Ok(builder.ins().iadd(inputs[0], inputs[1]))
             } else {
@@ -2757,7 +2694,6 @@ fn lower_single_op(
                     b_ty,
                     tensor_partner(inputs[0], a_ty),
                 )?;
-                // ELTLS (FBIP-3): nsl_tensor_add takes a flags byte (flags=0 here).
                 let flags_zero = builder.ins().iconst(cl_types::I8, 0);
                 let result = call(compiler, builder, "nsl_tensor_add", &[a, b, flags_zero])?;
                 free_tensor_if_owned(compiler, builder, a, free_a)?;
@@ -2766,14 +2702,8 @@ fn lower_single_op(
             }
         }
         PrimalOp::Sub => {
-            let a_ty = var_types
-                .get(&op.inputs[0])
-                .copied()
-                .unwrap_or(WengertType::Tensor);
-            let b_ty = var_types
-                .get(&op.inputs[1])
-                .copied()
-                .unwrap_or(WengertType::Tensor);
+            let a_ty = get_var_type(var_types, op.inputs[0]).unwrap_or(WengertType::Tensor);
+            let b_ty = get_var_type(var_types, op.inputs[1]).unwrap_or(WengertType::Tensor);
             if a_ty == WengertType::Integer && b_ty == WengertType::Integer {
                 Ok(builder.ins().isub(inputs[0], inputs[1]))
             } else {
@@ -2791,7 +2721,6 @@ fn lower_single_op(
                     b_ty,
                     tensor_partner(inputs[0], a_ty),
                 )?;
-                // ELTLS (FBIP-3): nsl_tensor_sub takes a flags byte.
                 let flags_zero = builder.ins().iconst(cl_types::I8, 0);
                 let result = call(compiler, builder, "nsl_tensor_sub", &[a, b, flags_zero])?;
                 free_tensor_if_owned(compiler, builder, a, free_a)?;
@@ -2800,14 +2729,8 @@ fn lower_single_op(
             }
         }
         PrimalOp::Mul => {
-            let a_ty = var_types
-                .get(&op.inputs[0])
-                .copied()
-                .unwrap_or(WengertType::Tensor);
-            let b_ty = var_types
-                .get(&op.inputs[1])
-                .copied()
-                .unwrap_or(WengertType::Tensor);
+            let a_ty = get_var_type(var_types, op.inputs[0]).unwrap_or(WengertType::Tensor);
+            let b_ty = get_var_type(var_types, op.inputs[1]).unwrap_or(WengertType::Tensor);
             if a_ty == WengertType::Integer && b_ty == WengertType::Integer {
                 Ok(builder.ins().imul(inputs[0], inputs[1]))
             } else {
@@ -2825,7 +2748,6 @@ fn lower_single_op(
                     b_ty,
                     tensor_partner(inputs[0], a_ty),
                 )?;
-                // ELTLS (FBIP-3): nsl_tensor_mul takes a flags byte.
                 let flags_zero = builder.ins().iconst(cl_types::I8, 0);
                 let result = call(compiler, builder, "nsl_tensor_mul", &[a, b, flags_zero])?;
                 free_tensor_if_owned(compiler, builder, a, free_a)?;
@@ -2834,14 +2756,8 @@ fn lower_single_op(
             }
         }
         PrimalOp::Div => {
-            let a_ty = var_types
-                .get(&op.inputs[0])
-                .copied()
-                .unwrap_or(WengertType::Tensor);
-            let b_ty = var_types
-                .get(&op.inputs[1])
-                .copied()
-                .unwrap_or(WengertType::Tensor);
+            let a_ty = get_var_type(var_types, op.inputs[0]).unwrap_or(WengertType::Tensor);
+            let b_ty = get_var_type(var_types, op.inputs[1]).unwrap_or(WengertType::Tensor);
             if a_ty == WengertType::Integer && b_ty == WengertType::Integer {
                 let a = builder.ins().fcvt_from_sint(cl_types::F64, inputs[0]);
                 let b = builder.ins().fcvt_from_sint(cl_types::F64, inputs[1]);
@@ -3024,7 +2940,7 @@ fn lower_single_op(
             let first_is_list = op
                 .inputs
                 .first()
-                .and_then(|vid| var_types.get(vid).copied())
+                .and_then(|&vid| get_var_type(var_types, vid))
                 .map(|t| t == WengertType::List)
                 .unwrap_or(false);
             let list = if first_is_list {
@@ -3660,7 +3576,7 @@ fn lower_single_op(
             let scale_ty = op
                 .inputs
                 .get(3)
-                .and_then(|vid| var_types.get(vid).copied())
+                .and_then(|&vid| get_var_type(var_types, vid))
                 .unwrap_or(WengertType::Tensor);
             // Scale item hoisted ahead of the fused dispatch: both the fused
             // FFI (as f32 bits) and the decomposed chain (as f64) consume it.
@@ -3822,7 +3738,7 @@ fn lower_single_op(
             let scale_ty = op
                 .inputs
                 .get(3)
-                .and_then(|vid| var_types.get(vid).copied())
+                .and_then(|&vid| get_var_type(var_types, vid))
                 .unwrap_or(WengertType::Tensor);
             let scale_item = scalar_operand_f64(compiler, builder, inputs[3], scale_ty)?;
 
@@ -4772,12 +4688,12 @@ fn lower_single_op(
         // A number among the operands (`if n > 1:` on a shape) is made a
         // tensor, as for arithmetic.
         PrimalOp::Select => {
-            let partner = inputs.iter().zip(&op.inputs).find_map(|(&v, var)| {
-                tensor_partner(v, var_types.get(var).copied().unwrap_or(WengertType::Tensor))
+            let partner = inputs.iter().zip(op.inputs).find_map(|(&v, &var)| {
+                tensor_partner(v, get_var_type(var_types, var).unwrap_or(WengertType::Tensor))
             });
             let mut args = Vec::with_capacity(3);
-            for (&v, var) in inputs.iter().zip(&op.inputs) {
-                let ty = var_types.get(var).copied().unwrap_or(WengertType::Tensor);
+            for (&v, &var) in inputs.iter().zip(op.inputs) {
+                let ty = get_var_type(var_types, var).unwrap_or(WengertType::Tensor);
                 args.push(promote_to_tensor(compiler, builder, v, ty, partner)?);
             }
             let result = call(compiler, builder, "nsl_tensor_where", &[args[0].0, args[1].0, args[2].0])?;
@@ -4799,7 +4715,7 @@ fn lower_single_op(
                     CompareKind::NotLtEq => 6,
                 },
             );
-            let ty = |i: usize| var_types.get(&op.inputs[i]).copied().unwrap_or(WengertType::Tensor);
+            let ty = |i: usize| get_var_type(var_types, op.inputs[i]).unwrap_or(WengertType::Tensor);
             let (a, free_a) =
                 promote_to_tensor(compiler, builder, inputs[0], ty(0), tensor_partner(inputs[1], ty(1)))?;
             let (b, free_b) =
@@ -4917,7 +4833,14 @@ fn lower_single_op(
                     "nsl_tensor_expand",
                     &[inputs[0], inputs[1]],
                 ),
-                "squeeze" => call(compiler, builder, "nsl_tensor_squeeze", &[inputs[0]]),
+                "squeeze" => {
+                    let dim = if inputs.len() > 1 {
+                        inputs[1]
+                    } else {
+                        builder.ins().iconst(cl_types::I64, i64::MIN)
+                    };
+                    call(compiler, builder, "nsl_tensor_squeeze", &[inputs[0], dim])
+                }
                 "unsqueeze" => {
                     let dim = if inputs.len() > 1 {
                         inputs[1]
@@ -5332,12 +5255,8 @@ fn lower_single_op(
                     call(compiler, builder, "nsl_list_get", &[inputs[0], idx])
                 }
                 "list" => {
-                    // Build a list from input elements.
-                    // Determine list kind from element types:
-                    //   - If ANY element is a Tensor, treat as tensor list (push raw pointers)
-                    //   - Otherwise, treat as dimension list (scalarize to i64)
-                    let has_tensor = op.inputs.iter().any(|vid| {
-                        var_types.get(vid).copied().unwrap_or(WengertType::Integer)
+                    let has_tensor = op.inputs.iter().any(|&vid| {
+                        get_var_type(var_types, vid).unwrap_or(WengertType::Integer)
                             == WengertType::Tensor
                     });
                     let list = call(compiler, builder, "nsl_list_new", &[])?;
@@ -5345,7 +5264,7 @@ fn lower_single_op(
                         let val_ty = op
                             .inputs
                             .get(i)
-                            .and_then(|vid| var_types.get(vid).copied())
+                            .and_then(|&vid| get_var_type(var_types, vid))
                             .unwrap_or(WengertType::Integer);
                         let val = if has_tensor {
                             // Tensor list: push raw i64 pointers (no scalarization)
@@ -5804,8 +5723,10 @@ enum FusedCePinSite {
     /// `@fused_lm_ce` (x, W) against `hidden_size`.
     Lm = 0,
     /// `@fused_kl_ce` student pair (x_s, W_s) against `hidden_size`.
+    #[cfg(feature = "experimental-cpkd")]
     KlStudent = 1,
     /// `@fused_kl_ce` teacher pair (x_t, W_t) against `teacher_hidden`.
+    #[cfg(feature = "experimental-cpkd")]
     KlTeacher = 2,
 }
 
@@ -6856,6 +6777,7 @@ fn lower_fused_linear_ce_backward_extract(
 /// call was lowered for, so its refusals name the one the program contains.
 /// Must match `fused_targets_decorator` in the runtime's `fused_linear_ce.rs`.
 const FUSED_TARGETS_SITE_LM_CE: i64 = 0;
+#[cfg(feature = "experimental-cpkd")]
 const FUSED_TARGETS_SITE_KL_CE: i64 = 1;
 
 // ─── CPKD fused KL-CE lowering ──────────────────────────────────────────────
@@ -6864,6 +6786,7 @@ const FUSED_TARGETS_SITE_KL_CE: i64 = 1;
 /// `FusedKlCeBackwardExtract` PrimalOps into the two lowering fns (nine
 /// scalar params would trip clippy::too_many_arguments and invite
 /// positional-swap bugs).
+#[allow(dead_code)]
 pub(crate) struct FusedKlCeLowerParams {
     pub vocab_size: u32,
     pub student_hidden: u32,
@@ -6877,6 +6800,7 @@ pub(crate) struct FusedKlCeLowerParams {
 }
 
 impl FusedKlCeLowerParams {
+    #[cfg(feature = "experimental-cpkd")]
     fn build_cfg(&self) -> Result<crate::cpkd_fused_loss::FusedKlCeConfig, CodegenError> {
         let cfg = crate::cpkd_fused_loss::FusedKlCeConfig {
             vocab_size: self.vocab_size,
@@ -6894,6 +6818,7 @@ impl FusedKlCeLowerParams {
 
     /// Pack an f64 loss constant as f32 bits in an i64 immediate (the FFI
     /// contract: `f32::from_bits(bits as u32)`).
+    #[cfg(feature = "experimental-cpkd")]
     fn f32_bits_const(builder: &mut FunctionBuilder, v: f64) -> Value {
         builder
             .ins()
@@ -6915,6 +6840,17 @@ impl FusedKlCeLowerParams {
 // ordering-equals-attribution finding from the `@fused_lm_ce` review. The
 // student and teacher pairs pin under DISTINCT site codes so a refusal names
 // the hint that is actually wrong (`hidden_size` vs `teacher_hidden`).
+#[cfg(not(feature = "experimental-cpkd"))]
+fn lower_fused_kl_ce_forward(
+    _compiler: &mut crate::compiler::Compiler,
+    _builder: &mut FunctionBuilder,
+    _inputs: &[Value],
+    _p: &FusedKlCeLowerParams,
+) -> Result<Value, CodegenError> {
+    Err(CodegenError::new("fused_kl_ce requires `--features experimental-cpkd`"))
+}
+
+#[cfg(feature = "experimental-cpkd")]
 fn lower_fused_kl_ce_forward(
     compiler: &mut crate::compiler::Compiler,
     builder: &mut FunctionBuilder,
@@ -7095,6 +7031,18 @@ fn lower_fused_kl_ce_forward(
 /// `[dx_s, dW_s, dbias_s]`; the others read the cache; component 2
 /// evicts. inputs = [grad, x_s, W_s, bias_s, x_t, W_t, bias_t, targets,
 /// fwd_result] (9).
+#[cfg(not(feature = "experimental-cpkd"))]
+fn lower_fused_kl_ce_backward_extract(
+    _compiler: &mut crate::compiler::Compiler,
+    _builder: &mut FunctionBuilder,
+    _inputs: &[Value],
+    _component: u8,
+    _p: &FusedKlCeLowerParams,
+) -> Result<Value, CodegenError> {
+    Err(CodegenError::new("fused_kl_ce requires `--features experimental-cpkd`"))
+}
+
+#[cfg(feature = "experimental-cpkd")]
 fn lower_fused_kl_ce_backward_extract(
     compiler: &mut crate::compiler::Compiler,
     builder: &mut FunctionBuilder,
@@ -7312,13 +7260,9 @@ mod tests {
 
     #[test]
     fn test_resolve_inputs_success() {
-        let op = make_op(0, 10, PrimalOp::Relu, vec![5]);
+        let tape = WengertTape::from_ops(vec![make_op(0, 10, PrimalOp::Relu, vec![5])], 10);
         let var_map = VarMap::new();
-        // Use a dummy Value; we just test the lookup logic.
-        // VarId 5 must be in the map.
-        // We can't easily create a real Cranelift Value without a builder,
-        // so we test the error path instead.
-        let result = resolve_inputs(&op, &var_map);
+        let result = resolve_inputs(tape.op_view(0), &var_map);
         assert!(result.is_err());
         assert!(result
             .unwrap_err()
@@ -7332,18 +7276,13 @@ mod tests {
 
     #[test]
     fn describe_producer_chain_traces_cascade_and_leaf_ghost() {
-        // A live Add(11, 12): input 11 is produced by a Mul whose own input 13
-        // is unresolved (a cascade); input 12 has no producer at all (a leaf
-        // ghost adjoint). The chain must name both, plus the deeper VarId 13.
-        let wengert = WengertList {
-            ops: vec![
+        let wengert = WengertTape::from_ops(
+            vec![
                 make_op(0, 10, PrimalOp::Add, vec![11, 12]),
                 make_op(1, 11, PrimalOp::Mul, vec![13]),
             ],
-            output: 10,
-            var_names: std::collections::HashMap::new(),
-            var_types: std::collections::HashMap::new(),
-        };
+            10,
+        );
         // Empty var_map ⇒ every input is unresolved (no Cranelift Values needed).
         let var_map = VarMap::new();
         let chain = describe_producer_chain(&wengert, &[11, 12], &var_map);
@@ -7551,5 +7490,35 @@ mod tests {
         }
         // If this compiles, the API shape is correct.
         assert!(true);
+    }
+
+    #[test]
+    fn free_tensor_sentinel_var_id_does_not_oom_in_infer_primal_owned() {
+        let mut tape = WengertTape::from_ops(
+            vec![
+                WengertOp {
+                    id: 0,
+                    result: 0,
+                    op: PrimalOp::Input("x".into()),
+                    inputs: vec![],
+                    saved_for_backward: false,
+                    checkpointed: false,
+                },
+                WengertOp {
+                    id: 1,
+                    result: u32::MAX - 1,
+                    op: PrimalOp::FreeTensor,
+                    inputs: vec![0],
+                    saved_for_backward: false,
+                    checkpointed: false,
+                },
+            ],
+            0,
+        );
+        tape.set_var_type(0, WengertType::Tensor);
+        let mut seed = std::collections::HashSet::new();
+        seed.insert(0);
+        let owned = infer_primal_owned(&tape, &seed);
+        assert!(owned.is_empty());
     }
 }

@@ -29,7 +29,7 @@ use crate::stmt_train::csla_window::CslaPending;
 /// reads; names are the driver's.
 pub(crate) struct SourceAdGradsInputs<'a> {
     /// The tape `grad_lowered` was lowered from.
-    pub(crate) adjoint: &'a crate::wengert::WengertList,
+    pub(crate) adjoint: &'a crate::wengert::WengertTape,
     /// Primal values CCR already freed during the forward.
     pub(crate) ccr_freed_primal: &'a std::collections::HashSet<crate::wengert::VarId>,
     /// The CSLA carrier, when the window save phase deferred the backward.
@@ -55,7 +55,7 @@ pub(crate) struct SourceAdGradsInputs<'a> {
     /// The outer tensors the step computes with.
     pub(crate) step_inputs: &'a [crate::wengert::VarId],
     /// The primal tape the forward was lowered from.
-    pub(crate) primal: &'a crate::wengert::WengertList,
+    pub(crate) primal: &'a crate::wengert::WengertTape,
     /// What the forward lowering was handed.
     pub(crate) primal_vars: &'a crate::wengert_lower::VarMap,
     /// A VarId above every one of the primal and adjoint tapes.

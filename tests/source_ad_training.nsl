@@ -8,8 +8,8 @@
 from nsl.nn.losses import mse_loss
 
 model TinyMLP:
-    w1: Tensor = randn([2, 4])
-    w2: Tensor = randn([4, 1])
+    param w1: Tensor = randn([2, 4])
+    param w2: Tensor = randn([4, 1])
 
     fn forward(self, x: Tensor) -> Tensor:
         let h = relu(x @ self.w1)

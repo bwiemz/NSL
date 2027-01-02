@@ -125,9 +125,9 @@ pub struct CpkdPlan {
 /// mis-paired same-type copy compiles clean and reports wrong (review
 /// finding).
 ///
-/// Deliberately takes NO `WengertList`: the registry declares
+/// Deliberately takes NO `WengertTape`: the registry declares
 /// `TapeAccess::None` for CPKD and `tape_access_drift.rs` enforces zero
-/// code-level `WengertList` mentions across the cpkd* module family — so the
+/// code-level `WengertTape` mentions across the cpkd* module family — so the
 /// driver performs the one tape read this plan consumes (the FusedKlCe shape
 /// scan) in `stmt.rs` and passes the RESULT in as `fused_shape`.
 pub fn build_plan(plan: CpkdPlan) -> CpkdPlan {
@@ -318,6 +318,7 @@ pub struct DistillContext {
 /// unchecked AST. Both refuse before anything is emitted; "distill is now
 /// exactly as strict as train" is true of the compile, not of `nsl check`.
 pub fn distill_as_train_block(
+    arena: &nsl_ast::arena::AstArena,
     distill: &nsl_ast::block::DistillBlock,
     interner: &nsl_lexer::Interner,
 ) -> Result<DistillAsTrain, String> {
@@ -329,20 +330,20 @@ pub fn distill_as_train_block(
     let mut student_sym: Option<nsl_ast::Symbol> = None;
     let mut epochs: i64 = 1;
 
-    for arg in &distill.config {
+    for arg in arena.args(distill.config) {
         let Some(name_sym) = arg.name else { continue };
         match resolve(name_sym) {
             "teacher" => {
-                if let ExprKind::Ident(sym) = &arg.value.kind {
-                    teacher_sym = Some(*sym);
+                if let ExprKind::Ident(sym) = *arena.expr_kind(arg.value) {
+                    teacher_sym = Some(sym);
                 }
             }
             "student" => {
-                if let ExprKind::Ident(sym) = &arg.value.kind {
-                    student_sym = Some(*sym);
+                if let ExprKind::Ident(sym) = *arena.expr_kind(arg.value) {
+                    student_sym = Some(sym);
                 }
             }
-            "epochs" => match arg.value.kind {
+            "epochs" => match *arena.expr_kind(arg.value) {
                 ExprKind::IntLiteral(n) if n >= 1 => epochs = n,
                 _ => {
                     return Err(
@@ -360,8 +361,8 @@ pub fn distill_as_train_block(
                 // byte-for-byte the pre-#484 failure — FASE Passthrough,
                 // hence no CPDT moment precision — with no diagnostic to
                 // explain why the envelope never engaged.
-                match arg.value.kind {
-                    ExprKind::IntLiteral(n) if n >= 1 => config.push(arg.clone()),
+                match *arena.expr_kind(arg.value) {
+                    ExprKind::IntLiteral(n) if n >= 1 => config.push(*arg),
                     _ => {
                         return Err(
                             "distill 'grad_accumulation' must be a positive integer \
@@ -374,17 +375,15 @@ pub fn distill_as_train_block(
             // The unit of the scheduler's step under accumulation means on a
             // distill block what it means on a train block; the train
             // resolver validates the value.
-            "schedule_unit" => config.push(arg.clone()),
+            "schedule_unit" => config.push(*arg),
             _ => {}
         }
     }
 
     Ok(DistillAsTrain {
-        train: nsl_ast::block::TrainBlock {
-            config,
-            sections: distill.sections.clone(),
-            span: distill.span,
-        },
+        config,
+        sections: distill.sections,
+        span: distill.span,
         teacher_sym,
         student_sym,
         epochs,
@@ -394,9 +393,12 @@ pub fn distill_as_train_block(
 /// A distill header presented as a train header — see [`distill_as_train_block`].
 #[derive(Debug, Clone)]
 pub struct DistillAsTrain {
-    /// The synthetic train block: the distill block's sections verbatim, plus
-    /// exactly the header keys `train` also understands.
-    pub train: nsl_ast::block::TrainBlock,
+    /// Selected train-compatible header args (`grad_accumulation`, `schedule_unit`).
+    pub config: Vec<nsl_ast::expr::Arg>,
+    /// The distill block's sections verbatim.
+    pub sections: nsl_ast::arena::TrainSectionSlice,
+    /// Span of the original distill block.
+    pub span: nsl_ast::Span,
     /// `teacher = <ident>`. `None` when the header omitted it or wrote a
     /// non-identifier — the semantic checker refuses both, and the lowering
     /// path turns `None` into its own error naming the missing key.

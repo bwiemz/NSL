@@ -107,7 +107,7 @@
 //! ```
 
 use crate::backend_ptx::{lower_kir_module_to_ptx, lower_kir_to_ptx};
-use crate::cfie_decode_attention::{at, cmp, konst, load, op2, ptr, widen};
+use crate::kir_helpers::{at, cmp, konst, load, op2, ptr, widen};
 use crate::kernel_ir::{
     AddressSpace, CmpOp, ConstValue, KernelIR, KirBuilder, KirConst, KirEdge, KirOp, KirTerminator,
     KirType, SmemLayout, SmemRegion, VarId,

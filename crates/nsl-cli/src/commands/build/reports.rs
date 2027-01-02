@@ -15,6 +15,10 @@ pub(super) fn check_wrga_report_preconditions(
     wrga_report: Option<&std::path::Path>,
     options: &nsl_codegen::CompileOptions,
 ) {
+    #[cfg(not(feature = "experimental-wrga"))]
+    let _ = (analysis, wrga_report, options);
+    #[cfg(feature = "experimental-wrga")]
+    {
     if wrga_report.is_none() || options.source_ad {
         return;
     }
@@ -26,6 +30,7 @@ pub(super) fn check_wrga_report_preconditions(
             "nsl: --wrga-report requires --source-ad when WRGA decorators are present; re-run with --source-ad"
         );
         process::exit(2);
+    }
     }
 }
 
@@ -63,7 +68,13 @@ pub(super) fn emit_wrga_report(
     let Some(report_path) = wrga_report else { return; };
     match wrga_plan {
         Some(p) => {
+            #[cfg(feature = "experimental-wrga")]
             let report = p.render_report();
+            #[cfg(not(feature = "experimental-wrga"))]
+            let report = {
+                let _ = p;
+                "WRGA report requires `--features experimental-wrga`\n".to_string()
+            };
             if report_path == std::path::Path::new("-") {
                 print!("{}", report);
             } else if let Err(e) = std::fs::write(report_path, &report) {

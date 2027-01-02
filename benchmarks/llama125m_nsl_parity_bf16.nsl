@@ -1,0 +1,117 @@
+# Canonical 125M Llama Pure-BF16 parity & performance benchmark
+from nsl.nn.norms import RMSNorm
+from nsl.nn.rope import RotaryEmbedding
+from nsl.nn.losses import cross_entropy
+
+model LlamaAttn:
+    param wq: Tensor = zeros([768, 768])
+    param wk: Tensor = zeros([768, 256])
+    param wv: Tensor = zeros([768, 256])
+    param wo: Tensor = zeros([768, 768])
+
+    fn forward(self, h: Tensor, cos_emb: Tensor, sin_emb: Tensor, b: int, seq_len: int) -> Tensor:
+        let q = (h @ self.wq).reshape([b, seq_len, 12, 64]).transpose(1, 2)
+        let k = (h @ self.wk).reshape([b, seq_len, 4, 64]).transpose(1, 2)
+        let v = (h @ self.wv).reshape([b, seq_len, 4, 64]).transpose(1, 2)
+        let qr = rope(q, cos_emb, sin_emb)
+        let kr = rope(k, cos_emb, sin_emb)
+        let a = scaled_dot_product_attention(qr, kr, v, 0.125, true)
+        return a.transpose(1, 2).reshape([b, seq_len, 768]) @ self.wo
+
+model LlamaFfn:
+    param w_gate: Tensor = zeros([768, 2048])
+    param w_up: Tensor = zeros([768, 2048])
+    param w_down: Tensor = zeros([2048, 768])
+
+    fn forward(self, fh: Tensor) -> Tensor:
+        return (silu(fh @ self.w_gate) * (fh @ self.w_up)) @ self.w_down
+
+model LlamaBlock:
+    param attn_norm: RMSNorm = RMSNorm(768)
+    param attn: LlamaAttn = LlamaAttn()
+    param ffn_norm: RMSNorm = RMSNorm(768)
+    param ffn: LlamaFfn = LlamaFfn()
+
+    fn forward(self, x: Tensor, cos_emb: Tensor, sin_emb: Tensor, b: int, seq_len: int) -> Tensor:
+        let h = self.attn_norm.forward(x)
+        x = x + self.attn.forward(h, cos_emb, sin_emb, b, seq_len)
+        let fh = self.ffn_norm.forward(x)
+        x = x + self.ffn.forward(fh)
+        return x
+
+model Llama125M:
+    param embed: Tensor = zeros([32000, 768])
+    param rope: RotaryEmbedding = RotaryEmbedding(64, 1024, 10000.0)
+    param blocks: [LlamaBlock; 12] = LlamaBlock()
+    param norm: RMSNorm = RMSNorm(768)
+    @param_role("head")
+    param lm_head: Tensor = zeros([32000, 768])
+
+    fn forward_train(self, ids: Tensor) -> Tensor:
+        let s = ids.shape
+        let b = s[0]
+        let seq_len = s[1]
+        let x = embedding_lookup(self.embed, ids.reshape([b * seq_len])).reshape([b, seq_len, 768])
+        let cos_emb = self.rope.cos_table(seq_len)
+        let sin_emb = self.rope.sin_table(seq_len)
+        for block in self.blocks:
+            x = block.forward(x, cos_emb, sin_emb, b, seq_len)
+        x = self.norm.forward(x)
+        return x @ self.lm_head.transpose(0, 1)
+
+fn load_block_weights(blk: LlamaBlock, w: dict<str, Tensor>, pfx: str):
+    copy_data(blk.attn_norm.weight, w[pfx + "attn_norm.weight"])
+    copy_data(blk.attn.wq, w[pfx + "attn.wq"])
+    copy_data(blk.attn.wk, w[pfx + "attn.wk"])
+    copy_data(blk.attn.wv, w[pfx + "attn.wv"])
+    copy_data(blk.attn.wo, w[pfx + "attn.wo"])
+    copy_data(blk.ffn_norm.weight, w[pfx + "ffn_norm.weight"])
+    copy_data(blk.ffn.w_gate, w[pfx + "ffn.w_gate"])
+    copy_data(blk.ffn.w_up, w[pfx + "ffn.w_up"])
+    copy_data(blk.ffn.w_down, w[pfx + "ffn.w_down"])
+
+let w = load_safetensors("fixtures/llama125m_init.safetensors")
+let m = Llama125M()
+copy_data(m.embed, w["embed.weight"])
+load_block_weights(m.blocks[0], w, "blocks.0.")
+load_block_weights(m.blocks[1], w, "blocks.1.")
+load_block_weights(m.blocks[2], w, "blocks.2.")
+load_block_weights(m.blocks[3], w, "blocks.3.")
+load_block_weights(m.blocks[4], w, "blocks.4.")
+load_block_weights(m.blocks[5], w, "blocks.5.")
+load_block_weights(m.blocks[6], w, "blocks.6.")
+load_block_weights(m.blocks[7], w, "blocks.7.")
+load_block_weights(m.blocks[8], w, "blocks.8.")
+load_block_weights(m.blocks[9], w, "blocks.9.")
+load_block_weights(m.blocks[10], w, "blocks.10.")
+load_block_weights(m.blocks[11], w, "blocks.11.")
+copy_data(m.norm.weight, w["norm.weight"])
+copy_data(m.lm_head, w["lm_head.weight"])
+m.to(cuda)
+
+let raw_tokens = load_mmap("fixtures/tokens_seq1024.bin", 3)
+let tokens = raw_tokens.slice(0, 0, 1638400)
+let loader = DataLoader(tokens, batch_size=8, seq_len=1024, shuffle=false, drop_last=true)
+
+@fused_lm_ce(enabled=true, vocab_size=32000, hidden_size=768, batch_size=8, seq_len=1024)
+train(
+    model=m,
+    epochs=1,
+    grad_accumulation=1,
+    schedule_unit="optimizer_step",
+    grad_clip=1.0,
+    precision="bf16",
+    param_dtype="bf16-split"
+):
+    optimizer: AdamW(lr=0.0001, weight_decay=0.1, beta1=0.9, beta2=0.95, eps=1e-8)
+    scheduler: warmup_cosine(warmup_steps=20, total_steps=200, min_lr=0.00001)
+    step(batch):
+        let logits = m.forward_train(batch.input_ids)
+        let loss = cross_entropy(logits.reshape([8192, 32000]), batch.labels.reshape([8192]))
+        return loss
+    callbacks:
+        on_step(step, loss):
+            print(loss)
+
+print("PEAK_BYTES")
+print(gpu_peak_bytes())

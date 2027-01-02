@@ -31,15 +31,111 @@ macro_rules! infer {
 }
 
 macro_rules! assert_abi_row {
-    ([interop] $n:ident ($($p:ident),*) -> $r:tt = $($seg:ident)::+) => {
-        #[cfg(feature = "interop")]
+    ([interop_hub] $n:ident ($($p:ident),*) -> $r:tt = $($seg:ident)::+) => {
+        #[cfg(feature = "interop-hub")]
         const _: () = assert_sig(
             crate::$($seg)::+ as unsafe extern "C" fn($(infer!($p)),*) -> _,
             stringify!($n),
             &[$(nsl_abi::abi_scalar!($p)),*],
             nsl_abi::abi_ret!($r),
         );
-        #[cfg(not(feature = "interop"))]
+        #[cfg(not(feature = "interop-hub"))]
+        const _: () = assert_sig(
+            crate::interop_stubs::$n as unsafe extern "C" fn($(infer!($p)),*) -> _,
+            stringify!($n),
+            &[$(nsl_abi::abi_scalar!($p)),*],
+            nsl_abi::abi_ret!($r),
+        );
+    };
+    ([interop_onnx] $n:ident ($($p:ident),*) -> $r:tt = $($seg:ident)::+) => {
+        #[cfg(feature = "interop-onnx")]
+        const _: () = assert_sig(
+            crate::$($seg)::+ as unsafe extern "C" fn($(infer!($p)),*) -> _,
+            stringify!($n),
+            &[$(nsl_abi::abi_scalar!($p)),*],
+            nsl_abi::abi_ret!($r),
+        );
+        #[cfg(not(feature = "interop-onnx"))]
+        const _: () = assert_sig(
+            crate::interop_stubs::$n as unsafe extern "C" fn($(infer!($p)),*) -> _,
+            stringify!($n),
+            &[$(nsl_abi::abi_scalar!($p)),*],
+            nsl_abi::abi_ret!($r),
+        );
+    };
+    ([experimental_wrga] $n:ident ($($p:ident),*) -> $r:tt = $($seg:ident)::+) => {
+        #[cfg(feature = "experimental-wrga")]
+        const _: () = assert_sig(
+            crate::$($seg)::+ as unsafe extern "C" fn($(infer!($p)),*) -> _,
+            stringify!($n),
+            &[$(nsl_abi::abi_scalar!($p)),*],
+            nsl_abi::abi_ret!($r),
+        );
+        #[cfg(not(feature = "experimental-wrga"))]
+        const _: () = assert_sig(
+            crate::interop_stubs::$n as unsafe extern "C" fn($(infer!($p)),*) -> _,
+            stringify!($n),
+            &[$(nsl_abi::abi_scalar!($p)),*],
+            nsl_abi::abi_ret!($r),
+        );
+    };
+    ([experimental_cfie] $n:ident ($($p:ident),*) -> $r:tt = $($seg:ident)::+) => {
+        #[cfg(feature = "experimental-cfie")]
+        const _: () = assert_sig(
+            crate::$($seg)::+ as unsafe extern "C" fn($(infer!($p)),*) -> _,
+            stringify!($n),
+            &[$(nsl_abi::abi_scalar!($p)),*],
+            nsl_abi::abi_ret!($r),
+        );
+        #[cfg(not(feature = "experimental-cfie"))]
+        const _: () = assert_sig(
+            crate::interop_stubs::$n as unsafe extern "C" fn($(infer!($p)),*) -> _,
+            stringify!($n),
+            &[$(nsl_abi::abi_scalar!($p)),*],
+            nsl_abi::abi_ret!($r),
+        );
+    };
+    ([experimental_csha] $n:ident ($($p:ident),*) -> $r:tt = $($seg:ident)::+) => {
+        #[cfg(feature = "experimental-csha")]
+        const _: () = assert_sig(
+            crate::$($seg)::+ as unsafe extern "C" fn($(infer!($p)),*) -> _,
+            stringify!($n),
+            &[$(nsl_abi::abi_scalar!($p)),*],
+            nsl_abi::abi_ret!($r),
+        );
+        #[cfg(not(feature = "experimental-csha"))]
+        const _: () = assert_sig(
+            crate::interop_stubs::$n as unsafe extern "C" fn($(infer!($p)),*) -> _,
+            stringify!($n),
+            &[$(nsl_abi::abi_scalar!($p)),*],
+            nsl_abi::abi_ret!($r),
+        );
+    };
+    ([experimental_cpdt] $n:ident ($($p:ident),*) -> $r:tt = $($seg:ident)::+) => {
+        #[cfg(feature = "experimental-cpdt")]
+        const _: () = assert_sig(
+            crate::$($seg)::+ as unsafe extern "C" fn($(infer!($p)),*) -> _,
+            stringify!($n),
+            &[$(nsl_abi::abi_scalar!($p)),*],
+            nsl_abi::abi_ret!($r),
+        );
+        #[cfg(not(feature = "experimental-cpdt"))]
+        const _: () = assert_sig(
+            crate::interop_stubs::$n as unsafe extern "C" fn($(infer!($p)),*) -> _,
+            stringify!($n),
+            &[$(nsl_abi::abi_scalar!($p)),*],
+            nsl_abi::abi_ret!($r),
+        );
+    };
+    ([experimental_cpkd] $n:ident ($($p:ident),*) -> $r:tt = $($seg:ident)::+) => {
+        #[cfg(feature = "experimental-cpkd")]
+        const _: () = assert_sig(
+            crate::$($seg)::+ as unsafe extern "C" fn($(infer!($p)),*) -> _,
+            stringify!($n),
+            &[$(nsl_abi::abi_scalar!($p)),*],
+            nsl_abi::abi_ret!($r),
+        );
+        #[cfg(not(feature = "experimental-cpkd"))]
         const _: () = assert_sig(
             crate::interop_stubs::$n as unsafe extern "C" fn($(infer!($p)),*) -> _,
             stringify!($n),

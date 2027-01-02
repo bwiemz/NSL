@@ -22,17 +22,17 @@
 from nsl.nn.losses import l1_loss
 
 model Blk:
-    w_up: Tensor = randn([64, 128]) * 0.15
-    w_down: Tensor = randn([128, 64]) * 0.15
+    param w_up: Tensor = randn([64, 128]) * 0.15
+    param w_down: Tensor = randn([128, 64]) * 0.15
 
     fn forward(self, h: Tensor) -> Tensor:
         let f = silu(h @ self.w_up) @ self.w_down
         return h + f
 
 model TinyMLP:
-    w_in: Tensor = randn([32, 64]) * 0.2
-    blocks: [Blk; 2] = Blk()
-    w_out: Tensor = randn([64, 32]) * 0.2
+    param w_in: Tensor = randn([32, 64]) * 0.2
+    param blocks: [Blk; 2] = Blk()
+    param w_out: Tensor = randn([64, 32]) * 0.2
 
     fn forward_train(self, x: Tensor) -> Tensor:
         let h = x @ self.w_in

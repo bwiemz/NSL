@@ -8,13 +8,13 @@
 //! and serving blocks) prints as its kind name alone, so a table case can
 //! still say which statement a line became.
 
-use nsl_ast::Symbol;
 use nsl_ast::decl::{Decorator, FnDef, ImportItems, ModelMember, Param};
-use nsl_ast::expr::{Arg, Expr, ExprKind, FStringPart, MatchArm, SubscriptKind};
+use nsl_ast::expr::{Arg, ExprKind, FStringPart, MatchArm, SubscriptKind};
 use nsl_ast::operator::{AssignOp, BinOp, UnaryOp};
-use nsl_ast::pattern::{Pattern, PatternKind};
-use nsl_ast::stmt::{Block, Stmt, StmtKind};
-use nsl_ast::types::{DeviceExpr, DimExpr, DimValue, TypeExpr, TypeExprKind};
+use nsl_ast::pattern::PatternKind;
+use nsl_ast::stmt::{Block, StmtKind};
+use nsl_ast::types::{DeviceExpr, DimExpr, DimValue, TypeExprKind};
+use nsl_ast::{AstArena, ExprId, PatternId, StmtId, SubscriptId, Symbol, TypeExprId};
 use nsl_errors::{Diagnostic, FileId, Level};
 use nsl_lexer::Interner;
 
@@ -32,9 +32,10 @@ pub fn parse(source: &str) -> Parsed {
     let parsed = nsl_parser::parse(&tokens, &mut interner);
     let p = Printer {
         interner: &interner,
+        arena: &parsed.module.arena,
     };
     Parsed {
-        stmts: parsed.module.stmts.iter().map(|s| p.stmt(s)).collect(),
+        stmts: parsed.module.stmts().iter().map(|&s| p.stmt(s)).collect(),
         diagnostics: lex_diags
             .iter()
             .chain(&parsed.diagnostics)
@@ -89,6 +90,7 @@ pub fn parse_errors(source: &str) -> Parsed {
 
 struct Printer<'a> {
     interner: &'a Interner,
+    arena: &'a AstArena,
 }
 
 fn join<T>(items: &[T], f: impl Fn(&T) -> String) -> String {
@@ -126,36 +128,42 @@ impl Printer<'_> {
 
     // ---- expressions ----------------------------------------------------
 
-    fn expr(&self, e: &Expr) -> String {
-        match &e.kind {
+    fn expr(&self, e: ExprId) -> String {
+        match *self.arena.expr_kind(e) {
             ExprKind::IntLiteral(v) => v.to_string(),
             ExprKind::FloatLiteral(v) => format!("{v:?}"),
-            ExprKind::StringLiteral(s) => format!("{s:?}"),
+            ExprKind::StringLiteral(s) => format!("{:?}", self.arena.str(s)),
             ExprKind::FString(parts) => node(
                 "f",
-                &parts
+                &self
+                    .arena
+                    .fstring_parts(parts)
                     .iter()
-                    .map(|p| match p {
-                        FStringPart::Text(t) => format!("{t:?}"),
+                    .map(|p| match *p {
+                        FStringPart::Text(t) => format!("{:?}", self.arena.str(t)),
                         FStringPart::Expr(e) => format!("{{{}}}", self.expr(e)),
-                        FStringPart::Spec(s) => format!(":{s}"),
+                        FStringPart::Spec(s) => format!(":{}", self.arena.str(s)),
                     })
                     .collect::<Vec<_>>(),
             ),
             ExprKind::BoolLiteral(b) => b.to_string(),
             ExprKind::NoneLiteral => "none".to_string(),
-            ExprKind::ListLiteral(items) => format!("[{}]", join(items, |e| self.expr(e))),
-            ExprKind::TupleLiteral(items) => node("tuple", &[join(items, |e| self.expr(e))]),
+            ExprKind::ListLiteral(items) => {
+                format!("[{}]", join(self.arena.exprs(items), |&e| self.expr(e)))
+            }
+            ExprKind::TupleLiteral(items) => {
+                node("tuple", &[join(self.arena.exprs(items), |&e| self.expr(e))])
+            }
             ExprKind::DictLiteral(entries) => node(
                 "dict",
-                &[join(entries, |(k, v)| {
+                &[join(self.arena.pair_exprs(entries), |&(k, v)| {
                     format!("{}:{}", self.expr(k), self.expr(v))
                 })],
             ),
-            ExprKind::Ident(s) => self.sym(*s),
+            ExprKind::Ident(s) => self.sym(s),
             ExprKind::SelfRef => "self".to_string(),
             ExprKind::BinaryOp { left, op, right } => {
-                node(binop(*op), &[self.expr(left), self.expr(right)])
+                node(binop(op), &[self.expr(left), self.expr(right)])
             }
             ExprKind::UnaryOp { op, operand } => {
                 let head = match op {
@@ -166,20 +174,22 @@ impl Printer<'_> {
             }
             ExprKind::Pipe { left, right } => node("|>", &[self.expr(left), self.expr(right)]),
             ExprKind::MemberAccess { object, member } => {
-                node(".", &[self.expr(object), self.sym(*member)])
+                node(".", &[self.expr(object), self.sym(member)])
             }
             ExprKind::Subscript { object, index } => {
                 node("index", &[self.expr(object), self.subscript(index)])
             }
             ExprKind::Call { callee, args } => {
                 let mut parts = vec![self.expr(callee)];
-                parts.extend(args.iter().map(|a| self.arg(a)));
+                parts.extend(self.arena.args(args).iter().map(|a| self.arg(a)));
                 node("call", &parts)
             }
             ExprKind::Lambda { params, body } => {
-                let ps = params
+                let ps = self
+                    .arena
+                    .lambda_params(params)
                     .iter()
-                    .map(|p| match &p.type_ann {
+                    .map(|p| match p.type_ann {
                         Some(t) => format!("{}:{}", self.sym(p.name), self.ty(t)),
                         None => self.sym(p.name),
                     })
@@ -187,15 +197,20 @@ impl Printer<'_> {
                     .join(" ");
                 node("lambda", &[format!("({ps})"), self.expr(body)])
             }
-            ExprKind::BlockExpr(b) => node("block", &[self.block(b)]),
+            ExprKind::BlockExpr(b) => node("block", &[self.block(&b)]),
             ExprKind::ListComp {
                 element,
                 generators,
             } => {
                 let mut parts = vec![self.expr(element)];
-                for g in generators {
-                    let mut generator = vec![self.pat(&g.pattern), self.expr(&g.iterable)];
-                    generator.extend(g.conditions.iter().map(|c| node("if", &[self.expr(c)])));
+                for g in self.arena.comp_gens(generators) {
+                    let mut generator = vec![self.pat(g.pattern), self.expr(g.iterable)];
+                    generator.extend(
+                        self.arena
+                            .exprs(g.conditions)
+                            .iter()
+                            .map(|&c| node("if", &[self.expr(c)])),
+                    );
                     parts.push(node("for", &generator));
                 }
                 node("listcomp", &parts)
@@ -217,38 +232,49 @@ impl Printer<'_> {
                 end,
                 inclusive,
             } => node(
-                if *inclusive { "..=" } else { ".." },
+                if inclusive { "..=" } else { ".." },
                 &[
-                    start.as_ref().map_or("_".to_string(), |e| self.expr(e)),
-                    end.as_ref().map_or("_".to_string(), |e| self.expr(e)),
+                    start.map_or("_".to_string(), |e| self.expr(e)),
+                    end.map_or("_".to_string(), |e| self.expr(e)),
                 ],
             ),
             ExprKind::Paren(inner) => node("paren", &[self.expr(inner)]),
+            ExprKind::TryPropagate(inner) => node("?", &[self.expr(inner)]),
+            ExprKind::Catch { expr, arms } => {
+                let mut parts = vec![self.expr(expr)];
+                for a in self.arena.catch_arms(arms) {
+                    parts.push(node("=>", &[self.pat(a.pattern), self.expr(a.body)]));
+                }
+                node("catch", &parts)
+            }
+            ExprKind::Coalesce { lhs, rhs } => node("??", &[self.expr(lhs), self.expr(rhs)]),
             ExprKind::Error => "<error>".to_string(),
         }
     }
 
     fn arg(&self, a: &Arg) -> String {
         match a.name {
-            Some(name) => format!("{}={}", self.sym(name), self.expr(&a.value)),
-            None => self.expr(&a.value),
+            Some(name) => format!("{}={}", self.sym(name), self.expr(a.value)),
+            None => self.expr(a.value),
         }
     }
 
-    fn subscript(&self, s: &SubscriptKind) -> String {
-        let opt = |e: &Option<Expr>| e.as_ref().map_or("_".to_string(), |e| self.expr(e));
-        match s {
+    fn subscript(&self, id: SubscriptId) -> String {
+        let opt = |e: Option<ExprId>| e.map_or("_".to_string(), |e| self.expr(e));
+        match *self.arena.subscript(id) {
             SubscriptKind::Index(e) => self.expr(e),
             SubscriptKind::Slice { lower, upper, step } => {
                 node("slice", &[opt(lower), opt(upper), opt(step)])
             }
-            SubscriptKind::MultiDim(dims) => node("dims", &[join(dims, |d| self.subscript(d))]),
+            SubscriptKind::MultiDim(dims) => {
+                node("dims", &[join(self.arena.subscript_slice(dims), |&d| self.subscript(d))])
+            }
         }
     }
 
     fn arm(&self, a: &MatchArm) -> String {
-        let mut parts = vec![self.pat(&a.pattern)];
-        if let Some(g) = &a.guard {
+        let mut parts = vec![self.pat(a.pattern)];
+        if let Some(g) = a.guard {
             parts.push(node("if", &[self.expr(g)]));
         }
         parts.push(self.block(&a.body));
@@ -257,21 +283,21 @@ impl Printer<'_> {
 
     // ---- patterns -------------------------------------------------------
 
-    fn pat(&self, p: &Pattern) -> String {
-        match &p.kind {
-            PatternKind::Ident(s) => self.sym(*s),
+    fn pat(&self, p: PatternId) -> String {
+        match *self.arena.pattern_kind(p) {
+            PatternKind::Ident(s) => self.sym(s),
             PatternKind::Wildcard => "_".to_string(),
             PatternKind::Literal(e) => node("lit", &[self.expr(e)]),
-            PatternKind::Tuple(ps) => node("ptuple", &[join(ps, |p| self.pat(p))]),
-            PatternKind::List(ps) => format!("[{}]", join(ps, |p| self.pat(p))),
+            PatternKind::Tuple(ps) => node("ptuple", &[join(self.arena.patterns(ps), |&p| self.pat(p))]),
+            PatternKind::List(ps) => format!("[{}]", join(self.arena.patterns(ps), |&p| self.pat(p))),
             PatternKind::Constructor { path, args } => {
-                let mut parts = vec![self.path(path)];
-                parts.extend(args.iter().map(|p| self.pat(p)));
+                let mut parts = vec![self.path(self.arena.symbols(path))];
+                parts.extend(self.arena.patterns(args).iter().map(|&p| self.pat(p)));
                 node("ctor", &parts)
             }
-            PatternKind::Or(ps) => node("or", &[join(ps, |p| self.pat(p))]),
+            PatternKind::Or(ps) => node("or", &[join(self.arena.patterns(ps), |&p| self.pat(p))]),
             PatternKind::Rest(name) => match name {
-                Some(n) => format!("..{}", self.sym(*n)),
+                Some(n) => format!("..{}", self.sym(n)),
                 None => "..".to_string(),
             },
         }
@@ -279,34 +305,37 @@ impl Printer<'_> {
 
     // ---- types ----------------------------------------------------------
 
-    fn ty(&self, t: &TypeExpr) -> String {
-        match &t.kind {
-            TypeExprKind::Named(s) => self.sym(*s),
+    fn ty(&self, t: TypeExprId) -> String {
+        match *self.arena.type_kind(t) {
+            TypeExprKind::Named(s) => self.sym(s),
             TypeExprKind::Generic { name, args } => {
-                format!("{}<{}>", self.sym(*name), join(args, |t| self.ty(t)))
+                format!(
+                    "{}<{}>",
+                    self.sym(name),
+                    join(self.arena.types(args), |&t| self.ty(t))
+                )
             }
             TypeExprKind::Tensor {
                 shape,
                 dtype,
                 device,
             } => {
-                let mut parts = vec![self.dims(shape), self.sym(*dtype)];
+                let mut parts = vec![self.dims(self.arena.dims(shape)), self.sym(dtype)];
                 if let Some(d) = device {
                     parts.push(self.device(d));
                 }
                 node("Tensor", &parts)
             }
-            TypeExprKind::Param { shape, dtype } => {
-                node("Param", &[self.dims(shape), self.sym(*dtype)])
-            }
-            TypeExprKind::Buffer { shape, dtype } => {
-                node("Buffer", &[self.dims(shape), self.sym(*dtype)])
-            }
             TypeExprKind::Function { params, ret } => node(
                 "fn",
-                &[format!("({})", join(params, |t| self.ty(t))), self.ty(ret)],
+                &[
+                    format!("({})", join(self.arena.types(params), |&t| self.ty(t))),
+                    self.ty(ret),
+                ],
             ),
-            TypeExprKind::Tuple(ts) => node("ttuple", &[join(ts, |t| self.ty(t))]),
+            TypeExprKind::Tuple(ts) => {
+                node("ttuple", &[join(self.arena.types(ts), |&t| self.ty(t))])
+            }
             TypeExprKind::Wildcard => "_".to_string(),
             TypeExprKind::FixedArray { element_type, size } => {
                 format!("[{}; {size}]", self.ty(element_type))
@@ -316,23 +345,22 @@ impl Printer<'_> {
     }
 
     fn dims(&self, dims: &[DimExpr]) -> String {
-        let one = |d: &DimExpr| match d {
+        let one = |d: &DimExpr| match *d {
             DimExpr::Concrete(n) => n.to_string(),
-            DimExpr::Symbolic(s) => self.sym(*s),
+            DimExpr::Symbolic(s) => self.sym(s),
             DimExpr::Named { name, value } => match value {
-                DimValue::String(v) => format!("{}={v:?}", self.sym(*name)),
-                DimValue::Int(v) => format!("{}={v}", self.sym(*name)),
+                DimValue::Int(v) => format!("{}={v}", self.sym(name)),
             },
             DimExpr::Bounded { name, upper_bound } => {
-                format!("{}<{upper_bound}", self.sym(*name))
+                format!("{}<{upper_bound}", self.sym(name))
             }
             DimExpr::Wildcard => "_".to_string(),
         };
         format!("[{}]", join(dims, one))
     }
 
-    fn device(&self, d: &DeviceExpr) -> String {
-        let indexed = |name: &str, i: &Option<Box<Expr>>| match i {
+    fn device(&self, d: DeviceExpr) -> String {
+        let indexed = |name: &str, i: Option<ExprId>| match i {
             Some(e) => format!("{name}({})", self.expr(e)),
             None => name.to_string(),
         };
@@ -341,14 +369,14 @@ impl Printer<'_> {
             DeviceExpr::Cuda(i) => indexed("cuda", i),
             DeviceExpr::Metal => "metal".to_string(),
             DeviceExpr::Rocm(i) => indexed("rocm", i),
-            DeviceExpr::Npu(s) => format!("npu<{}>", self.sym(*s)),
+            DeviceExpr::Npu(s) => format!("npu<{}>", self.sym(s)),
         }
     }
 
     // ---- statements -----------------------------------------------------
 
     fn block(&self, b: &Block) -> String {
-        node("do", &[join(&b.stmts, |s| self.stmt(s))])
+        node("do", &[join(self.arena.stmts(b.stmts), |&s| self.stmt(s))])
     }
 
     fn param(&self, p: &Param) -> String {
@@ -357,11 +385,11 @@ impl Printer<'_> {
             s.push('*');
         }
         s.push_str(&self.sym(p.name));
-        if let Some(t) = &p.type_ann {
+        if let Some(t) = p.type_ann {
             s.push(':');
             s.push_str(&self.ty(t));
         }
-        if let Some(d) = &p.default {
+        if let Some(d) = p.default {
             s.push('=');
             s.push_str(&self.expr(d));
         }
@@ -371,25 +399,37 @@ impl Printer<'_> {
     fn fn_def(&self, f: &FnDef) -> String {
         let mut parts = vec![
             self.sym(f.name),
-            format!("({})", join(&f.params, |p| self.param(p))),
+            format!("({})", join(self.arena.params(f.params), |p| self.param(p))),
         ];
-        if let Some(r) = &f.return_type {
+        if let Some(r) = f.return_type {
             parts.push(format!("-> {}", self.ty(r)));
+        }
+        if !f.needs.is_empty() {
+            parts.push(format!(
+                "needs {{{}}}",
+                join(self.arena.symbols(f.needs), |&s| self.sym(s))
+            ));
+        }
+        if !f.fails.is_empty() {
+            parts.push(format!(
+                "fails {{{}}}",
+                join(self.arena.types(f.fails), |&t| self.ty(t))
+            ));
         }
         parts.push(self.block(&f.body));
         node("fn", &parts)
     }
 
     fn decorator(&self, d: &Decorator) -> String {
-        let name = format!("@{}", self.path(&d.name));
-        match &d.args {
-            Some(args) => node(&name, &[join(args, |a| self.arg(a))]),
+        let name = format!("@{}", self.path(self.arena.symbols(d.name)));
+        match d.args {
+            Some(args) => node(&name, &[join(self.arena.args(args), |a| self.arg(a))]),
             None => name,
         }
     }
 
-    fn stmt(&self, s: &Stmt) -> String {
-        match &s.kind {
+    fn stmt(&self, s: StmtId) -> String {
+        match *self.arena.stmt_kind(s) {
             StmtKind::VarDecl {
                 is_const,
                 pattern,
@@ -403,39 +443,49 @@ impl Printer<'_> {
                 if let Some(v) = value {
                     parts.push(self.expr(v));
                 }
-                node(if *is_const { "const" } else { "let" }, &parts)
+                node(if is_const { "const" } else { "let" }, &parts)
             }
-            StmtKind::FnDef(f) => self.fn_def(f),
+            StmtKind::FnDef(f) => self.fn_def(&f),
             StmtKind::ModelDef(m) => {
                 let mut parts = vec![
                     self.sym(m.name),
-                    format!("({})", join(&m.params, |p| self.param(p))),
+                    format!("({})", join(self.arena.params(m.params), |p| self.param(p))),
                 ];
-                for member in &m.members {
-                    parts.push(match member {
+                for member in self.arena.model_members(m.members) {
+                    parts.push(match *member {
                         ModelMember::LayerDecl {
+                            modifier,
                             name,
                             type_ann,
                             init,
                             decorators,
                             ..
                         } => {
-                            let mut layer = decorators
+                            let mut layer = self
+                                .arena
+                                .decorators(decorators)
                                 .iter()
                                 .map(|d| self.decorator(d))
                                 .collect::<Vec<_>>();
-                            layer.push(format!("{}:{}", self.sym(*name), self.ty(type_ann)));
+                            let prefix = match modifier {
+                                nsl_ast::decl::FieldModifier::Plain => "",
+                                nsl_ast::decl::FieldModifier::Param => "param ",
+                                nsl_ast::decl::FieldModifier::Buffer => "buffer ",
+                            };
+                            layer.push(format!("{prefix}{}:{}", self.sym(name), self.ty(type_ann)));
                             if let Some(i) = init {
                                 layer.push(self.expr(i));
                             }
                             node("layer", &layer)
                         }
                         ModelMember::Method(f, decorators) => {
-                            let mut method = decorators
+                            let mut method = self
+                                .arena
+                                .decorators(decorators)
                                 .iter()
                                 .map(|d| self.decorator(d))
                                 .collect::<Vec<_>>();
-                            method.push(self.fn_def(f));
+                            method.push(self.fn_def(&f));
                             node("method", &method)
                         }
                     });
@@ -444,9 +494,9 @@ impl Printer<'_> {
             }
             StmtKind::StructDef(d) => {
                 let mut parts = vec![self.sym(d.name)];
-                parts.extend(d.fields.iter().map(|f| {
-                    let mut s = format!("{}:{}", self.sym(f.name), self.ty(&f.type_ann));
-                    if let Some(v) = &f.default {
+                parts.extend(self.arena.struct_fields(d.fields).iter().map(|f| {
+                    let mut s = format!("{}:{}", self.sym(f.name), self.ty(f.type_ann));
+                    if let Some(v) = f.default {
                         s.push('=');
                         s.push_str(&self.expr(v));
                     }
@@ -456,12 +506,15 @@ impl Printer<'_> {
             }
             StmtKind::EnumDef(d) => {
                 let mut parts = vec![self.sym(d.name)];
-                parts.extend(d.variants.iter().map(|v| {
+                parts.extend(self.arena.enum_variants(d.variants).iter().map(|v| {
                     let mut s = self.sym(v.name);
                     if !v.fields.is_empty() {
-                        s.push_str(&format!("({})", join(&v.fields, |t| self.ty(t))));
+                        s.push_str(&format!(
+                            "({})",
+                            join(self.arena.types(v.fields), |&t| self.ty(t))
+                        ));
                     }
-                    if let Some(val) = &v.value {
+                    if let Some(val) = v.value {
                         s.push('=');
                         s.push_str(&self.expr(val));
                     }
@@ -475,12 +528,12 @@ impl Printer<'_> {
                 elif_clauses,
                 else_block,
             } => {
-                let mut parts = vec![self.expr(condition), self.block(then_block)];
-                for (c, b) in elif_clauses {
-                    parts.push(node("elif", &[self.expr(c), self.block(b)]));
+                let mut parts = vec![self.expr(condition), self.block(&then_block)];
+                for (c, b) in self.arena.elifs(elif_clauses) {
+                    parts.push(node("elif", &[self.expr(*c), self.block(b)]));
                 }
                 if let Some(b) = else_block {
-                    parts.push(node("else", &[self.block(b)]));
+                    parts.push(node("else", &[self.block(&b)]));
                 }
                 node("if", &parts)
             }
@@ -490,10 +543,10 @@ impl Printer<'_> {
                 body,
             } => node(
                 "for",
-                &[self.pat(pattern), self.expr(iterable), self.block(body)],
+                &[self.pat(pattern), self.expr(iterable), self.block(&body)],
             ),
             StmtKind::While { condition, body } => {
-                node("while", &[self.expr(condition), self.block(body)])
+                node("while", &[self.expr(condition), self.block(&body)])
             }
             StmtKind::WhileLet {
                 pattern,
@@ -501,18 +554,37 @@ impl Printer<'_> {
                 body,
             } => node(
                 "whilelet",
-                &[self.pat(pattern), self.expr(expr), self.block(body)],
+                &[self.pat(pattern), self.expr(expr), self.block(&body)],
             ),
             StmtKind::Match { subject, arms } => {
                 let mut parts = vec![self.expr(subject)];
-                parts.extend(arms.iter().map(|a| self.arm(a)));
+                parts.extend(self.arena.match_arms(arms).iter().map(|a| self.arm(a)));
                 node("match", &parts)
             }
             StmtKind::Break => "(break)".to_string(),
             StmtKind::Continue => "(continue)".to_string(),
             StmtKind::Return(v) => node(
                 "return",
-                &[v.as_ref().map_or(String::new(), |e| self.expr(e))],
+                &[v.map_or(String::new(), |e| self.expr(e))],
+            ),
+            StmtKind::Fail(v) => node("fail", &[self.expr(v)]),
+            StmtKind::Provide { providers, body } => {
+                let ps = join(self.arena.providers(providers), |p| {
+                    if p.args.is_empty() {
+                        self.sym(p.name)
+                    } else {
+                        format!(
+                            "{}({})",
+                            self.sym(p.name),
+                            join(self.arena.args(p.args), |a| self.arg(a))
+                        )
+                    }
+                });
+                node("provide", &[format!("{{{ps}}}"), self.block(&body)])
+            }
+            StmtKind::WithGrad { enabled, body } => node(
+                if enabled { "with_grad" } else { "with_no_grad" },
+                &[self.block(&body)],
             ),
             StmtKind::Assign { target, op, value } => {
                 let head = match op {
@@ -527,7 +599,10 @@ impl Printer<'_> {
                 node(head, &[self.expr(target), self.expr(value)])
             }
             StmtKind::Import(i) => {
-                let mut parts = vec![self.path(&i.path), self.import_items(&i.items)];
+                let mut parts = vec![
+                    self.path(self.arena.symbols(i.path)),
+                    self.import_items(&i.items),
+                ];
                 if let Some(a) = i.alias {
                     parts.push(format!("as {}", self.sym(a)));
                 }
@@ -535,7 +610,10 @@ impl Printer<'_> {
             }
             StmtKind::FromImport(i) => node(
                 "from",
-                &[self.path(&i.module_path), self.import_items(&i.items)],
+                &[
+                    self.path(self.arena.symbols(i.module_path)),
+                    self.import_items(&i.items),
+                ],
             ),
             StmtKind::TrainBlock(_) => "(train)".to_string(),
             StmtKind::DistillBlock(_) => "(distill)".to_string(),
@@ -546,7 +624,12 @@ impl Printer<'_> {
             StmtKind::DatatypeDef(_) => "(datatype)".to_string(),
             StmtKind::ServeBlock(_) => "(serve)".to_string(),
             StmtKind::Decorated { decorators, stmt } => {
-                let mut parts: Vec<String> = decorators.iter().map(|d| self.decorator(d)).collect();
+                let mut parts: Vec<String> = self
+                    .arena
+                    .decorators(decorators)
+                    .iter()
+                    .map(|d| self.decorator(d))
+                    .collect();
                 parts.push(self.stmt(stmt));
                 node("decorated", &parts)
             }
@@ -560,7 +643,7 @@ impl Printer<'_> {
             ImportItems::Glob => "*".to_string(),
             ImportItems::Named(named) => format!(
                 "{{{}}}",
-                join(named, |i| match i.alias {
+                join(self.arena.import_items(*named), |i| match i.alias {
                     Some(a) => format!("{} as {}", self.sym(i.name), self.sym(a)),
                     None => self.sym(i.name),
                 })

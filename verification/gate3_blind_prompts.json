@@ -1,0 +1,126 @@
+{
+  "schema_version": 1,
+  "description": "Blind zero-shot evaluation prompts for an unprimed agent given only SKILL.md, llms.txt, and `nsl guide/map/show`. Contains zero .nsl solution code.",
+  "evaluation_protocol": {
+    "allowed_references": [
+      "SKILL.md",
+      "llms.txt",
+      "nsl guide",
+      "nsl map",
+      "nsl show"
+    ],
+    "forbidden_references": [
+      "verification/blind_tasks/*.nsl",
+      "crates/**",
+      "examples/**",
+      "tests/**"
+    ],
+    "pass_criteria": "First-try pass on `nsl check` and `nsl run`/`nsl test` (or expected non-zero `nsl check --format=json` exit on negative tasks)."
+  },
+  "tasks": [
+    {
+      "id": "task01_tensor_shapes",
+      "category": "tensor_shapes",
+      "prompt": "Write an NSL program that defines a statically shape-and-dtype-annotated function taking a [2, 4] f32 tensor and a [4, 3] f32 tensor and returning their [2, 3] f32 matrix product. Call it on an all-ones [2, 4] tensor and a [4, 3] tensor filled with 2.0, assert the output is close to a [2, 3] tensor filled with 8.0, transpose it to [3, 2], reshape to [6] and verify values equal 8.0, then construct a 0..6 sequence reshaped to [2, 3], slice columns 0..2 along axis 1, assert it equals [[0.0, 1.0], [3.0, 4.0]], and print TASK01_PASS.",
+      "verification": {
+        "mode": "check_and_run",
+        "expect_exit": 0,
+        "expect_stdout": "TASK01_PASS"
+      }
+    },
+    {
+      "id": "task02_shape_errors",
+      "category": "tensor_shapes_negative",
+      "prompt": "Write an NSL file that intentionally contains two static shape errors: (1) matrix multiplication between a [3, 4] zero tensor and a [5, 2] zero tensor, and (2) an explicit [2, 2] f32 tensor type annotation assigned a [3, 3] all-ones tensor. Verify that static checking with JSON diagnostics fails cleanly.",
+      "verification": {
+        "mode": "check_negative",
+        "expect_exit_nonzero": true,
+        "expect_json_diagnostics": true
+      }
+    },
+    {
+      "id": "task03_model_composition",
+      "category": "models",
+      "prompt": "Write an NSL program that composes a residual MLP model parameterized by hidden dimension and intermediate width using standard-library RMSNorm and Linear sub-models, declaring all trainable sub-models as parameters and a scalar [1] f32 scaling factor of 1.0 as a non-trainable buffer. Run a forward pass on a [2, 4] all-ones input, save the model to a file, instantiate a fresh model of the same dimensions, load the saved weights into it, assert both forward outputs match within 1e-4, and print TASK03_PASS.",
+      "verification": {
+        "mode": "check_and_run",
+        "expect_exit": 0,
+        "expect_stdout": "TASK03_PASS"
+      }
+    },
+    {
+      "id": "task04_autodiff_grad",
+      "category": "autodiff",
+      "prompt": "Write an NSL program that constructs a [2, 3] tensor filled with 1.5, a [3, 2] weight tensor filled with 0.5, and a [2, 2] target tensor filled with 2.0 created inside a no-gradient scope. Compute the reverse-mode gradient of sum(silu(x @ w) * target) with respect to w, numerically verify entry (0, 0) via central finite differences (eps=0.001, evaluations inside a no-gradient scope) to within 0.02, and print TASK04_PASS.",
+      "verification": {
+        "mode": "check_and_run",
+        "expect_exit": 0,
+        "expect_stdout": "TASK04_PASS"
+      }
+    },
+    {
+      "id": "task05_effects_errors",
+      "category": "effects_negative",
+      "prompt": "Write a negative-test NSL file defining a function explicitly annotated as having an empty capability requirement set that attempts to perform console output inside its body, and call it. Static checking must reject it with an undeclared-effect error.",
+      "verification": {
+        "mode": "check_negative",
+        "expect_exit_nonzero": true,
+        "expect_json_diagnostics": true,
+        "expect_error_code": "E0401"
+      }
+    },
+    {
+      "id": "task06_data_loading",
+      "category": "data_loading",
+      "prompt": "Write an NSL program that memory-maps the uint16 token binary at `assets/tiny_tokens.bin` (dtype tag 3), wraps it in a DataLoader with batch_size=2, seq_len=16, shuffle=false, drop_last=true, iterates all batches asserting each batch's input_ids and labels have shape [2, 16], asserts at least one batch was yielded, prints the batch count, and prints TASK06_PASS.",
+      "assets": [
+        "verification/blind_tasks/assets/tiny_tokens.bin"
+      ],
+      "verification": {
+        "mode": "check_and_run",
+        "expect_exit": 0,
+        "expect_stdout": "TASK06_PASS"
+      }
+    },
+    {
+      "id": "task07_training_loop",
+      "category": "training_loop",
+      "prompt": "Write an NSL program defining a linear regression model with a [3, 1] all-ones trainable parameter, and train it for 8 epochs against a [4, 3] all-ones input and [4, 1] all-zeros target using MSE loss, AdamW (lr=0.05, weight_decay=0.0), warmup_cosine scheduler (warmup_steps=2, total_steps=8, min_lr=0.005), and grad_clip=1.0. Record the step-1 loss and final loss via callbacks, assert the final loss is strictly less than the initial loss, and print TASK07_PASS.",
+      "verification": {
+        "mode": "check_and_run",
+        "expect_exit": 0,
+        "expect_stdout": "TASK07_PASS"
+      }
+    },
+    {
+      "id": "task08_modules_imports",
+      "category": "modules",
+      "prompt": "Write a two-file NSL module task: (1) a helper module defining a parameterized scaling-normalization model that takes dim and factor, holds a trainable RMSNorm sub-model and scalar factor, and returns normalized input multiplied by factor; and (2) a main module importing that model plus `clamp` from the standard-library math module, verifying `clamp(5.0, 0.0, 3.0)` equals 3.0 and the helper model forward output on a [2, 4] tensor filled with 3.0 (dim=4, factor=2.5) matches 2.5 across all elements, then printing TASK08_PASS.",
+      "verification": {
+        "mode": "check_and_run",
+        "expect_exit": 0,
+        "expect_stdout": "TASK08_PASS"
+      }
+    },
+    {
+      "id": "task09_cli_workflow",
+      "category": "cli",
+      "prompt": "Write a clean, properly formatted NSL file containing two unit-test functions (one verifying 2x2 matrix multiplication with an identity matrix, one verifying RMSNorm on a [2, 4] tensor filled with 5.0 against unit weights) plus a top-level print of TASK09_PASS. The file must pass `nsl check --format=json`, `nsl test`, exit code 2 on `nsl test --filter` with a non-matching name, `nsl fmt --check`, and `nsl build` + native binary execution.",
+      "verification": {
+        "mode": "cli_suite",
+        "expect_exit": 0,
+        "expect_stdout": "TASK09_PASS"
+      }
+    },
+    {
+      "id": "task10_safetensors_linear",
+      "category": "interop_linear_types",
+      "prompt": "Write an NSL program that creates a [3, 4] tensor filled with 1.25 and a 4-element sequence tensor 0..4, packs them into a dictionary, saves them to a SafeTensors file, reloads the SafeTensors file, asserts both reloaded tensors match the originals within 1e-4, and prints TASK10_PASS. The file must pass linear-ownership checking (`nsl check --linear-types`) and execute cleanly.",
+      "verification": {
+        "mode": "check_linear_and_run",
+        "expect_exit": 0,
+        "expect_stdout": "TASK10_PASS"
+      }
+    }
+  ]
+}

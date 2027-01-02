@@ -28,7 +28,6 @@
 //! tensor in a model field calls [`nsl_train_param_written`], which does
 //! nothing while no such block runs.
 
-use std::cell::RefCell;
 use std::collections::{HashMap, HashSet};
 use std::ffi::{CStr, c_char};
 
@@ -47,7 +46,7 @@ const AFTER_BACKWARD: i8 = 1;
 /// accumulators of a deferred window under `--source-ad`.
 const AFTER_BACKWARD_BY_PATH: i8 = 2;
 
-struct TrainParams {
+pub(crate) struct TrainParams {
     /// The block's `param_list`, which a gradient list is aligned with.
     param_list: i64,
     /// Per parameter path: the address of its field, or 0 once it is no longer
@@ -79,11 +78,6 @@ struct TrainParams {
     /// One reference on each tensor that passed through a followed field
     /// since the last sync (see [`TrainParams::keep`]).
     lent: Vec<i64>,
-}
-
-thread_local! {
-    /// The running train blocks, innermost last.
-    static ACTIVE: RefCell<Vec<*mut TrainParams>> = const { RefCell::new(Vec::new()) };
 }
 
 fn field(slot: i64) -> *mut i64 {
@@ -591,8 +585,8 @@ impl TrainParams {
 /// The train backward reached the parameter `param`: a gradient that happens
 /// to be zero (an adapter whose other half is zero) does not make it state.
 pub(crate) fn reached(param: i64) {
-    ACTIVE.with(|a| {
-        for &ptr in a.borrow().iter() {
+    crate::context::with_active_train_params(|a| {
+        for &ptr in a.iter() {
             // SAFETY: live until `nsl_train_params_free` takes it off the list.
             let train = unsafe { &mut *ptr };
             if train.tensors.contains(&param) {
@@ -649,7 +643,7 @@ pub extern "C" fn nsl_train_params_new(
         windowed: windowed != 0,
         lent: Vec::new(),
     }));
-    ACTIVE.with(|a| a.borrow_mut().push(train));
+    crate::context::with_active_train_params_mut(|a| a.push(train));
     train as i64
 }
 
@@ -710,7 +704,7 @@ pub extern "C" fn nsl_train_params_sync(handle: i64, slots: i64, grads: i64, aft
 #[unsafe(no_mangle)]
 pub extern "C" fn nsl_train_params_free(handle: i64) {
     let ptr = handle as *mut TrainParams;
-    ACTIVE.with(|a| a.borrow_mut().retain(|&t| t != ptr));
+    crate::context::with_active_train_params_mut(|a| a.retain(|&t| t != ptr));
     // SAFETY: from `Box::into_raw`, freed once.
     let train = unsafe { Box::from_raw(ptr) };
     for &p in &train.params {
@@ -728,8 +722,8 @@ const UPDATE: i8 = 2;
 /// block's parameter together (see [`TrainParams::written`]).
 #[unsafe(no_mangle)]
 pub extern "C" fn nsl_train_param_written(slot: i64, flags: i8) {
-    ACTIVE.with(|a| {
-        for &ptr in a.borrow().iter().rev() {
+    crate::context::with_active_train_params(|a| {
+        for &ptr in a.iter().rev() {
             // SAFETY: live until `nsl_train_params_free` takes it off the list.
             let train = unsafe { &mut *ptr };
             if train.written(slot, flags & BY_METHOD != 0, flags & UPDATE != 0) {

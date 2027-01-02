@@ -85,6 +85,7 @@ impl Compiler<'_> {
         // resolver at least guarantees the keys are well-formed and the
         // namespace closed.
         let pipe_cfg = nsl_semantic::train_config::resolve_train_config(
+            &self.arena,
             train,
             &|sym| self.resolve_sym(sym).to_string(),
             nsl_semantic::train_config::TrainConfigPurpose::UserTrainBlock,
@@ -118,8 +119,16 @@ impl Compiler<'_> {
         // gaps: its private kwarg copy lacked adamw_lr/ns_steps arms and
         // had no Muon spec-default backfill, so the same source trained
         // differently under @pipeline.
-        let optim_cfg = nsl_semantic::optim_config::resolve_optim_config(
-            &train.sections,
+        let header_optimizer = self
+            .arena
+            .args(train.config)
+            .iter()
+            .find(|a| a.name.is_some_and(|n| self.resolve_sym(n) == "optimizer"))
+            .map(|a| a.value);
+        let optim_cfg = nsl_semantic::optim_config::resolve_optim_config_with_header(
+            &self.arena,
+            header_optimizer,
+            train.sections,
             train.span,
             &|sym| self.resolve_sym(sym).to_string(),
             nsl_semantic::train_config::TrainConfigPurpose::UserTrainBlock,
@@ -172,21 +181,23 @@ impl Compiler<'_> {
         let beta1_value: f64 = optim_cfg.optimizer.beta1;
         let beta2_value: f64 = optim_cfg.optimizer.beta2;
         let eps_value: f64 = optim_cfg.optimizer.eps;
-        let mut step_body: Option<(&nsl_ast::stmt::Block, nsl_ast::Symbol)> = None;
+        let mut step_body: Option<(nsl_ast::stmt::Block, nsl_ast::Symbol)> = None;
 
-        for section in &train.sections {
+        let sections: Vec<_> = self.arena.train_sections(train.sections).to_vec();
+        for section in &sections {
             match section {
                 TrainSection::Optimizer(_) => {
                     // Fully consumed by resolve_optim_config above.
                 }
                 TrainSection::Step { param, body } => {
-                    step_body = Some((body, *param));
+                    step_body = Some((*body, *param));
                 }
                 TrainSection::Data(stmts) => {
                     // See `compile_train_block::TrainSection::Data` for why
                     // the allowlisted config pairs are skipped.
+                    let stmts: Vec<_> = self.arena.stmts(*stmts).to_vec();
                     for stmt in stmts {
-                        if is_data_section_config_pair(stmt, self.interner) {
+                        if is_data_section_config_pair(&self.arena, stmt, self.interner) {
                             continue;
                         }
                         self.compile_stmt(builder, state, stmt)?;
@@ -196,7 +207,7 @@ impl Compiler<'_> {
                 // run once pre-training; eval:/distribute: refuse loudly
                 // instead of being silently dropped.
                 TrainSection::Stmt(s) => {
-                    self.compile_stmt(builder, state, s)?;
+                    self.compile_stmt(builder, state, *s)?;
                 }
                 TrainSection::Eval { .. } => {
                     return Err(CodegenError::new(
@@ -414,13 +425,25 @@ impl Compiler<'_> {
         self.compile_call_by_name(builder, "nsl_tape_begin", &[param_list])?;
 
         state.flags.in_tape_region = true;
-        for stmt in &step_body.stmts {
+        let step_stmts: Vec<_> = self.arena.stmts(step_body.stmts).to_vec();
+        let mut returned_loss: Option<cranelift_codegen::ir::Value> = None;
+        let last_idx = step_stmts.len().saturating_sub(1);
+        for (idx, stmt) in step_stmts.into_iter().enumerate() {
+            if idx == last_idx
+                && let nsl_ast::stmt::StmtKind::Return(Some(loss_expr)) =
+                    *self.arena.stmt_kind(stmt)
+            {
+                returned_loss = Some(self.compile_expr(builder, state, loss_expr)?);
+                break;
+            }
             self.compile_stmt(builder, state, stmt)?;
         }
         state.flags.in_tape_region = false;
 
-        // Find loss variable
-        let loss_val = {
+        // Find loss variable (trailing `return <expr>` or `loss = ...`)
+        let loss_val = if let Some(val) = returned_loss {
+            val
+        } else {
             let mut found = None;
             for (sym, (var, _)) in &state.variables {
                 if self.resolve_sym(*sym) == "loss" {
@@ -430,7 +453,7 @@ impl Compiler<'_> {
             }
             found.ok_or_else(|| {
                 CodegenError::new(
-                    "pipelined train step body must assign to a variable named 'loss'",
+                    "pipelined train step body must return loss or assign to a variable named 'loss'",
                 )
             })?
         };

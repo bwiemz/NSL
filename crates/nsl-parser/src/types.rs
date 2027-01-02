@@ -1,5 +1,5 @@
 use nsl_ast::types::*;
-use nsl_ast::{Span, Symbol};
+use nsl_ast::{ExprId, Span, Symbol, TypeExprId};
 use nsl_lexer::TokenKind;
 
 use crate::parser::Parser;
@@ -9,7 +9,7 @@ use crate::parser::Parser;
 /// `A | B` is refused: no value had a union type (an `int` could not be
 /// passed to an `int | float` parameter), so an annotation that used one
 /// could only make its line an error.
-pub fn parse_type(p: &mut Parser) -> TypeExpr {
+pub fn parse_type(p: &mut Parser) -> TypeExprId {
     let ty = parse_primary_type(p);
     if p.at(&TokenKind::Bar) {
         let bar = p.current_span();
@@ -25,17 +25,19 @@ pub fn parse_type(p: &mut Parser) -> TypeExpr {
 ///
 /// Every nested type (`[T]`, `&T`, generic arguments, ...) comes back
 /// through here, so this is where type nesting is counted.
-pub fn parse_primary_type(p: &mut Parser) -> TypeExpr {
+pub fn parse_primary_type(p: &mut Parser) -> TypeExprId {
     if !p.enter_nesting("type") {
-        return error_type(p, p.current_span());
+        let span = p.current_span();
+        return error_type(p, span);
     }
     let start = p.current_span();
     let kind = parse_type_kind(p, start);
     p.leave_nesting();
-    p.ty(kind, p.since(start))
+    let span = p.since(start);
+    p.ty(kind, span)
 }
 
-fn error_type(p: &mut Parser, span: Span) -> TypeExpr {
+fn error_type(p: &mut Parser, span: Span) -> TypeExprId {
     let name = p.intern("error");
     p.ty(TypeExprKind::Named(name), span)
 }
@@ -51,11 +53,13 @@ fn parse_type_kind(p: &mut Parser, start: Span) -> TypeExprKind {
                 return if text == "_" { TypeExprKind::Wildcard } else { TypeExprKind::Named(name) };
             }
             match text.as_str() {
-                "Tensor" | "Param" | "Buffer" => parse_tensor_type(p, &text),
+                "Tensor" => parse_tensor_type(p),
+                "Param" | "Buffer" => parse_legacy_param_or_buffer(p, &text, start),
                 "Sparse" => refuse_sparse_type(p, start),
                 _ => {
                     let args = p.comma_list(&TokenKind::Gt, parse_type);
                     p.expect(&TokenKind::Gt);
+                    let args = p.arena.alloc_types(args);
                     TypeExprKind::Generic { name, args }
                 }
             }
@@ -78,14 +82,15 @@ fn parse_type_kind(p: &mut Parser, start: Span) -> TypeExprKind {
                 );
             }
             let inner = parse_primary_type(p);
-            if matches!(inner.kind, TypeExprKind::Borrow(_)) {
+            if matches!(p.arena.type_kind(inner), TypeExprKind::Borrow(_)) {
+                let inner_span = p.arena.type_span(inner);
                 p.error(
                     "nested borrows (`&&T`) are not supported — use a single `&T` borrow",
-                    start.merge(inner.span),
+                    start.merge(inner_span),
                     "remove the extra `&`",
                 );
             }
-            TypeExprKind::Borrow(Box::new(inner))
+            TypeExprKind::Borrow(inner)
         }
 
         // Tuple `(A, B)` or function `(A, B) -> C`
@@ -93,8 +98,9 @@ fn parse_type_kind(p: &mut Parser, start: Span) -> TypeExprKind {
             p.advance();
             let params = p.comma_list(&TokenKind::RightParen, parse_type);
             p.expect(&TokenKind::RightParen);
+            let params = p.arena.alloc_types(params);
             if p.eat(&TokenKind::Arrow) {
-                TypeExprKind::Function { params, ret: Box::new(parse_type(p)) }
+                TypeExprKind::Function { params, ret: parse_type(p) }
             } else {
                 TypeExprKind::Tuple(params)
             }
@@ -103,12 +109,13 @@ fn parse_type_kind(p: &mut Parser, start: Span) -> TypeExprKind {
         // Fixed-size array: [Type; N]
         TokenKind::LeftBracket => {
             p.advance();
-            let element_type = Box::new(parse_type(p));
+            let element_type = parse_type(p);
             p.expect(&TokenKind::Semicolon);
             let size = match p.peek() {
                 TokenKind::IntLiteral(n) => {
+                    let n = *n;
                     p.advance();
-                    *n
+                    n
                 }
                 _ => {
                     p.error(
@@ -131,21 +138,40 @@ fn parse_type_kind(p: &mut Parser, start: Span) -> TypeExprKind {
     }
 }
 
-/// `Tensor<[shape], dtype, device>`, `Param<[shape], dtype>` or
-/// `Buffer<[shape], dtype>`, after the `<`.
-fn parse_tensor_type(p: &mut Parser, name: &str) -> TypeExprKind {
+/// `Tensor<[shape], dtype, device>` after the `<`.
+fn parse_tensor_type(p: &mut Parser) -> TypeExprKind {
     p.expect(&TokenKind::LeftBracket);
     let shape = p.comma_list(&TokenKind::RightBracket, parse_dim);
     p.expect(&TokenKind::RightBracket);
     p.expect(&TokenKind::Comma);
     let (dtype, _) = p.expect_ident();
-    let device = (name == "Tensor" && p.eat(&TokenKind::Comma)).then(|| parse_device(p));
+    let device = p.eat(&TokenKind::Comma).then(|| parse_device(p));
     p.expect(&TokenKind::Gt);
-    match name {
-        "Tensor" => TypeExprKind::Tensor { shape, dtype, device },
-        "Param" => TypeExprKind::Param { shape, dtype },
-        _ => TypeExprKind::Buffer { shape, dtype },
-    }
+    let shape = p.arena.alloc_dims(shape);
+    TypeExprKind::Tensor { shape, dtype, device }
+}
+
+/// Refuse legacy `Param<[shape], dtype>` and `Buffer<[shape], dtype>` with an
+/// actionable suggestion, recovering as `Tensor<[shape], dtype>`.
+fn parse_legacy_param_or_buffer(p: &mut Parser, kind: &str, start: Span) -> TypeExprKind {
+    let ty = parse_tensor_type(p);
+    let full_span = p.since(start);
+    let modifier = if kind == "Param" { "param" } else { "buffer" };
+    p.error_with(
+        "E0202",
+        "syntax.removed_param_buffer_type",
+        format!(
+            "`{kind}<...>` was replaced by canonical `Tensor<[...], dtype>` with `{modifier}` field modifier in `model`"
+        ),
+        full_span,
+        &format!("use `{modifier} name: Tensor<...>` in models or `Tensor<...>` in signatures"),
+        Some(nsl_errors::Suggestion::new(
+            start,
+            "Tensor",
+            format!("replace `{kind}` with `Tensor` (and `{modifier}` on model fields)"),
+        )),
+    );
+    ty
 }
 
 /// `Sparse<[shape], dtype, format>` was a type no value could have: the
@@ -171,8 +197,9 @@ fn refuse_sparse_type(p: &mut Parser, start: Span) -> TypeExprKind {
     TypeExprKind::Wildcard
 }
 
-/// `768`, `batch`, `heads=12`, `batch="B"`, `seq < 4096` or `_`
+/// `768`, `batch`, `heads=12`, `seq < 4096` or `_`
 fn parse_dim(p: &mut Parser) -> DimExpr {
+    let start = p.current_span();
     let token = p.peek();
     match token {
         TokenKind::IntLiteral(v) => {
@@ -186,16 +213,41 @@ fn parse_dim(p: &mut Parser) -> DimExpr {
                 return DimExpr::Wildcard;
             }
             if p.eat(&TokenKind::Eq) {
-                let value = match p.peek() {
-                    TokenKind::StringLiteral(s) => Some(DimValue::String(s.clone())),
-                    TokenKind::IntLiteral(v) => Some(DimValue::Int(*v)),
-                    _ => {
-                        p.error_expected("string or integer after '=' in dimension", "expected value");
-                        None
+                match p.peek() {
+                    TokenKind::StringLiteral(s) => {
+                        let s = s.clone();
+                        let replacement = if s.chars().all(|c| c.is_ascii_alphanumeric() || c == '_') && !s.is_empty() {
+                            s.clone()
+                        } else {
+                            p.interner.resolve(name.0).unwrap_or("D").to_string()
+                        };
+                        p.advance();
+                        let span = p.since(start);
+                        p.error_with(
+                            "E0201",
+                            "syntax.legacy_string_dim",
+                            "string-named dimensions (`dim=\"Name\"`) were removed; use a bare symbolic dimension like `B` or `S`",
+                            span,
+                            "legacy string dimension",
+                            Some(nsl_errors::Suggestion::new(
+                                span,
+                                replacement.clone(),
+                                "replace with bare symbolic dimension",
+                            )),
+                        );
+                        DimExpr::Symbolic(p.intern(&replacement))
                     }
-                };
-                p.advance();
-                value.map_or(DimExpr::Symbolic(name), |value| DimExpr::Named { name, value })
+                    TokenKind::IntLiteral(v) => {
+                        let v = *v;
+                        p.advance();
+                        DimExpr::Named { name, value: DimValue::Int(v) }
+                    }
+                    _ => {
+                        p.error_expected("integer after '=' in dimension", "expected value");
+                        p.advance();
+                        DimExpr::Symbolic(name)
+                    }
+                }
             } else if p.eat(&TokenKind::Lt) {
                 let bound = match p.peek() {
                     TokenKind::IntLiteral(v) => Some(*v),
@@ -220,11 +272,11 @@ fn parse_dim(p: &mut Parser) -> DimExpr {
 
 /// `cpu`, `cuda`, `cuda(0)`, `metal`, `rocm`, `npu<Target>`
 fn parse_device(p: &mut Parser) -> DeviceExpr {
-    fn index(p: &mut Parser) -> Option<Box<nsl_ast::expr::Expr>> {
+    fn index(p: &mut Parser) -> Option<ExprId> {
         p.eat(&TokenKind::LeftParen).then(|| {
             let index = crate::expr::parse_expr(p);
             p.expect(&TokenKind::RightParen);
-            Box::new(index)
+            index
         })
     }
 
@@ -232,6 +284,7 @@ fn parse_device(p: &mut Parser) -> DeviceExpr {
         p.error_expected("device", "expected device");
         return DeviceExpr::Cpu;
     };
+    let sym = *sym;
     let name = p.word().to_string();
     p.advance();
     match name.as_str() {
@@ -245,32 +298,35 @@ fn parse_device(p: &mut Parser) -> DeviceExpr {
             p.expect(&TokenKind::Gt);
             target
         } else {
-            (*sym).into()
+            sym.into()
         }),
     }
 }
 
 /// Parse a type expression, but reject borrow types (`&T`) with an error.
 /// Used for return type positions where borrows cannot escape.
-pub fn parse_type_no_borrow(p: &mut Parser) -> TypeExpr {
+pub fn parse_type_no_borrow(p: &mut Parser) -> TypeExprId {
     let ty = parse_type(p);
-    reject_borrow_in_type(&ty, p);
+    reject_borrow_in_type(ty, p);
     ty
 }
 
 /// Refuse a borrow anywhere in `ty`, so that `(int, &str)` or `() -> &int` in
 /// return position is caught too. The parameters of a function type may be
 /// borrows.
-fn reject_borrow_in_type(ty: &TypeExpr, p: &mut Parser) {
-    match &ty.kind {
+fn reject_borrow_in_type(ty: TypeExprId, p: &mut Parser) {
+    let kind = *p.arena.type_kind(ty);
+    let span = p.arena.type_span(ty);
+    match kind {
         TypeExprKind::Borrow(_) => p.error(
             "borrow types (`&T`) cannot appear in return position — borrows cannot escape function scope",
-            ty.span,
+            span,
             "borrow in return type",
         ),
         TypeExprKind::Tuple(types) | TypeExprKind::Generic { args: types, .. } => {
-            for ty in types {
-                reject_borrow_in_type(ty, p);
+            let items: Vec<TypeExprId> = p.arena.types(types).to_vec();
+            for t in items {
+                reject_borrow_in_type(t, p);
             }
         }
         TypeExprKind::Function { ret, .. } => reject_borrow_in_type(ret, p),
@@ -282,26 +338,28 @@ fn reject_borrow_in_type(ty: &TypeExpr, p: &mut Parser) {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use nsl_ast::AstArena;
     use nsl_ast::types::TypeExprKind;
     use nsl_errors::FileId;
     use nsl_lexer;
 
-    fn parse_type_str(src: &str) -> (TypeExpr, Vec<nsl_errors::Diagnostic>) {
+    fn parse_type_str(src: &str) -> (AstArena, TypeExprId, Vec<nsl_errors::Diagnostic>) {
         let mut interner = nsl_lexer::Interner::new();
         let (tokens, _) = nsl_lexer::tokenize(src, FileId(0), &mut interner);
         let mut p = crate::parser::Parser::new(&tokens, &mut interner);
         let ty = parse_type(&mut p);
-        let diags = p.diagnostics;
-        (ty, diags)
+        let arena = std::mem::take(&mut p.arena);
+        let diags = p.finish();
+        (arena, ty, diags)
     }
 
     #[test]
     fn test_parse_borrow_named_type() {
-        let (ty, diags) = parse_type_str("&int");
+        let (arena, ty, diags) = parse_type_str("&int");
         assert!(diags.is_empty(), "unexpected diagnostics: {:?}", diags);
-        match &ty.kind {
+        match arena.type_kind(ty) {
             TypeExprKind::Borrow(inner) => {
-                assert!(matches!(inner.kind, TypeExprKind::Named(_)));
+                assert!(matches!(arena.type_kind(*inner), TypeExprKind::Named(_)));
             }
             other => panic!("expected Borrow, got {:?}", other),
         }
@@ -309,11 +367,11 @@ mod tests {
 
     #[test]
     fn test_parse_borrow_tensor_type() {
-        let (ty, diags) = parse_type_str("&Tensor<[4], f32>");
+        let (arena, ty, diags) = parse_type_str("&Tensor<[4], f32>");
         assert!(diags.is_empty(), "unexpected diagnostics: {:?}", diags);
-        match &ty.kind {
+        match arena.type_kind(ty) {
             TypeExprKind::Borrow(inner) => {
-                assert!(matches!(inner.kind, TypeExprKind::Tensor { .. }));
+                assert!(matches!(arena.type_kind(*inner), TypeExprKind::Tensor { .. }));
             }
             other => panic!("expected Borrow(Tensor), got {:?}", other),
         }
@@ -321,9 +379,9 @@ mod tests {
 
     #[test]
     fn test_parse_non_borrow_type() {
-        let (ty, diags) = parse_type_str("Tensor<[4], f32>");
+        let (arena, ty, diags) = parse_type_str("Tensor<[4], f32>");
         assert!(diags.is_empty(), "unexpected diagnostics: {:?}", diags);
-        assert!(matches!(ty.kind, TypeExprKind::Tensor { .. }));
+        assert!(matches!(arena.type_kind(ty), TypeExprKind::Tensor { .. }));
     }
 
     #[test]
@@ -333,7 +391,7 @@ mod tests {
         let mut p = crate::parser::Parser::new(&tokens, &mut interner);
         let ty = parse_type_no_borrow(&mut p);
         assert!(
-            matches!(ty.kind, TypeExprKind::Borrow(_)),
+            matches!(p.arena.type_kind(ty), TypeExprKind::Borrow(_)),
             "should still parse the borrow"
         );
         assert!(

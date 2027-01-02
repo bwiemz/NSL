@@ -16,8 +16,8 @@
 # weight-loading plumbing.
 
 model Linear:
-    w: Tensor<[1], f32> = ones([1])
-    b: Tensor<[1], f32> = zeros([1])
+    param w: Tensor<[1], f32> = ones([1])
+    param b: Tensor<[1], f32> = zeros([1])
 
     fn forward(self, x: Tensor<[1], f32>) -> Tensor<[1], f32>:
         return self.w * x + self.b

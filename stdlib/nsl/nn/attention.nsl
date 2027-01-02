@@ -18,13 +18,13 @@
 ## the first step, and almost no gradient reaches the query and key
 ## projections.
 model Attention(dim: int, num_heads: int):
-    q_proj: Tensor = randn([dim, dim]) * sqrt(full([1], 1.0 / float(dim)))
-    k_proj: Tensor = randn([dim, dim]) * sqrt(full([1], 1.0 / float(dim)))
-    v_proj: Tensor = randn([dim, dim]) * sqrt(full([1], 1.0 / float(dim)))
-    out_proj: Tensor = randn([dim, dim]) * sqrt(full([1], 1.0 / float(dim)))
-    _num_heads: Tensor = full([1], float(num_heads))
-    _head_dim: Tensor = full([1], float(dim) / float(num_heads))
-    _dim: Tensor = full([1], float(dim))
+    param q_proj: Tensor = randn([dim, dim]) * sqrt(full([1], 1.0 / float(dim)))
+    param k_proj: Tensor = randn([dim, dim]) * sqrt(full([1], 1.0 / float(dim)))
+    param v_proj: Tensor = randn([dim, dim]) * sqrt(full([1], 1.0 / float(dim)))
+    param out_proj: Tensor = randn([dim, dim]) * sqrt(full([1], 1.0 / float(dim)))
+    buffer _num_heads: Tensor = full([1], float(num_heads))
+    buffer _head_dim: Tensor = full([1], float(dim) / float(num_heads))
+    buffer _dim: Tensor = full([1], float(dim))
 
     fn forward(self, x: Tensor) -> Tensor:
         assert(x.ndim >= 2, "Attention: x must be [seq_len, dim] or [batch, seq_len, dim]")

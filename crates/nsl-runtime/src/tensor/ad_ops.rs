@@ -1807,6 +1807,7 @@ mod tests {
     use crate::tensor::creation::tensor_from_shape_list;
     use crate::list::{nsl_list_new, nsl_list_push};
     use crate::cpu::create_tensor_with_shape_rs_dtype;
+    #[cfg(feature = "cuda")]
     use crate::tensor::nsl_tensor_to_device;
 
     // Helper: create a 1D f32 tensor from a slice of values
@@ -2109,7 +2110,8 @@ mod tests {
     #[ignore = "requires CUDA GPU"]
     #[cfg(feature = "cuda")]
     fn test_gpu_ce_backward_matches_cpu_bounce() {
-        use crate::tensor::nsl_tensor_to_device;
+        #[cfg(feature = "cuda")]
+    use crate::tensor::nsl_tensor_to_device;
         let n = 5usize;
         let c = 7usize;
         let vals: Vec<f64> = (0..n * c).map(|i| ((i as f64) * 0.83).sin() * 2.0).collect();

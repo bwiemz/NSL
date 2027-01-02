@@ -7,10 +7,10 @@ from nsl.nn.attention import Attention
 ## One pre-norm transformer block: attention and MLP, each wrapped in a
 ## normalisation and a residual connection.
 model TransformerBlock(dim: int, num_heads: int):
-    norm1: LayerNorm = LayerNorm(dim)
-    attn: Attention = Attention(dim, num_heads)
-    norm2: LayerNorm = LayerNorm(dim)
-    mlp: MLP = MLP(dim, dim * 4, dim)
+    param norm1: LayerNorm = LayerNorm(dim)
+    param attn: Attention = Attention(dim, num_heads)
+    param norm2: LayerNorm = LayerNorm(dim)
+    param mlp: MLP = MLP(dim, dim * 4, dim)
 
     fn forward(self, x: Tensor) -> Tensor:
         let h = x + self.attn.forward(self.norm1.forward(x))

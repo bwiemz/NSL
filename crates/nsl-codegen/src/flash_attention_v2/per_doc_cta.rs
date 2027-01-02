@@ -670,7 +670,7 @@ pub fn synthesize_per_doc_cta_backward(
 // Tests
 // ---------------------------------------------------------------------------
 
-#[cfg(test)]
+#[cfg(all(test, feature = "experimental-csha"))]
 mod tests {
     use super::*;
     use crate::flash_attention::{FlashAttentionConfig, RopeStyle};

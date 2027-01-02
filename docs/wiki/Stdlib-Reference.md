@@ -282,19 +282,19 @@ have a standard deviation of about `dim`, the softmax is one-hot from
 the first step, and almost no gradient reaches the query and key
 projections.
 
-#### `q_proj: Tensor`
+#### `param q_proj: Tensor`
 
-#### `k_proj: Tensor`
+#### `param k_proj: Tensor`
 
-#### `v_proj: Tensor`
+#### `param v_proj: Tensor`
 
-#### `out_proj: Tensor`
+#### `param out_proj: Tensor`
 
-#### `_num_heads: Tensor`
+#### `buffer _num_heads: Tensor`
 
-#### `_head_dim: Tensor`
+#### `buffer _head_dim: Tensor`
 
-#### `_dim: Tensor`
+#### `buffer _dim: Tensor`
 
 #### `fn forward(self, x: Tensor) -> Tensor`
 
@@ -314,11 +314,11 @@ SwiGLU gated feed-forward network: `(silu(x @ W_gate) * (x @ W_up)) @ W_down`.
 `1/sqrt(2 * n_layers)` residual-stream depth scale. Configuration scalars
 live in plain scalar fields rather than 1-element tensors.
 
-#### `w_gate: Tensor`
+#### `param w_gate: Tensor`
 
-#### `w_up: Tensor`
+#### `param w_up: Tensor`
 
-#### `w_down: Tensor`
+#### `param w_down: Tensor`
 
 #### `_dropout_p: float`
 
@@ -353,17 +353,17 @@ Unlike `nsl.nn.gqa.GroupedQueryAttention`, this layer:
 
 #### `_dropout_p: float`
 
-#### `wq: Tensor`
+#### `param wq: Tensor`
 
-#### `wk: Tensor`
+#### `param wk: Tensor`
 
-#### `wv: Tensor`
+#### `param wv: Tensor`
 
-#### `wo: Tensor`
+#### `param wo: Tensor`
 
-#### `q_norm: RMSNorm`
+#### `param q_norm: RMSNorm`
 
-#### `k_norm: RMSNorm`
+#### `param k_norm: RMSNorm`
 
 #### `fn forward(self, x: Tensor, cos_emb: Tensor, sin_emb: Tensor, training: bool) -> Tensor`
 
@@ -391,13 +391,13 @@ time. `cos_emb`/`sin_emb` come from `RotaryEmbedding.cos_sin_offset(seq_len, off
 Pre-norm decoder transformer block:
 `x -> RMSNorm -> GQAttention (QK-Norm + RoPE) -> residual -> RMSNorm -> SwiGLUFFN -> residual`.
 
-#### `attn_norm: RMSNorm`
+#### `param attn_norm: RMSNorm`
 
-#### `attn: GQAttention`
+#### `param attn: GQAttention`
 
-#### `ffn_norm: RMSNorm`
+#### `param ffn_norm: RMSNorm`
 
-#### `ffn: SwiGLUFFN`
+#### `param ffn: SwiGLUFFN`
 
 #### `fn forward(self, x: Tensor, cos_emb: Tensor, sin_emb: Tensor, training: bool) -> Tensor`
 
@@ -453,15 +453,15 @@ documents share a row without attending across the boundary.
 
 #### `_dropout_p: float`
 
-#### `wq: Tensor`
+#### `param wq: Tensor`
 
-#### `wk: Tensor`
+#### `param wk: Tensor`
 
-#### `wv: Tensor`
+#### `param wv: Tensor`
 
-#### `wo: Tensor`
+#### `param wo: Tensor`
 
-#### `rope: RotaryEmbedding`
+#### `param rope: RotaryEmbedding`
 
 #### `fn forward(self, x: Tensor, training: bool) -> Tensor`
 
@@ -486,9 +486,9 @@ initialised `N(0, 1/in_features)`, so a unit-variance input gives a
 unit-variance output and a stack of these neither explodes nor
 vanishes at depth; the bias starts at zero.
 
-#### `w: Tensor`
+#### `param w: Tensor`
 
-#### `b: Tensor`
+#### `param b: Tensor`
 
 #### `fn forward(self, x: Tensor) -> Tensor`
 
@@ -498,7 +498,7 @@ A lookup table of `vocab_size` rows of width `embed_dim`, indexed by
 integer token ids. Rows are initialised `N(0, 0.02^2)`, the usual
 scale for token embeddings.
 
-#### `weight: Tensor`
+#### `param weight: Tensor`
 
 #### `fn forward(self, indices: Tensor) -> Tensor`
 
@@ -508,13 +508,13 @@ Two-layer feed-forward block with a GELU between them — the
 transformer position-wise MLP. `hidden` is conventionally 4x
 `in_features`. Each weight is initialised `N(0, 1/fan_in)`.
 
-#### `w1: Tensor`
+#### `param w1: Tensor`
 
-#### `b1: Tensor`
+#### `param b1: Tensor`
 
-#### `w2: Tensor`
+#### `param w2: Tensor`
 
-#### `b2: Tensor`
+#### `param b2: Tensor`
 
 #### `fn forward(self, x: Tensor) -> Tensor`
 
@@ -646,9 +646,9 @@ Normalisation layers.
 Layer normalisation over the last dimension, with a learned scale and
 shift. `eps` guards the variance under the square root.
 
-#### `weight: Tensor`
+#### `param weight: Tensor`
 
-#### `bias: Tensor`
+#### `param bias: Tensor`
 
 #### `eps: float`
 
@@ -659,7 +659,7 @@ shift. `eps` guards the variance under the square root.
 Root-mean-square normalisation: LayerNorm without the mean
 subtraction or the bias. Cheaper, and what modern LLMs use.
 
-#### `weight: Tensor`
+#### `param weight: Tensor`
 
 #### `eps: float`
 
@@ -684,7 +684,7 @@ are added to.
 `x` is `[seq_len, dim]` or a batch `[batch, seq_len, dim]`; every sequence
 of the batch gets the same positions. `seq_len` may not exceed `max_seq`.
 
-#### `pe: Tensor`
+#### `param pe: Tensor`
 
 #### `fn forward(self, x: Tensor) -> Tensor`
 
@@ -723,15 +723,15 @@ The `_`-prefixed fields are derived constants, not parameters — the
 prefix keeps them out of the trainable set, so they take no gradient,
 no optimizer moments and no weight decay.
 
-#### `inv_freq: Tensor`
+#### `buffer inv_freq: Tensor`
 
 #### `_dim: int`
 
 #### `_half_dim: int`
 
-#### `_cos_table: Tensor`
+#### `buffer _cos_table: Tensor`
 
-#### `_sin_table: Tensor`
+#### `buffer _sin_table: Tensor`
 
 #### `fn cos_table(self, seq_len: int) -> Tensor`
 
@@ -791,13 +791,13 @@ A single transformer block.
 One pre-norm transformer block: attention and MLP, each wrapped in a
 normalisation and a residual connection.
 
-#### `norm1: LayerNorm`
+#### `param norm1: LayerNorm`
 
-#### `attn: Attention`
+#### `param attn: Attention`
 
-#### `norm2: LayerNorm`
+#### `param norm2: LayerNorm`
 
-#### `mlp: MLP`
+#### `param mlp: MLP`
 
 #### `fn forward(self, x: Tensor) -> Tensor`
 
@@ -1043,9 +1043,9 @@ at zero so the adapter contributes an exact zero residual at initialization.
 Can be used directly in custom models or attached via
 `@freeze` + `@adapter(type=lora, target=["GQAttention.wq", ...], rank=16, alpha=32)`.
 
-#### `a: Tensor`
+#### `param a: Tensor`
 
-#### `b: Tensor`
+#### `param b: Tensor`
 
 #### `_scale: float`
 
@@ -1057,11 +1057,11 @@ Gated Low-Rank Adaptation residual branch:
 `delta(x) = gate * ((x @ A) @ B)` with a learned per-output channel gate.
 Matches the `@wrga(mode=auto, adapter=GatedLoRA, ...)` custom adapter contract.
 
-#### `a: Tensor`
+#### `param a: Tensor`
 
-#### `b: Tensor`
+#### `param b: Tensor`
 
-#### `gate: Tensor`
+#### `param gate: Tensor`
 
 #### `fn forward(self, x: Tensor) -> Tensor`
 

@@ -407,7 +407,7 @@ under the narrower `segment_masked && rope_q` gate).
 
 **Structural witnesses:** G15-2a (positive: `rope_q=true && csha.is_some()`
 emits `%rd_rope_cos` in prelude window) and G15-2b (negative: `rope_q=false`
-skips block) in `crates/nsl-codegen/tests/cycle15_backward_prelude_rope.rs`.
+skips block) in `crates/nsl-codegen/tests/core_suite/cycle15_backward_prelude_rope.rs`.
 Both GREEN.
 
 **Empirical verification:** Cycle-15 Task 3 GPU re-run on RTX 5070 Ti
@@ -424,7 +424,7 @@ R0 retirement HOLDS unconditionally.
 ## CYCLE 15 - BUG 1 (Tier B scalar backward): DEFERRED TO CYCLE 16
 
 **Triage protocol completed.** Ablation test infrastructure committed at
-`crates/nsl-codegen/tests/csha_cycle15_bug1_ablations.rs`. All four ablations
+`crates/nsl-codegen/tests/experimental_suite/csha_cycle15_bug1_ablations.rs`. All four ablations
 (A1-A4) compile cleanly under `cargo test --no-run` but GPU execution requires
 Blackwell hardware not available in this task session. Results below are
 STATIC-ANALYSIS-ONLY, not empirical GPU runs.
@@ -595,7 +595,7 @@ constraint, not a defect:
 
 **Date:** 2026-06-27
 **Branch:** `feat/csha-cycle16-multi-bug-closure`
-**Tests added:** `crates/nsl-codegen/tests/csha_cycle16_g16_2_g16_3_triage.rs` (6 structural tests)
+**Tests added:** `crates/nsl-codegen/tests/experimental_suite/csha_cycle16_g16_2_g16_3_triage.rs` (6 structural tests)
 
 ### G16-2: Path B CUDA_ERROR_ILLEGAL_ADDRESS -- RESOLVED (commit `2f62090e`)
 
@@ -951,7 +951,7 @@ untested.
 
 ### T4 — CLI decorator regression gates LANDED (commit `be68fd9c`, separate branch)
 
-`crates/nsl-cli/tests/csha_checkpoint_decorator_cli_e2e.rs` (180 LOC):
+`crates/nsl-cli/tests/experimental_suite/csha_checkpoint_decorator_cli_e2e.rs` (180 LOC):
 
 - **Test A:** `@csha(disable=true)` round-trips through `nsl build --csha-report`; asserts
   CSHA compilation report header is ABSENT in stderr. Empirically verified as LIVE
@@ -1131,7 +1131,7 @@ Recommend DEFER_C19 with refined hypothesis.
 
 Pure mechanical restoration from commit `6bc2ffa1`. Refactor commit `5049c2c2` had removed
 `--csha-report` and `--csha` from `CheckArgs`, breaking
-`crates/nsl-cli/tests/csha_check_report_cli.rs` (4 failing tests). Restoration:
+`crates/nsl-cli/tests/experimental_suite/csha_check_report_cli.rs` (4 failing tests). Restoration:
 
 - Added `csha: Option<String>` + `csha_report: bool` to `args::CheckArgs` (mirrors
   `BuildArgs:622/626`)

@@ -15,8 +15,8 @@
 from nsl.nn.losses import mse_loss
 
 model M:
-    w: Tensor = (arange(16).reshape([4, 4])) * 0.05
-    g: Tensor = ones([4])
+    param w: Tensor = (arange(16).reshape([4, 4])) * 0.05
+    param g: Tensor = ones([4])
 
     fn forward(self, x: Tensor) -> Tensor:
         let h = x @ self.w

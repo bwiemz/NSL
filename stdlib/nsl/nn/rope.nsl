@@ -49,7 +49,7 @@ model RotaryEmbedding(dim: int, max_seq_len: int, theta: float):
     # Using exp(-log(theta) * indices / dim) since ** is scalar-only.
     # Still needed by forward_with_positions(), whose positions are per-token
     # and therefore not a prefix of the cached table.
-    inv_freq: Tensor = exp(arange(0.0, float(dim), 2.0) * (-1.0 * log(theta) / float(dim)))
+    buffer inv_freq: Tensor = exp(arange(0.0, float(dim), 2.0) * (-1.0 * log(theta) / float(dim)))
     _dim: int = dim
     _half_dim: int = dim // 2
 
@@ -63,8 +63,8 @@ model RotaryEmbedding(dim: int, max_seq_len: int, theta: float):
     # (`is_trainable_param_leaf_name` in nsl-codegen), so they get no
     # gradient, no AdamW moments, and no weight decay — they are derived
     # constants, not weights.
-    _cos_table: Tensor = tensor_cos(rope_freq_table(dim, max_seq_len, theta))
-    _sin_table: Tensor = tensor_sin(rope_freq_table(dim, max_seq_len, theta))
+    buffer _cos_table: Tensor = tensor_cos(rope_freq_table(dim, max_seq_len, theta))
+    buffer _sin_table: Tensor = tensor_sin(rope_freq_table(dim, max_seq_len, theta))
 
     ## Gather the `[seq_len, dim]` cosine table for positions `0..seq_len`.
     ## Prefer `cos_table`/`sin_table` over `cos_sin` inside `--source-ad` train

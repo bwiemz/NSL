@@ -84,9 +84,8 @@ impl Compiler<'_> {
     ) -> PrimalFacts {
         let input_leaves: Vec<(crate::wengert::VarId, String)> = extractor
             .wengert_list()
-            .ops
             .iter()
-            .filter_map(|op| match &op.op {
+            .filter_map(|op| match op.op {
                 crate::wengert::PrimalOp::Input(name) => Some((op.result, name.clone())),
                 _ => None,
             })
@@ -115,12 +114,7 @@ impl Compiler<'_> {
                         Type::Borrow(inner) => inner.as_ref(),
                         other => other,
                     };
-                    matches!(
-                        inner,
-                        Type::Tensor { .. }
-                            | Type::Param { .. }
-                            | Type::Buffer { .. }
-                    )
+                    matches!(inner, Type::Tensor { .. })
                 })
             })
             .map(|sym| self.resolve_sym(*sym).to_string())
@@ -132,9 +126,9 @@ impl Compiler<'_> {
         // would refuse programs the defect cannot touch.
         let consumed_vars: std::collections::HashSet<crate::wengert::VarId> = extractor
             .wengert_list()
-            .ops
+            .inputs_pool
             .iter()
-            .flat_map(|op| op.inputs.iter().copied())
+            .copied()
             .collect();
         let guarded_inputs: Vec<crate::wengert::VarId> = input_leaves
             .iter()
@@ -289,6 +283,18 @@ impl Compiler<'_> {
         fase_plan: &crate::fase::FasePlan,
         grad_accumulation_steps: i64,
     ) -> Result<(), CodegenError> {
+        #[cfg(not(feature = "experimental-cpkd"))]
+        {
+            let _ = (extractor, fase_plan, grad_accumulation_steps);
+            if self.active_distill_context.is_some() {
+                return Err(CodegenError::new(
+                    "CPKD distill planning requires `--features experimental-cpkd`",
+                ));
+            }
+            return Ok(());
+        }
+        #[cfg(feature = "experimental-cpkd")]
+        {
         if let Some(distill) = self.active_distill_context.clone() {
             // The loss the step body computes. A `loss:` section that states
             // alpha or temperature is a statement about a `fused_kl_ce(...)`
@@ -330,7 +336,7 @@ impl Compiler<'_> {
                     batch_size,
                     seq_len,
                     ..
-                } = &op.op
+                } = op
                 {
                     Some((
                         *vocab_size,
@@ -350,7 +356,7 @@ impl Compiler<'_> {
             // callee with it — and the invocation is SCHEDULED. The
             // FusedKlCe tape scan above stays HERE: the registry
             // declares TapeAccess::None for CPKD and the drift gate
-            // enforces zero WengertList mentions in the cpkd* family,
+            // enforces zero WengertTape mentions in the cpkd* family,
             // so the driver reads the tape and hands the RESULT in.
             // tape=None for the same reason; the plan holds no
             // positional refs and its sole consumer (`render_report`
@@ -388,5 +394,6 @@ impl Compiler<'_> {
                 .map_err(CodegenError::new)?;
         }
         Ok(())
+        }
     }
 }

@@ -11,7 +11,7 @@
 
 use nsl_ast::decl::Decorator;
 use nsl_ast::expr::ExprKind;
-use nsl_ast::{Span, Symbol};
+use nsl_ast::{AstArena, Span, Symbol};
 use nsl_errors::Diagnostic;
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -93,6 +93,7 @@ fn split_bandwidth_suffix(s: &str) -> Option<(String, String)> {
 }
 
 pub fn validate_cpdt_decorator(
+    arena: &AstArena,
     deco: &Decorator,
     resolve_sym: &dyn Fn(Symbol) -> String,
     diagnostics: &mut Vec<Diagnostic>,
@@ -103,21 +104,21 @@ pub fn validate_cpdt_decorator(
     let mut precision = PrecisionMode::Auto;
     let mut weight_aware = true;
 
-    if let Some(ref args) = deco.args {
-        for arg in args {
-            let Some(ref name_sym) = arg.name else {
+    if let Some(args) = deco.args {
+        for arg in arena.args(args) {
+            let Some(name_sym) = arg.name else {
                 diagnostics.push(
                     Diagnostic::error("@cpdt: positional arguments are not allowed".to_string())
                         .with_label(arg.span, "expected `key = value`"),
                 );
                 continue;
             };
-            let aname = resolve_sym(*name_sym);
+            let aname = resolve_sym(name_sym);
             match aname.as_str() {
                 "mode" => {
-                    let parsed = match &arg.value.kind {
-                        ExprKind::Ident(sym) => CpdtMode::parse(&resolve_sym(*sym)),
-                        ExprKind::StringLiteral(s) => CpdtMode::parse(s),
+                    let parsed = match *arena.expr_kind(arg.value) {
+                        ExprKind::Ident(sym) => CpdtMode::parse(&resolve_sym(sym)),
+                        ExprKind::StringLiteral(s) => CpdtMode::parse(arena.str(s)),
                         _ => None,
                     };
                     match parsed {
@@ -131,9 +132,9 @@ pub fn validate_cpdt_decorator(
                     }
                 }
                 "precision" => {
-                    let parsed = match &arg.value.kind {
-                        ExprKind::Ident(sym) => PrecisionMode::parse(&resolve_sym(*sym)),
-                        ExprKind::StringLiteral(s) => PrecisionMode::parse(s),
+                    let parsed = match *arena.expr_kind(arg.value) {
+                        ExprKind::Ident(sym) => PrecisionMode::parse(&resolve_sym(sym)),
+                        ExprKind::StringLiteral(s) => PrecisionMode::parse(arena.str(s)),
                         _ => None,
                     };
                     match parsed {
@@ -164,9 +165,9 @@ pub fn validate_cpdt_decorator(
                     );
                 }
                 "target_memory" => {
-                    match &arg.value.kind {
+                    match *arena.expr_kind(arg.value) {
                     ExprKind::FloatLiteral(f) => {
-                        if *f <= 0.0 || *f > 1.0 {
+                        if f <= 0.0 || f > 1.0 {
                             diagnostics.push(
                                 Diagnostic::error(
                                     "@cpdt: target_memory must be in (0, 1]".to_string(),
@@ -174,11 +175,12 @@ pub fn validate_cpdt_decorator(
                                 .with_label(arg.span, "out of range"),
                             );
                         } else {
-                            target_memory = *f;
+                            target_memory = f;
                         }
                     }
-                    ExprKind::StringLiteral(s) => {
+                    ExprKind::StringLiteral(sid) => {
                         // Accept "80%" shorthand.
+                        let s = arena.str(sid);
                         let trimmed = s.trim_end_matches('%');
                         match trimmed.parse::<f64>() {
                             Ok(v) if (0.0..=100.0).contains(&v) => {
@@ -220,10 +222,10 @@ pub fn validate_cpdt_decorator(
                     // decode whatever the user provided into the
                     // optional cluster fields; unknown sub-keys are
                     // warned about but don't abort.
-                    decode_cluster_arg(&arg.value.kind, resolve_sym, &mut cluster, diagnostics, arg.span);
+                    decode_cluster_arg(arena, arena.expr_kind(arg.value), resolve_sym, &mut cluster, diagnostics, arg.span);
                 }
-                "weight_aware" => match &arg.value.kind {
-                    ExprKind::BoolLiteral(b) => weight_aware = *b,
+                "weight_aware" => match *arena.expr_kind(arg.value) {
+                    ExprKind::BoolLiteral(b) => weight_aware = b,
                     _ => diagnostics.push(
                         Diagnostic::error(
                             "@cpdt: weight_aware must be a bool literal".to_string(),
@@ -250,6 +252,7 @@ pub fn validate_cpdt_decorator(
 }
 
 fn decode_cluster_arg(
+    arena: &AstArena,
     kind: &ExprKind,
     resolve_sym: &dyn Fn(Symbol) -> String,
     cluster: &mut CpdtClusterSpec,
@@ -262,26 +265,27 @@ fn decode_cluster_arg(
     //
     // The AST currently represents dict-style literals as DictLiteral
     // entries with string keys.  We walk those.
-    if let ExprKind::DictLiteral(entries) = kind {
-        for (key, value) in entries {
-            let key_name = match &key.kind {
-                ExprKind::Ident(sym) => resolve_sym(*sym),
-                ExprKind::StringLiteral(s) => s.clone(),
+    if let &ExprKind::DictLiteral(entries) = kind {
+        for &(key, value) in arena.pair_exprs(entries) {
+            let key_name = match *arena.expr_kind(key) {
+                ExprKind::Ident(sym) => resolve_sym(sym),
+                ExprKind::StringLiteral(s) => arena.str(s).to_owned(),
                 _ => continue,
             };
             match key_name.as_str() {
                 "gpus" => {
-                    if let ExprKind::IntLiteral(n) = &value.kind {
-                        cluster.gpus = Some(*n);
+                    if let ExprKind::IntLiteral(n) = *arena.expr_kind(value) {
+                        cluster.gpus = Some(n);
                     }
                 }
                 "gpus_per_node" => {
-                    if let ExprKind::IntLiteral(n) = &value.kind {
-                        cluster.gpus_per_node = Some(*n);
+                    if let ExprKind::IntLiteral(n) = *arena.expr_kind(value) {
+                        cluster.gpus_per_node = Some(n);
                     }
                 }
                 "intra_bw" => {
-                    if let ExprKind::StringLiteral(s) = &value.kind {
+                    if let ExprKind::StringLiteral(sid) = *arena.expr_kind(value) {
+                        let s = arena.str(sid);
                         if let Some(bw) = parse_bandwidth(s) {
                             cluster.intra_bw_bps = Some(bw);
                         } else {
@@ -289,13 +293,14 @@ fn decode_cluster_arg(
                                 Diagnostic::error(format!(
                                     "@cpdt: cannot parse intra_bw '{s}' (expected e.g. '900GB/s')"
                                 ))
-                                .with_label(value.span, "invalid bandwidth"),
+                                .with_label(arena.expr_span(value), "invalid bandwidth"),
                             );
                         }
                     }
                 }
                 "inter_bw" => {
-                    if let ExprKind::StringLiteral(s) = &value.kind {
+                    if let ExprKind::StringLiteral(sid) = *arena.expr_kind(value) {
+                        let s = arena.str(sid);
                         if let Some(bw) = parse_bandwidth(s) {
                             cluster.inter_bw_bps = Some(bw);
                         } else {
@@ -303,7 +308,7 @@ fn decode_cluster_arg(
                                 Diagnostic::error(format!(
                                     "@cpdt: cannot parse inter_bw '{s}' (expected e.g. '100GB/s')"
                                 ))
-                                .with_label(value.span, "invalid bandwidth"),
+                                .with_label(arena.expr_span(value), "invalid bandwidth"),
                             );
                         }
                     }

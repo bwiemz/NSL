@@ -77,6 +77,13 @@ pub fn accumulate_kernel_name(idx: IndexDtype) -> &'static str {
     }
 }
 
+pub fn accumulate_coalesced_kernel_name(idx: IndexDtype) -> &'static str {
+    match idx {
+        IndexDtype::F32 => "nsl_embedding_bwd_acc_f32_coal",
+        IndexDtype::I32 => "nsl_embedding_bwd_acc_i32idx_coal",
+    }
+}
+
 /// The accumulating scatter's parameters, in launch order: the atomic
 /// kernel's, then `scale` (f32).
 pub const ACC_PARAMS: [&str; 7] = [
@@ -165,7 +172,7 @@ fn flat(b: &mut KirBuilder, row: VarId, cols: VarId, j: VarId) -> VarId {
 /// neither if-converts nor unrolls the loop the way it does the hand
 /// kernel's.
 pub fn build(op: EmbeddingBwd, idx: IndexDtype) -> KernelIR {
-    build_with(op, idx, false)
+    build_with(op, idx, false, false)
 }
 
 /// The atomic scatter adding `scale · grad[i, j]` (rounded once, then added
@@ -174,7 +181,14 @@ pub fn build(op: EmbeddingBwd, idx: IndexDtype) -> KernelIR {
 /// gradient-accumulation buffer, `scale` being the accumulation window's
 /// `1 / N`. Same grid, bounds and index handling as the atomic kernel.
 pub fn build_accumulate(idx: IndexDtype) -> KernelIR {
-    build_with(EmbeddingBwd::Atomic, idx, true)
+    build_with(EmbeddingBwd::Atomic, idx, true, false)
+}
+
+/// Coalesced accumulating atomic scatter (`block = [32, 8, 1]`, X along
+/// `embed_dim` so warps issue 128-byte coalesced reads and collision-free
+/// per-column atomics; Y along `seq_len`).
+pub fn build_accumulate_coalesced(idx: IndexDtype) -> KernelIR {
+    build_with(EmbeddingBwd::Atomic, idx, true, true)
 }
 
 /// [`build_accumulate`] lowered to a NUL-terminated PTX module.
@@ -186,14 +200,21 @@ pub fn accumulate_ptx(idx: IndexDtype) -> Vec<u8> {
     verified_ptx(build_accumulate(idx))
 }
 
-fn build_with(op: EmbeddingBwd, idx: IndexDtype, scaled: bool) -> KernelIR {
+/// [`build_accumulate_coalesced`] lowered to a NUL-terminated PTX module.
+pub fn accumulate_coalesced_ptx(idx: IndexDtype) -> Vec<u8> {
+    verified_ptx(build_accumulate_coalesced(idx))
+}
+
+fn build_with(op: EmbeddingBwd, idx: IndexDtype, scaled: bool, coalesced: bool) -> KernelIR {
     use AddressSpace::Global;
     use KirType::{F32, I64, U64};
     debug_assert!(
         !scaled || op == EmbeddingBwd::Atomic,
         "only the atomic scatter accumulates scaled"
     );
-    let name = if scaled {
+    let name = if coalesced {
+        accumulate_coalesced_kernel_name(idx)
+    } else if scaled {
         accumulate_kernel_name(idx)
     } else {
         op.kernel_name(idx)
@@ -215,8 +236,11 @@ fn build_with(op: EmbeddingBwd, idx: IndexDtype, scaled: bool) -> KernelIR {
     let col = b.new_block();
     let exit = b.new_block();
     b.set_block(entry);
-    let x = coordinate(&mut b, 0);
-    let j = coordinate(&mut b, 1);
+    let (x, j) = if coalesced {
+        (coordinate(&mut b, 1), coordinate(&mut b, 0))
+    } else {
+        (coordinate(&mut b, 0), coordinate(&mut b, 1))
+    };
     let x_bound = match op {
         EmbeddingBwd::Atomic => seq_len,
         EmbeddingBwd::Deterministic => vocab,
@@ -309,7 +333,11 @@ fn build_with(op: EmbeddingBwd, idx: IndexDtype, scaled: bool) -> KernelIR {
 
     b.set_block(exit);
     b.terminate(KirTerminator::Return);
-    b.set_workgroup_size([LOOKUP_BLOCK[0], LOOKUP_BLOCK[1], 1]);
+    if coalesced {
+        b.set_workgroup_size([32, 8, 1]);
+    } else {
+        b.set_workgroup_size([LOOKUP_BLOCK[0], LOOKUP_BLOCK[1], 1]);
+    }
     b.finalize()
 }
 

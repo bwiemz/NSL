@@ -34,7 +34,7 @@
 use std::collections::{HashMap, HashSet};
 
 use crate::pass_trace::{DeclineReason, PassDisposition};
-use crate::wengert::{PrimalOp, VarId, WengertList, WengertOp, WengertType, type_for_op};
+use crate::wengert::{PrimalOp, VarId, WengertTape, WengertOp, WengertOpRef, WengertType, type_for_op};
 use crate::CodegenError;
 
 /// Recompute policy (P1.a / P1.b of the memory-reduction plan).
@@ -51,6 +51,15 @@ pub enum CcrPolicy {
     /// checkpointing; Megatron's selective recomputation is the reverse (it
     /// recomputes the attention core and saves the linear layers).
     Selective,
+    /// Selective plus `RMSNorm` saved on GPU BF16 non-deterministic runs to
+    /// eliminate norm recomputation and preserve forward activation `d_scale`s.
+    SelectiveWithNorms,
+}
+
+impl CcrPolicy {
+    pub fn is_selective(self) -> bool {
+        matches!(self, CcrPolicy::Selective | CcrPolicy::SelectiveWithNorms)
+    }
 }
 
 /// True for an op whose result is a fresh draw from the random generator.
@@ -66,11 +75,19 @@ fn draws_random_numbers(op: &PrimalOp) -> bool {
     matches!(op, PrimalOp::Passthrough(name) if name == "randn")
 }
 
-/// Matmul-class ops whose outputs are SAVED under `CcrPolicy::Selective`.
+fn selective_saves_policy(op: &PrimalOp, policy: CcrPolicy) -> bool {
+    selective_saves(op)
+        || (policy == CcrPolicy::SelectiveWithNorms
+            && matches!(op, PrimalOp::RMSNorm { .. }))
+}
+
+/// Matmul-class ops (and RoPE whose inputs can then be released) whose
+/// outputs are SAVED under `CcrPolicy::Selective`.
 fn selective_saves(op: &PrimalOp) -> bool {
     matches!(
         op,
         PrimalOp::Matmul
+            | PrimalOp::RoPE { .. }
             | PrimalOp::Conv2d { .. }
             | PrimalOp::ScaledDotProductAttention { .. }
             | PrimalOp::ScaledDotProductAttentionPacked
@@ -243,7 +260,7 @@ pub struct CcrBudget {
 /// A per-output-byte class weight was used here before, which made a score
 /// product over a 64-wide head and a projection over a 4096-wide hidden
 /// state equally worth keeping.
-fn recompute_ops(op: &WengertOp, out_bytes: u64, shapes: &HashMap<VarId, Vec<u64>>) -> u64 {
+fn recompute_ops(op: WengertOpRef<'_>, out_bytes: u64, shapes: &HashMap<VarId, Vec<u64>>) -> u64 {
     let out_shape = shapes.get(&op.result);
     let out_elems: u64 = match out_shape {
         Some(dims) => dims.iter().fold(1u64, |a, d| a.saturating_mul(*d)),
@@ -305,7 +322,7 @@ pub fn budget_candidates(plan: &CcrPlan, sizes: &HashMap<VarId, u64>) -> usize {
 /// treats every victim as recomputed.
 pub fn apply_budget(
     plan: &mut CcrPlan,
-    primal: &WengertList,
+    primal: &WengertTape,
     budget: &CcrBudget,
     reads: Option<&BackwardReads>,
 ) -> usize {
@@ -385,24 +402,24 @@ pub fn apply_budget(
 /// corrupt a later read through the containing list. Shared by
 /// `insert_adjoint_last_use_frees` below and `layerwise::analyze`.
 pub fn extend_last_use_through_lists(
-    adjoint: &WengertList,
+    adjoint: &WengertTape,
     last_use: &mut HashMap<VarId, usize>,
 ) {
     loop {
         let mut changed = false;
-        for op in adjoint.ops.iter() {
+        for op in adjoint.iter() {
             let is_list = matches!(
-                adjoint.var_types.get(&op.result),
+                adjoint.var_type(op.result),
                 Some(WengertType::List)
-            ) || matches!(&op.op, PrimalOp::Passthrough(n) if n == "list");
+            ) || matches!(op.op, PrimalOp::Passthrough(n) if n == "list");
             if !is_list {
                 continue;
             }
             let Some(&list_last) = last_use.get(&op.result) else {
                 continue;
             };
-            for input in &op.inputs {
-                let e = last_use.entry(*input).or_insert(list_last);
+            for &input in op.inputs {
+                let e = last_use.entry(input).or_insert(list_last);
                 if *e < list_last {
                     *e = list_last;
                     changed = true;
@@ -439,7 +456,7 @@ pub fn extend_last_use_through_lists(
 ///
 /// Returns the number of markers inserted.
 pub fn insert_adjoint_last_use_frees(
-    adjoint: &mut WengertList,
+    adjoint: &mut WengertTape,
     protect: &HashSet<VarId>,
     fresh: &mut VarId,
     wgrad_chains: Option<&crate::wgrad_fusion::WgradFusionPlan>,
@@ -454,13 +471,12 @@ pub fn insert_adjoint_last_use_frees(
     // Vars produced in the adjoint region (only these are candidates —
     // primal values are owned by the primal cleanup path).
     let produced: HashMap<VarId, usize> = adjoint
-        .ops
+        .results
         .iter()
         .enumerate()
-        .map(|(i, op)| (op.result, i))
+        .map(|(i, &res)| (res, i))
         .collect();
     let already_freed: HashSet<VarId> = adjoint
-        .ops
         .iter()
         .filter(|op| matches!(op.op, PrimalOp::FreeTensor))
         .map(|op| op.inputs[0])
@@ -468,32 +484,14 @@ pub fn insert_adjoint_last_use_frees(
 
     // Last use per var (tape-level), extended through list membership.
     let mut last_use: HashMap<VarId, usize> = HashMap::new();
-    for (idx, op) in adjoint.ops.iter().enumerate() {
-        for input in &op.inputs {
-            last_use.insert(*input, idx);
+    for op in adjoint.iter() {
+        for &input in op.inputs {
+            last_use.insert(input, op.idx);
         }
     }
     extend_last_use_through_lists(adjoint, &mut last_use);
     extend_last_use_through_wgrad_chains(adjoint, &mut last_use, wgrad_chains);
 
-    // Collect (insert_after_idx, victim) — free at last use, or right
-    // after production for dead results.
-    // Intermediates a fused weight-gradient chain ELIDES (`a_t`, `raw_grad`):
-    // their producing ops emit nothing, so there is no tensor to free — and a
-    // `FreeTensor` marker would be worse than useless, because it counts as a
-    // READER of `a_t` and so trips `wgrad_fusion::plan`'s single-reader
-    // precondition, rejecting the very chain it was inserted around. Moving
-    // the marker (below) fixes contiguity but not this; the marker must not
-    // exist at all.
-    //
-    // This is the ONE half that is unsafe to over-apply: deleting a marker
-    // for a chain the lowerer does not go on to elide costs a real early
-    // free. The caller is therefore responsible for supplying a plan only
-    // when the lowerer will plan too (it mirrors the hook gate); the
-    // post-insertion re-plan it runs afterwards checks the opposite
-    // direction — that the placement did not KILL an admissible chain — and
-    // cannot see a seed divergence, because both of its sides use the
-    // caller's seed.
     let elided: HashSet<VarId> = wgrad_chains
         .map(|p| p.suppressed.clone())
         .unwrap_or_default();
@@ -502,12 +500,10 @@ pub fn insert_adjoint_last_use_frees(
         if protect.contains(var) || already_freed.contains(var) || elided.contains(var) {
             continue;
         }
-        if matches!(adjoint.ops[prod_idx].op, PrimalOp::FreeTensor) {
+        if matches!(adjoint.ops[prod_idx], PrimalOp::FreeTensor) {
             continue;
         }
-        // Only Tensor-typed (or untyped-defaulting-to-tensor) results; the
-        // lowering guard re-checks against the actual SSA value type.
-        if let Some(ty) = adjoint.var_types.get(var)
+        if let Some(ty) = adjoint.var_type(*var)
             && !matches!(ty, WengertType::Tensor)
         {
             continue;
@@ -515,22 +511,14 @@ pub fn insert_adjoint_last_use_frees(
         let at = last_use.get(var).copied().unwrap_or(prod_idx).max(prod_idx);
         pending.push((at, *var));
     }
-    // Insert from the back so earlier indices stay valid. The victim is
-    // part of the key: `produced` is a `HashMap`, and victims that share a
-    // last use otherwise kept its walk order — every compile freed them in
-    // a different order, so no two `--dump-ir` runs of a checkpointed
-    // program agreed (the CLIF snapshot tests need them to).
     pending.sort_by_key(|&(at, var)| std::cmp::Reverse((at, var)));
     let inserted = pending.len();
     for (at, victim) in pending {
         let result = *fresh;
         *fresh += 1;
-        adjoint.ops.insert(
+        adjoint.insert(
             at + 1,
             WengertOp {
-                // Placeholder — the renumber below assigns the real
-                // adjoint-space id. Seeded in the adjoint half so an early
-                // return could not leave a primal-space id behind.
                 id: crate::wengert::ADJOINT_ID_BASE,
                 result,
                 op: PrimalOp::FreeTensor,
@@ -540,7 +528,7 @@ pub fn insert_adjoint_last_use_frees(
             },
         );
     }
-    crate::wengert::renumber_adjoint_ops(&mut adjoint.ops);
+    adjoint.renumber_adjoint();
     inserted
 }
 
@@ -572,7 +560,7 @@ pub fn insert_adjoint_last_use_frees(
 /// fuse (the runtime decides that later, on shapes this module cannot see),
 /// the tensors simply live one or two ops longer.
 fn extend_last_use_through_wgrad_chains(
-    adjoint: &WengertList,
+    adjoint: &WengertTape,
     last_use: &mut HashMap<VarId, usize>,
     plan: Option<&crate::wgrad_fusion::WgradFusionPlan>,
 ) {
@@ -581,14 +569,14 @@ fn extend_last_use_through_wgrad_chains(
     };
     // Re-derive each chain's position from the tape being freed rather than
     // trusting the plan's recorded indices. Positions are valid only against
-    // the list state they were captured from (see `WengertList`'s
+    // the list state they were captured from (see `WengertTape`'s
     // reference-discipline header); VarIds are stable across every mutation,
     // so the keys are the sound handle.
     let pos_of: HashMap<VarId, usize> = adjoint
-        .ops
+        .results
         .iter()
         .enumerate()
-        .map(|(i, op)| (op.result, i))
+        .map(|(i, &res)| (res, i))
         .collect();
     // interior position -> the reduce that must outlive it.
     let mut push_to: HashMap<usize, usize> = HashMap::new();
@@ -613,11 +601,9 @@ fn extend_last_use_through_wgrad_chains(
 }
 
 /// Effective Wengert type of a result (falls back to the op default).
-fn effective_type(list: &WengertList, op: &WengertOp) -> WengertType {
-    list.var_types
-        .get(&op.result)
-        .copied()
-        .unwrap_or_else(|| type_for_op(&op.op))
+fn effective_type(list: &WengertTape, op: WengertOpRef<'_>) -> WengertType {
+    list.var_type(op.result)
+        .unwrap_or_else(|| type_for_op(op.op))
 }
 
 /// Parse the block ordinal out of a `blocks.N`-style layer key.
@@ -634,7 +620,7 @@ fn block_ordinal(key: &str) -> Option<u64> {
 /// containing one is exempted (saved, not recomputed) because the claim
 /// table cannot recognize a recompute clone's fresh `OpId`.
 pub fn plan(
-    primal: &WengertList,
+    primal: &WengertTape,
     csha_claimed_ops: Option<&HashSet<u32>>,
     policy: CcrPolicy,
     compress_saves: bool,
@@ -656,7 +642,7 @@ pub fn plan(
 /// recompute machinery downstream is identical, so any subset is bit-exact
 /// for the same reason any stride is.
 pub fn plan_with_kept_anchors(
-    primal: &WengertList,
+    primal: &WengertTape,
     csha_claimed_ops: Option<&HashSet<u32>>,
     policy: CcrPolicy,
     compress_saves: bool,
@@ -686,7 +672,7 @@ enum AnchorSelection<'a> {
 }
 
 fn plan_impl(
-    primal: &WengertList,
+    primal: &WengertTape,
     csha_claimed_ops: Option<&HashSet<u32>>,
     policy: CcrPolicy,
     compress_saves: bool,
@@ -696,8 +682,8 @@ fn plan_impl(
     // ---- 1. Param vars per block key --------------------------------
     let mut param_block: HashMap<VarId, String> = HashMap::new();
     let mut block_keys: Vec<String> = Vec::new();
-    for op in &primal.ops {
-        if let PrimalOp::Param(name) = &op.op
+    for op in primal.iter() {
+        if let PrimalOp::Param(name) = op.op
             && let Some(key) = crate::wggo_graph::layer_prefix(name)
             && block_ordinal(&key).is_some()
         {
@@ -721,10 +707,10 @@ fn plan_impl(
 
     // ---- 2. Anchors: first op consuming a block-k param -------------
     let mut anchor: HashMap<&str, usize> = HashMap::new();
-    for (idx, op) in primal.ops.iter().enumerate() {
-        for input in &op.inputs {
+    for op in primal.iter() {
+        for input in op.inputs {
             if let Some(key) = param_block.get(input) {
-                anchor.entry(key.as_str()).or_insert(idx);
+                anchor.entry(key.as_str()).or_insert(op.idx);
             }
         }
     }
@@ -770,11 +756,11 @@ fn plan_impl(
     // ---- 3. End of the last block: first later op consuming a
     //         non-block param (final norm / LM head), else end-of-tape.
     let last_anchor = anchors.last().unwrap().1;
-    let mut epilogue_start = primal.ops.len();
-    'outer: for (idx, op) in primal.ops.iter().enumerate().skip(last_anchor + 1) {
-        for input in &op.inputs {
+    let mut epilogue_start = primal.len();
+    'outer: for idx in (last_anchor + 1)..primal.len() {
+        for input in primal.inputs(idx) {
             if let Some(producer) = primal.find_producer(*input)
-                && let PrimalOp::Param(name) = &producer.op
+                && let PrimalOp::Param(name) = producer.op
                 && crate::wggo_graph::layer_prefix(name).is_none()
             {
                 epilogue_start = idx;
@@ -817,9 +803,9 @@ fn plan_impl(
     // ---- 4. Build segments + escape analysis ------------------------
     // consumers[v] = primal op indices that read v.
     let mut last_primal_use: HashMap<VarId, usize> = HashMap::new();
-    for (idx, op) in primal.ops.iter().enumerate() {
-        for input in &op.inputs {
-            last_primal_use.insert(*input, idx);
+    for op in primal.iter() {
+        for &input in op.inputs {
+            last_primal_use.insert(input, op.idx);
         }
     }
 
@@ -841,23 +827,13 @@ fn plan_impl(
         let mut seg_recompute = Vec::new();
         let mut seg_kept = Vec::new();
 
-        // CSHA-claimed attention chains: the claim table is keyed by primal
-        // OpId, which a recompute clone cannot satisfy, and the fused
-        // backward reads pointer side-channel saves registered by the
-        // claimed forward. Exemption is OP-level, not segment-level: the
-        // claimed chain (rmsnorm -> projections -> RoPE -> attention) plus
-        // its direct in-segment inputs stay SAVED, while the block's FFN /
-        // second-norm interiors — the largest per-block tensors, e.g.
-        // [b, s, 4d] — remain recomputable. Anything this under-covers is
-        // caught loudly by `validate()` (a claim-machinery adjoint op
-        // referencing a recomputed var fails the compile).
         let mut claim_saved: HashSet<VarId> = HashSet::new();
         for idx in *start..end {
-            let op = &primal.ops[idx];
+            let op = primal.op_view(idx);
             if claimed.contains(&op.id) {
                 claim_saved.insert(op.result);
-                for input in &op.inputs {
-                    claim_saved.insert(*input);
+                for &input in op.inputs {
+                    claim_saved.insert(input);
                 }
             }
         }
@@ -870,8 +846,8 @@ fn plan_impl(
         }
 
         for idx in *start..end {
-            let op = &primal.ops[idx];
-            match &op.op {
+            let op = primal.op_view(idx);
+            match op.op {
                 // Leaves are never "produced" work.
                 PrimalOp::Input(_) | PrimalOp::Param(_) | PrimalOp::Constant(_) => continue,
                 _ => {}
@@ -889,39 +865,16 @@ fn plan_impl(
             if claim_saved.contains(&op.result) {
                 continue;
             }
-            // Force-save: non-tensor/list results (scalar SSA values are
-            // neither freeable nor worth cloning), Dropout/DropoutMask (the
-            // RNG draw must not be replayed, and the apply op's cached-
-            // output pop cannot re-run — wengert.rs two-op split),
-            // structural markers. Lists ARE recompute candidates: an
-            // NslList holds raw element pointers, so a consumer of a list
-            // over freed elements needs a fresh list built from the clones.
             let ty = effective_type(primal, op);
             if !matches!(ty, WengertType::Tensor | WengertType::List) {
                 continue;
             }
-            match &op.op {
-                // The dropout OUTPUT. With the mask redrawn from a key (the
-                // default), the draw is never replayed but the output can be:
-                // `nsl_tensor_dropout_apply(x, key)` recomputes it bit for bit
-                // (the key is force-saved, below). And the backward of the
-                // production blocks does not read its data at all: the
-                // dropout's own adjoint reads the key, the residual add reads
-                // the output for its shape only.
-                //   * Selective: a KEPT save, like a kept matrix product,
-                //     released at the segment's end (with a shape stub) unless
-                //     an adjoint op reads its value. Replaying it instead would
-                //     keep its input (itself a kept product) for the same bytes
-                //     and add a kernel.
-                //   * Block: an ordinary recompute victim. Its input is
-                //     recomputed anyway, so replaying it costs one elementwise
-                //     kernel and saves the output.
-                // Under NSL_DROPOUT_REGEN=0 it stays force-saved, as before.
+            match op.op {
                 PrimalOp::Dropout { .. } => {
                     if !crate::source_ad::dropout_regen_enabled() {
                         continue;
                     }
-                    if policy == CcrPolicy::Selective {
+                    if policy.is_selective() {
                         seg_kept.push(op.result);
                         continue;
                     }
@@ -930,24 +883,21 @@ fn plan_impl(
                 PrimalOp::FreeTensor => continue,
                 _ => {}
             }
-            if draws_random_numbers(&op.op) {
+            if draws_random_numbers(op.op) {
                 continue;
             }
-            // A compressed save (present only when a caller plans again
-            // over a tape that already carries them): it IS the saved
-            // value, and its source is freed right after it.
-            if matches!(&op.op, PrimalOp::Passthrough(n) if n.starts_with("ccr_cast_")) {
+            if matches!(op.op, PrimalOp::Passthrough(n) if n.starts_with("ccr_cast_")) {
                 continue;
             }
-            if policy == CcrPolicy::Selective && selective_saves(&op.op) {
+            if policy.is_selective() && selective_saves_policy(op.op, policy) {
                 if compress_saves {
-                    compress.push(op.result);
-                } else if matches!(op.op, PrimalOp::Matmul) {
-                    // Only the plain matrix product: its backward is made of
-                    // ordinary tape ops, so "the adjoint does not name it"
-                    // means "nothing reads it". The fused members of this
-                    // class may hand their output to the backward through a
-                    // side channel the tape does not show.
+                    if !matches!(op.op, PrimalOp::RoPE { .. } | PrimalOp::RMSNorm { .. }) {
+                        compress.push(op.result);
+                    }
+                } else if matches!(
+                    op.op,
+                    PrimalOp::Matmul | PrimalOp::RoPE { .. } | PrimalOp::RMSNorm { .. }
+                ) {
                     seg_kept.push(op.result);
                 }
                 continue;
@@ -1142,7 +1092,7 @@ pub struct StrideChoice {
 /// accumulation factor `G` applied to the saved boundaries (1 when CSLA is off).
 /// Returns `None` only if NO candidate produced a plan (caller keeps stride 1).
 pub fn select_stride(
-    primal: &WengertList,
+    primal: &WengertTape,
     csha_claimed_ops: Option<&HashSet<u32>>,
     policy: CcrPolicy,
     sizes: &HashMap<VarId, u64>,
@@ -1265,7 +1215,7 @@ pub struct DpChoice {
 /// `None` when no base plan exists or the block count is degenerate/absurd
 /// (caller falls back to the uniform-stride search).
 pub fn select_partition_dp(
-    primal: &WengertList,
+    primal: &WengertTape,
     csha_claimed_ops: Option<&HashSet<u32>>,
     policy: CcrPolicy,
     sizes: &HashMap<VarId, u64>,
@@ -1503,7 +1453,7 @@ pub const DEFAULT_STRIDE_CANDIDATES: &[usize] = &[1, 2, 3, 4, 6, 8, 12, 16, 24, 
 /// `ccr_shape_stub` op whose result is the stub the adjoint was rewritten to
 /// read; the result is a real VarId, mapped by the lowering that every later
 /// slice and the adjoint share.
-pub fn build_segment_free_lists(plan: &CcrPlan) -> Vec<WengertList> {
+pub fn build_segment_free_lists(plan: &CcrPlan) -> Vec<WengertTape> {
     let stub_of: HashMap<VarId, VarId> = plan.shape_stubs.iter().copied().collect();
     let mut lists = Vec::with_capacity(plan.per_segment_recompute.len());
     for (si, seg_victims) in plan.per_segment_recompute.iter().enumerate() {
@@ -1526,7 +1476,7 @@ pub fn build_segment_free_lists(plan: &CcrPlan) -> Vec<WengertList> {
             v
         };
         let mut ops = Vec::new();
-        let mut var_types = HashMap::new();
+        let mut stubs = Vec::new();
         for (i, victim) in victims.into_iter().enumerate() {
             if let Some(&stub) = stub_of.get(&victim) {
                 ops.push(WengertOp {
@@ -1537,7 +1487,7 @@ pub fn build_segment_free_lists(plan: &CcrPlan) -> Vec<WengertList> {
                     saved_for_backward: false,
                     checkpointed: false,
                 });
-                var_types.insert(stub, WengertType::Tensor);
+                stubs.push(stub);
             }
             ops.push(WengertOp {
                 id: crate::wengert::adjoint_op_id(ops.len()),
@@ -1548,21 +1498,16 @@ pub fn build_segment_free_lists(plan: &CcrPlan) -> Vec<WengertList> {
                 checkpointed: false,
             });
         }
-        lists.push(WengertList {
-            ops,
-            output: 0,
-            var_names: HashMap::new(),
-            var_types,
-        });
+        let mut tape = WengertTape::from_ops(ops, 0);
+        for stub in stubs {
+            tape.set_var_type(stub, WengertType::Tensor);
+        }
+        lists.push(tape);
     }
     lists
 }
 
-pub fn build_early_free_list(plan: &CcrPlan) -> WengertList {
-    // The post-forward list is lowered into a map of its own that is thrown
-    // away, so a stub made here could not reach the adjoint. Stubs and
-    // released saves exist only when the caller told `apply_to_adjoint` the
-    // per-segment lists are in use.
+pub fn build_early_free_list(plan: &CcrPlan) -> WengertTape {
     assert!(
         plan.shape_stubs.is_empty() && plan.per_segment_released.iter().all(Vec::is_empty),
         "[ccr] the post-forward free list cannot carry shape stubs or released saves"
@@ -1578,16 +1523,6 @@ pub fn build_early_free_list(plan: &CcrPlan) -> WengertList {
     for (i, victim) in victims.into_iter().enumerate() {
         let result = u32::MAX - 1 - i as u32;
         ops.push(WengertOp {
-            // NOT `i as u32`. This is a THIRD list — neither the primal nor
-            // the adjoint — that gets its own `compile_wengert_ops`, and
-            // primal-space ids here duplicate the real primal tape's `0..n`
-            // exactly. Harmless today only because every op is a
-            // `FreeTensor`, so the claim-consulting SDPA arm is unreachable;
-            // adding one non-`FreeTensor` op (a bulk-free marker, a compress
-            // cast) would reopen the alias INSIDE the primal half, where the
-            // id split offers no protection at all. Minting in the adjoint
-            // half costs nothing — nothing reads these ids — and removes the
-            // duplication rather than relying on the op mix staying put.
             id: crate::wengert::adjoint_op_id(i),
             result,
             op: PrimalOp::FreeTensor,
@@ -1596,12 +1531,7 @@ pub fn build_early_free_list(plan: &CcrPlan) -> WengertList {
             checkpointed: false,
         });
     }
-    WengertList {
-        ops,
-        output: 0,
-        var_names: HashMap::new(),
-        var_types: HashMap::new(),
-    }
+    WengertTape::from_ops(ops, 0)
 }
 
 /// The only storage format `--checkpoint-compress` offers.
@@ -1639,7 +1569,7 @@ pub const COMPRESS_DTYPE: &str = "bf16";
 ///
 /// Returns v -> half VarId.
 pub fn insert_compressed_saves(
-    primal: &mut WengertList,
+    primal: &mut WengertTape,
     plan: &mut CcrPlan,
     fresh: &mut VarId,
 ) -> HashMap<VarId, VarId> {
@@ -1651,24 +1581,14 @@ pub fn insert_compressed_saves(
         .segments
         .iter()
         .map(|seg| {
-            primal.ops[seg.start..seg.end]
+            primal.results[seg.start..seg.end]
                 .iter()
-                .map(|op| op.result)
+                .copied()
                 .filter(|v| victims.contains(v))
                 .collect()
         })
         .collect();
-    // fresh_op_id, NOT ops.len(): the primal reaching this point has been
-    // through deletions (the fused-LCE prune, WGGO's sub-block prune) that
-    // do not renumber, so len sits BELOW the surviving max id and a
-    // len-minted id collides with a live op — at which point the id-keyed
-    // claim tables (CSHA's dispatch map, CCR's own exemption set) can
-    // match the inserted cast instead of the op they claimed. Hoisted to a
-    // running counter (one max-scan, not one per push); uniqueness is
-    // re-asserted at the end of this function.
     let mut next_id = primal.fresh_op_id();
-    // Build each segment's ops first (ids and VarIds in primal order), then
-    // insert from the last segment back so earlier positions stay valid.
     let mut inserts: Vec<Vec<WengertOp>> = Vec::with_capacity(per_segment.len());
     for seg_victims in &per_segment {
         let mut ops = Vec::with_capacity(seg_victims.len() * 2);
@@ -1685,9 +1605,9 @@ pub fn insert_compressed_saves(
                 saved_for_backward: false,
                 checkpointed: false,
             });
-            primal.var_types.insert(half, WengertType::Tensor);
-            if let Some(name) = primal.var_names.get(&v).cloned() {
-                primal.var_names.insert(half, format!("{name}.ccr_half"));
+            primal.set_var_type(half, WengertType::Tensor);
+            if let Some(name) = primal.var_name(v).map(str::to_string) {
+                primal.set_var_name(half, format!("{name}.ccr_half"));
             }
             let free_result = *fresh;
             *fresh += 1;
@@ -1707,7 +1627,7 @@ pub fn insert_compressed_saves(
     }
     for (si, ops) in inserts.iter().enumerate().rev() {
         let at = plan.segments[si].end;
-        primal.ops.splice(at..at, ops.iter().cloned());
+        primal.splice_ops(at, 0, ops.iter().cloned());
     }
     // Segment i moves right by everything inserted before it and grows by
     // its own casts.
@@ -1729,7 +1649,7 @@ pub fn insert_compressed_saves(
 /// adjoint last-use pass (it is adjoint-produced). Call BEFORE
 /// `insert_adjoint_last_use_frees`.
 pub fn splice_decompress(
-    adjoint: &mut WengertList,
+    adjoint: &mut WengertTape,
     compress_map: &HashMap<VarId, VarId>,
     fresh: &mut VarId,
 ) -> Result<(), CodegenError> {
@@ -1742,14 +1662,11 @@ pub fn splice_decompress(
     let mut sites: Vec<(usize, VarId, VarId)> = Vec::new(); // (idx, v, half)
     for (&v, &half) in compress_map {
         let first = adjoint
-            .ops
             .iter()
             .position(|op| op.inputs.contains(&v));
         if let Some(idx) = first {
             sites.push((idx, v, half));
         }
-        // No adjoint consumer: the half is still freed at bulk cleanup;
-        // nothing to restore.
     }
     sites.sort_by_key(|s| std::cmp::Reverse(s.0));
     let mut remap: HashMap<VarId, VarId> = HashMap::new();
@@ -1758,18 +1675,13 @@ pub fn splice_decompress(
         *fresh += 1;
         let free_result = *fresh;
         *fresh += 1;
-        adjoint.var_types.insert(restored, WengertType::Tensor);
-        adjoint
-            .var_names
-            .insert(restored, format!("v{v}.ccr_restore"));
-        adjoint.ops.splice(
-            at..at,
+        adjoint.set_var_type(restored, WengertType::Tensor);
+        adjoint.set_var_name(restored, format!("v{v}.ccr_restore"));
+        adjoint.splice_ops(
+            at,
+            0,
             [
                 WengertOp {
-                    // Adjoint half even though the renumber below overwrites
-                    // it: `splice_decompress` returns Result, so a validation
-                    // `?` added inside this loop would leave primal-space ids
-                    // on the adjoint AND skip the renumber.
                     id: crate::wengert::ADJOINT_ID_BASE,
                     result: restored,
                     op: PrimalOp::Passthrough("ccr_cast_f32".to_string()),
@@ -1789,28 +1701,27 @@ pub fn splice_decompress(
         );
         remap.insert(v, restored);
     }
-    for op in adjoint.ops.iter_mut() {
-        if matches!(op.op, PrimalOp::FreeTensor) {
+    for i in 0..adjoint.len() {
+        if matches!(adjoint.ops[i], PrimalOp::FreeTensor) {
             continue; // FreeTensor(half) inputs must not be remapped
         }
-        for input in op.inputs.iter_mut() {
+        for input in adjoint.inputs_mut(i) {
             if let Some(r) = remap.get(input) {
                 *input = *r;
             }
         }
     }
-    crate::wengert::renumber_adjoint_ops(&mut adjoint.ops);
-    // Validation: no non-free op may still reference a compressed original.
-    for (idx, op) in adjoint.ops.iter().enumerate() {
+    adjoint.renumber_adjoint();
+    for op in adjoint.iter() {
         if matches!(op.op, PrimalOp::FreeTensor) {
             continue;
         }
-        for input in &op.inputs {
+        for input in op.inputs {
             if compress_map.contains_key(input) {
                 return Err(CodegenError::new(format!(
-                    "[ccr] decompress validation: adjoint op {idx} ({:?}) \
+                    "[ccr] decompress validation: adjoint op {} ({:?}) \
                      still references compressed original v{input}",
-                    op.op
+                    op.idx, op.op
                 )));
             }
         }
@@ -1841,8 +1752,8 @@ pub struct BackwardReads {
 /// victim is not a freeable tensor, a shape-only victim has to be recomputed
 /// like any other and counts as a value read, as do the inputs of its clone.
 pub fn backward_reads(
-    primal: &WengertList,
-    adjoint: &WengertList,
+    primal: &WengertTape,
+    adjoint: &WengertTape,
     plan: &CcrPlan,
     stubs_allowed: bool,
 ) -> BackwardReads {
@@ -1852,8 +1763,8 @@ pub fn backward_reads(
 
     let mut value: HashSet<VarId> = HashSet::new();
     let mut shape: HashSet<VarId> = HashSet::new();
-    for op in &adjoint.ops {
-        let reduce = matches!(&op.op, PrimalOp::Passthrough(n) if n == "reduce_to_shape");
+    for op in adjoint.iter() {
+        let reduce = matches!(op.op, PrimalOp::Passthrough(n) if n == "reduce_to_shape");
         for (i, v) in op.inputs.iter().enumerate() {
             if !tracked(v) {
                 continue;
@@ -1865,21 +1776,17 @@ pub fn backward_reads(
             }
         }
     }
-    // A victim that is only measured still has to exist when it cannot be
-    // replaced by a stub.
     for v in &shape {
         if victims.contains(v) && !(stubs_allowed && plan.free_eligible.contains(v)) {
             value.insert(*v);
         }
     }
-    // A clone reads its inputs for their value. Walk each segment backwards
-    // so a chain of victims is followed to its start.
     for (seg, seg_victims) in plan.segments.iter().zip(&plan.per_segment_recompute) {
         let in_seg: HashSet<VarId> = seg_victims.iter().copied().collect();
         for idx in (seg.start..seg.end).rev() {
-            let op = &primal.ops[idx];
-            if in_seg.contains(&op.result) && value.contains(&op.result) {
-                for input in &op.inputs {
+            let result = primal.results[idx];
+            if in_seg.contains(&result) && value.contains(&result) {
+                for input in primal.inputs(idx) {
                     if tracked(input) {
                         value.insert(*input);
                     }
@@ -1923,8 +1830,8 @@ pub struct SpliceSummary {
 /// `fresh` must start above every VarId in `primal` and `adjoint`; it is
 /// advanced as clones are allocated.
 pub fn apply_to_adjoint(
-    primal: &WengertList,
-    adjoint: &mut WengertList,
+    primal: &WengertTape,
+    adjoint: &mut WengertTape,
     plan: &mut CcrPlan,
     fresh: &mut VarId,
     release_at_segment_end: bool,
@@ -1948,8 +1855,10 @@ pub fn apply_to_adjoint(
     // mistyped as tensors and lower raw f64 SSA values into pointer call
     // sites. Complete the seeding symmetrically: primal types flow in,
     // existing adjoint entries win.
-    for (k, v) in &primal.var_types {
-        adjoint.var_types.entry(*k).or_insert(*v);
+    for (k, ty) in primal.var_types.iter() {
+        if adjoint.var_type(k).is_none() {
+            adjoint.set_var_type(k, ty);
+        }
     }
 
     let reads = backward_reads(primal, adjoint, plan, release_at_segment_end);
@@ -1995,19 +1904,15 @@ pub fn apply_to_adjoint(
             }
         }
     }
-    for (original, stub) in &shape_stubs {
-        adjoint.var_types.insert(*stub, WengertType::Tensor);
-        let name = match primal.var_names.get(original) {
+    for &(original, stub) in &shape_stubs {
+        adjoint.set_var_type(stub, WengertType::Tensor);
+        let name = match primal.var_name(original) {
             Some(name) => format!("{name}.ccr_shape"),
             None => format!("v{original}.ccr_shape"),
         };
-        adjoint.var_names.insert(*stub, name);
+        adjoint.set_var_name(stub, name);
     }
 
-    // Per segment: the first adjoint index referencing any of its victims.
-    // (The adjoint walks the primal in reverse, so later blocks splice
-    // earlier; we insert in descending splice order so earlier insertions
-    // never shift a pending position.)
     let mut splices: Vec<(usize, usize)> = Vec::new(); // (segment_idx, adjoint_idx)
     for (si, victims) in plan.per_segment_recompute.iter().enumerate() {
         let vset: HashSet<VarId> =
@@ -2016,21 +1921,14 @@ pub fn apply_to_adjoint(
             continue;
         }
         let first = adjoint
-            .ops
             .iter()
             .position(|op| op.inputs.iter().any(|i| vset.contains(i)));
         if let Some(idx) = first {
             splices.push((si, idx));
         }
-        // No adjoint consumer: the victims are freed post-forward and the
-        // backward never needs them — nothing to splice.
     }
     splices.sort_by_key(|s| std::cmp::Reverse(s.1));
 
-    // Marker op that calls `nsl_set_inplace_suppressed(on)` and yields a
-    // null placeholder result (see `PrimalOp::PrologueRecompute` for the
-    // same pattern) — never read by another op, so it needs no real type
-    // bookkeeping beyond a fresh, unique VarId.
     let suppress_marker = |on: bool, fresh: &mut VarId| -> WengertOp {
         let result = *fresh;
         *fresh += 1;
@@ -2058,10 +1956,9 @@ pub fn apply_to_adjoint(
             .copied()
             .filter(|v| remap.contains_key(v))
             .collect();
-        // Clone the producing ops in primal order, remapping inputs.
         let mut clones = Vec::new();
         for idx in seg.start..seg.end {
-            let op = &primal.ops[idx];
+            let op = primal.op_view(idx);
             if !vset.contains(&op.result) {
                 continue;
             }
@@ -2070,48 +1967,31 @@ pub fn apply_to_adjoint(
                 .iter()
                 .map(|v| remap.get(v).copied().unwrap_or(*v))
                 .collect();
+            let cloned_res = remap[&op.result];
             clones.push(WengertOp {
-                // NOT `op.id`: this is a CLONE of a primal op spliced into
-                // the adjoint, and copying the primal id is exactly how a
-                // recompute clone of an unclaimed SDPA used to be able to
-                // match a CSHA claim key. Renumbered into the adjoint half
-                // below; seeded there so it is never primal-space.
                 id: crate::wengert::ADJOINT_ID_BASE,
-                result: remap[&op.result],
+                result: cloned_res,
                 op: op.op.clone(),
                 inputs,
                 saved_for_backward: false,
                 checkpointed: false,
             });
-            // Clone types/names so downstream type inference matches.
-            if let Some(ty) = primal.var_types.get(&op.result) {
-                adjoint.var_types.insert(remap[&op.result], *ty);
+            if let Some(ty) = primal.var_type(op.result) {
+                adjoint.set_var_type(cloned_res, ty);
             }
-            if let Some(name) = primal.var_names.get(&op.result) {
-                adjoint
-                    .var_names
-                    .insert(remap[&op.result], format!("{name}.ccr_recompute"));
+            if let Some(name) = primal.var_name(op.result) {
+                adjoint.set_var_name(cloned_res, format!("{name}.ccr_recompute"));
             }
         }
-        // The adjoint is lowered with in-place suppression OFF (adjoint
-        // temps are typically single-use). A recompute clone re-executes
-        // an original FORWARD op though — e.g. `silu(x)` — and forward
-        // ops rely on suppression being ON so an FBIP-capable unary
-        // doesn't mutate a still-needed input (like `x`, which the
-        // adjoint's own un-recomputed ops may still read for the real
-        // backward formula) in place. Bracket the clones so they replay
-        // under the same in-place semantics the original forward used.
         if !clones.is_empty() {
             clones.insert(0, suppress_marker(true, fresh));
             clones.push(suppress_marker(false, fresh));
         }
-        adjoint.ops.splice(at..at, clones);
+        adjoint.splice_ops(at, 0, clones);
     }
 
-    // Remap every adjoint reference to a recomputed original onto its
-    // clone, and every shape-only reference onto the stub.
-    for op in adjoint.ops.iter_mut() {
-        for input in op.inputs.iter_mut() {
+    for i in 0..adjoint.len() {
+        for input in adjoint.inputs_mut(i) {
             if let Some(fresh_id) = remap.get(input) {
                 *input = *fresh_id;
             } else if let Some(stub) = stub_remap.get(input) {
@@ -2120,16 +2000,11 @@ pub fn apply_to_adjoint(
         }
     }
 
-    // Per segment: free the clones right after their last adjoint use.
-    // Process in descending last-use order so insertions don't shift
-    // pending positions.
     let mut frees: Vec<(usize, Vec<VarId>)> = Vec::new(); // (last_idx, victims)
     for victims in &plan.per_segment_recompute {
         if victims.is_empty() {
             continue;
         }
-        // Free only Tensor-typed clones; List clones stay for the bulk
-        // cleanup (wrong free function + negligible bytes).
         let fresh_set: HashSet<VarId> = victims
             .iter()
             .filter(|v| plan.free_eligible.contains(v))
@@ -2139,21 +2014,10 @@ pub fn apply_to_adjoint(
             continue;
         }
         let last = adjoint
-            .ops
             .iter()
             .rposition(|op| op.inputs.iter().any(|i| fresh_set.contains(i)));
         if let Some(idx) = last {
-            // Never between the three ops of a weight-gradient chain. The
-            // last reader of a block's recomputed norm output is the
-            // transpose of the LAST projection's weight-gradient chain (Wq
-            // at Coder-1B: `transpose(x.ccr_recompute)`, then the matmul and
-            // the reduce), so the markers landed between the transpose and
-            // the matmul and `wgrad_fusion::plan` declined that chain in
-            // every layer: 96 of 112 chains fused at 1B, and Wq's gradient
-            // ran as a generic transposed copy plus a batched TF32 GEMM,
-            // 75 ms per optimizer update. After the reduce is correct either
-            // way — see `wgrad_fusion::chain_reduce_covering`.
-            let idx = crate::wgrad_fusion::chain_reduce_covering(&adjoint.ops, idx).unwrap_or(idx);
+            let idx = crate::wgrad_fusion::chain_reduce_covering(adjoint, idx).unwrap_or(idx);
             frees.push((idx, fresh_set.into_iter().collect()));
         }
     }
@@ -2165,9 +2029,6 @@ pub fn apply_to_adjoint(
             let result = *fresh;
             *fresh += 1;
             markers.push(WengertOp {
-                // Placeholder; the renumber below assigns the real id. Kept
-                // in the adjoint half so no primal-space id ever exists on
-                // this list, even transiently.
                 id: crate::wengert::ADJOINT_ID_BASE,
                 result,
                 op: PrimalOp::FreeTensor,
@@ -2176,14 +2037,10 @@ pub fn apply_to_adjoint(
                 checkpointed: false,
             });
         }
-        adjoint.ops.splice(last_idx + 1..last_idx + 1, markers);
+        adjoint.splice_ops(last_idx + 1, 0, markers);
     }
 
-    // Renumber adjoint op ids sequentially. Ids stay positional metadata
-    // WITHIN the adjoint (nothing keys off them the way CSHA claims key off
-    // primal ids) — but they carry the adjoint base, which is what keeps a
-    // recompute clone spliced above from ever matching a primal claim key.
-    crate::wengert::renumber_adjoint_ops(&mut adjoint.ops);
+    adjoint.renumber_adjoint();
 
     plan.shape_stubs = shape_stubs;
     plan.per_segment_released = per_segment_released;
@@ -2192,25 +2049,19 @@ pub fn apply_to_adjoint(
     Ok(summary)
 }
 
-/// Static post-transform validation — loud failure over silent skip.
-///
-/// (1) every adjoint input is defined (primal result, primal leaf, earlier
-///     adjoint result, or clone);
-/// (2) no adjoint op after a `FreeTensor` references its victim;
-/// (3) no adjoint op references an early-freed ORIGINAL interior (a
-///     recompute victim or a released save: they were freed in the forward).
 fn validate(
-    primal: &WengertList,
-    adjoint: &WengertList,
+    primal: &WengertTape,
+    adjoint: &WengertTape,
     plan: &CcrPlan,
 ) -> Result<(), CodegenError> {
-    let primal_defined: HashSet<VarId> = primal.ops.iter().map(|o| o.result).collect();
+    let primal_defined: HashSet<VarId> = primal.results.iter().copied().collect();
     let mut defined: HashSet<VarId> = primal_defined.clone();
     let mut freed: HashMap<VarId, usize> = HashMap::new();
     let released: HashSet<VarId> = plan.per_segment_released.iter().flatten().copied().collect();
 
-    for (idx, op) in adjoint.ops.iter().enumerate() {
-        for input in &op.inputs {
+    for op in adjoint.iter() {
+        let idx = op.idx;
+        for input in op.inputs {
             if let Some(&fidx) = freed.get(input) {
                 return Err(CodegenError::new(format!(
                     "[ccr] validation: adjoint op {idx} ({:?} -> v{}) reads \
@@ -2225,16 +2076,10 @@ fn validate(
                     op.op, op.result
                 )));
             }
-            // Ghost adjoint VarIds (never-materialized gradients) are an
-            // accepted pre-existing pattern — but a CLONE with an undefined
-            // input is a transform bug.
             if !defined.contains(input) && op.result != 0 {
-                // Only enforce for ops we spliced (clones + frees have
-                // var_names tagged or are FreeTensor).
                 let is_ours = matches!(op.op, PrimalOp::FreeTensor)
                     || adjoint
-                        .var_names
-                        .get(&op.result)
+                        .var_name(op.result)
                         .is_some_and(|n| n.ends_with(".ccr_recompute"));
                 if is_ours {
                     return Err(CodegenError::new(format!(
@@ -2397,15 +2242,20 @@ mod tests {
     /// 4 products: 30 x 4 multiplies and as many adds, 240 operations.
     #[test]
     fn a_matrix_product_is_weighed_by_its_inner_dimension() {
-        let matmul = op(3, 3, PrimalOp::Matmul, vec![0, 1]);
+        let tape = WengertTape::from_ops(
+            vec![
+                op(3, 3, PrimalOp::Matmul, vec![0, 1]),
+                op(4, 3, PrimalOp::Relu, vec![0]),
+            ],
+            3,
+        );
         let mut shapes: HashMap<VarId, Vec<u64>> = HashMap::new();
         shapes.insert(0, vec![2, 3, 4]);
         shapes.insert(1, vec![4, 5]);
         shapes.insert(3, vec![2, 3, 5]);
-        assert_eq!(recompute_ops(&matmul, 30 * 4, &shapes), 240);
+        assert_eq!(recompute_ops(tape.op_view(0), 30 * 4, &shapes), 240);
         // An elementwise op over the same output: 4 per element.
-        let relu = op(4, 3, PrimalOp::Relu, vec![0]);
-        assert_eq!(recompute_ops(&relu, 30 * 4, &shapes), 120);
+        assert_eq!(recompute_ops(tape.op_view(1), 30 * 4, &shapes), 120);
     }
 
     /// Two matrix products with the same 1 MiB output, one over a 64-wide
@@ -2518,13 +2368,9 @@ mod tests {
     ///   v6 = Add(v5, v4)           (block 1 output)
     ///   v7 = Param head.w
     ///   v8 = Matmul(v6, v7)        (epilogue)
-    fn toy_primal() -> WengertList {
-        let mut var_names = HashMap::new();
-        var_names.insert(1, "m.blocks.0.w".to_string());
-        var_names.insert(2, "m.blocks.1.w".to_string());
-        var_names.insert(7, "m.head.w".to_string());
-        WengertList {
-            ops: vec![
+    fn toy_primal() -> WengertTape {
+        let mut tape = WengertTape::from_ops(
+            vec![
                 op(0, 0, PrimalOp::Input("x".into()), vec![]),
                 op(1, 1, PrimalOp::Param("m.blocks.0.w".into()), vec![]),
                 op(2, 2, PrimalOp::Param("m.blocks.1.w".into()), vec![]),
@@ -2535,21 +2381,15 @@ mod tests {
                 op(7, 7, PrimalOp::Param("m.head.w".into()), vec![]),
                 op(8, 8, PrimalOp::Matmul, vec![6, 7]),
             ],
-            output: 8,
-            var_names,
-            var_types: HashMap::new(),
-        }
+            8,
+        );
+        tape.set_var_name(1, "m.blocks.0.w".to_string());
+        tape.set_var_name(2, "m.blocks.1.w".to_string());
+        tape.set_var_name(7, "m.head.w".to_string());
+        tape
     }
 
-    /// Four-block residual tape (blocks.0..3 + head epilogue) for periodic
-    /// checkpointing. Each block: interior Matmul(prev_out, w_b), output
-    /// Add(interior, prev_out).
-    fn toy_primal_4blocks() -> WengertList {
-        let mut var_names = HashMap::new();
-        for b in 0..4 {
-            var_names.insert(1 + b, format!("m.blocks.{b}.w"));
-        }
-        var_names.insert(13, "m.head.w".to_string());
+    fn toy_primal_4blocks() -> WengertTape {
         let mut ops = vec![
             op(0, 0, PrimalOp::Input("x".into()), vec![]),
             op(1, 1, PrimalOp::Param("m.blocks.0.w".into()), vec![]),
@@ -2557,7 +2397,6 @@ mod tests {
             op(3, 3, PrimalOp::Param("m.blocks.2.w".into()), vec![]),
             op(4, 4, PrimalOp::Param("m.blocks.3.w".into()), vec![]),
         ];
-        // Block b: interior = Matmul(prev_out, w_{b}); output = Add(interior, prev_out).
         let mut prev_out: VarId = 0; // x
         let mut next = 5u32;
         for b in 0..4u32 {
@@ -2570,18 +2409,17 @@ mod tests {
             next += 1;
             prev_out = out;
         }
-        // Epilogue: head.w then Matmul(last_out, head.w).
         ops.push(op(next, next, PrimalOp::Param("m.head.w".into()), vec![]));
         let head = next;
         next += 1;
         ops.push(op(next, next, PrimalOp::Matmul, vec![prev_out, head]));
         let output = next;
-        WengertList {
-            ops,
-            output,
-            var_names,
-            var_types: HashMap::new(),
+        let mut tape = WengertTape::from_ops(ops, output);
+        for b in 0..4 {
+            tape.set_var_name(1 + b, format!("m.blocks.{b}.w"));
         }
+        tape.set_var_name(13, "m.head.w".to_string());
+        tape
     }
 
     #[test]
@@ -2613,7 +2451,7 @@ mod tests {
         let primal = toy_primal_4blocks();
         // Every tensor 100 bytes.
         let sizes: HashMap<VarId, u64> =
-            primal.ops.iter().map(|o| (o.result, 100u64)).collect();
+            primal.results.iter().map(|&r| (r, 100u64)).collect();
         let p1 = plan(&primal, None, CcrPolicy::Block, false, 1).unwrap();
         let ap1 = project_activation_peak(&p1, &sizes);
         // 4 boundaries saved; each segment recomputes 1 interior.
@@ -2639,12 +2477,8 @@ mod tests {
         //
         // Two-block tape, each block = Matmul (Selective-saved) → Gelu
         // (recomputed) → Add-residual (escapes):
-        let mut var_names = HashMap::new();
-        var_names.insert(1, "m.blocks.0.w".to_string());
-        var_names.insert(2, "m.blocks.1.w".to_string());
-        var_names.insert(9, "m.head.w".to_string());
-        let primal = WengertList {
-            ops: vec![
+        let mut primal = WengertTape::from_ops(
+            vec![
                 op(0, 0, PrimalOp::Input("x".into()), vec![]),
                 op(1, 1, PrimalOp::Param("m.blocks.0.w".into()), vec![]),
                 op(2, 2, PrimalOp::Param("m.blocks.1.w".into()), vec![]),
@@ -2657,12 +2491,13 @@ mod tests {
                 op(9, 9, PrimalOp::Param("m.head.w".into()), vec![]),
                 op(10, 10, PrimalOp::Matmul, vec![8, 9]), // epilogue
             ],
-            output: 10,
-            var_names,
-            var_types: HashMap::new(),
-        };
+            10,
+        );
+        primal.set_var_name(1, "m.blocks.0.w".to_string());
+        primal.set_var_name(2, "m.blocks.1.w".to_string());
+        primal.set_var_name(9, "m.head.w".to_string());
         let sizes: HashMap<VarId, u64> =
-            primal.ops.iter().map(|o| (o.result, 100u64)).collect();
+            primal.results.iter().map(|&r| (r, 100u64)).collect();
         let block = plan(&primal, None, CcrPolicy::Block, false, 1).unwrap();
         let sel = plan(&primal, None, CcrPolicy::Selective, false, 1).unwrap();
         let ap_block = project_activation_peak(&block, &sizes);
@@ -2681,7 +2516,7 @@ mod tests {
     fn select_stride_prefers_smallest_that_fits_then_min_peak() {
         let primal = toy_primal_4blocks();
         let sizes: HashMap<VarId, u64> =
-            primal.ops.iter().map(|o| (o.result, 100u64)).collect();
+            primal.results.iter().map(|&r| (r, 100u64)).collect();
         let cands = [1usize, 2, 4];
         // No budget, window G=4 → min projected peak (stride 2 = 1100).
         let c = select_stride(&primal, None, CcrPolicy::Block, &sizes, 4, None, &cands).unwrap();
@@ -2720,8 +2555,8 @@ mod tests {
         let mut plan = plan(&primal, None, CcrPolicy::Block, false, 1).unwrap();
         // Toy adjoint touching both interiors: block-1 grads first (reverse
         // order), then block-0 grads.
-        let mut adjoint = WengertList {
-            ops: vec![
+        let mut adjoint = WengertTape::from_ops(
+            vec![
                 // d_v5-ish: consumes v5 and v4
                 adj_op(0, 100, PrimalOp::Mul, vec![5, 4]),
                 // d_w1: consumes v4 only
@@ -2729,10 +2564,8 @@ mod tests {
                 // d_v3-ish: consumes v3 and v0
                 adj_op(2, 102, PrimalOp::Mul, vec![3, 0]),
             ],
-            output: 0,
-            var_names: HashMap::new(),
-            var_types: HashMap::new(),
-        };
+            0,
+        );
         let mut fresh = 200;
         let summary = apply_to_adjoint(&primal, &mut adjoint, &mut plan, &mut fresh, true).unwrap();
         assert_eq!(
@@ -2741,25 +2574,25 @@ mod tests {
         );
 
         // No adjoint op may still reference the originals v3 / v5.
-        for o in &adjoint.ops {
+        for o in adjoint.iter() {
             if matches!(o.op, PrimalOp::FreeTensor) {
                 continue;
             }
-            assert!(!o.inputs.contains(&3), "v3 not remapped: {:?}", o);
-            assert!(!o.inputs.contains(&5), "v5 not remapped: {:?}", o);
+            assert!(!o.inputs.contains(&3), "v3 not remapped: {:?}", o.op);
+            assert!(!o.inputs.contains(&5), "v5 not remapped: {:?}", o.op);
         }
         // Clones of the two Matmuls exist, and each fresh var is freed
         // after its last use.
         let clone_count = adjoint
             .ops
             .iter()
-            .filter(|o| matches!(o.op, PrimalOp::Matmul))
+            .filter(|o| matches!(o, PrimalOp::Matmul))
             .count();
         assert_eq!(clone_count, 2);
         let free_count = adjoint
             .ops
             .iter()
-            .filter(|o| matches!(o.op, PrimalOp::FreeTensor))
+            .filter(|o| matches!(o, PrimalOp::FreeTensor))
             .count();
         assert_eq!(free_count, 2);
         // Frees come after last uses (validate() already enforced this).
@@ -2804,11 +2637,11 @@ mod tests {
             .ops
             .iter()
             .enumerate()
-            .filter(|(_, o)| matches!(o.op, PrimalOp::FreeTensor))
+            .filter(|(_, o)| matches!(o, PrimalOp::FreeTensor))
             .map(|(i, _)| i)
             .collect();
         assert_eq!(frees.len(), 1, "one free for the clone: {:?}", adjoint.ops);
-        let last_reduce = adjoint.ops.iter().position(|o| o.result == 108).unwrap();
+        let last_reduce = adjoint.find_producer_idx(108).unwrap();
         assert_eq!(frees[0], last_reduce + 1, "the clone's free must follow the chain's reduce");
         let fusable = crate::wgrad_fusion::plan(&adjoint, &HashSet::from([102, 105, 108]));
         assert_eq!(
@@ -2819,24 +2652,16 @@ mod tests {
         );
     }
 
-    /// The tape of `toy_primal` with a Relu between block 0's matrix product
-    /// and its residual add, so block 0 has a chain of two interiors:
-    ///   v3 = Matmul(v0, w0)   v9 = Relu(v3)   v4 = Add(v9, v0)
-    /// Block 1 is unchanged: v5 = Matmul(v4, w1), v6 = Add(v5, v4).
-    fn toy_primal_with_relu() -> WengertList {
+    fn toy_primal_with_relu() -> WengertTape {
         let mut primal = toy_primal();
-        primal.ops[4] = op(4, 4, PrimalOp::Add, vec![9, 0]);
-        primal.ops.insert(4, op(9, 9, PrimalOp::Relu, vec![3]));
+        primal.remove(4);
+        primal.insert(4, op(4, 4, PrimalOp::Add, vec![9, 0]));
+        primal.insert(4, op(9, 9, PrimalOp::Relu, vec![3]));
         primal
     }
 
-    fn adjoint_of(ops: Vec<WengertOp>) -> WengertList {
-        WengertList {
-            ops,
-            output: 0,
-            var_names: HashMap::new(),
-            var_types: HashMap::new(),
-        }
+    fn adjoint_of(ops: Vec<WengertOp>) -> WengertTape {
+        WengertTape::from_ops(ops, 0)
     }
 
     fn reduce(pos: u32, result: VarId, grad: VarId, target: VarId) -> WengertOp {
@@ -2848,14 +2673,10 @@ mod tests {
         )
     }
 
-    fn count_ops(list: &WengertList, pred: impl Fn(&PrimalOp) -> bool) -> usize {
-        list.ops.iter().filter(|o| pred(&o.op)).count()
+    fn count_ops(list: &WengertTape, pred: impl Fn(&PrimalOp) -> bool) -> usize {
+        list.ops.iter().filter(|o| pred(o)).count()
     }
 
-    /// The backward of `v6 = v5 + v4` reduces the incoming gradient to the
-    /// shape of `v5` and never reads its contents. `v5` (a matrix product)
-    /// must not be recomputed for that: a stub captured at the end of the
-    /// block stands in. `v3` is read for its value and is recomputed.
     #[test]
     fn a_victim_read_only_for_its_shape_is_not_recomputed() {
         let primal = toy_primal();
@@ -2879,26 +2700,23 @@ mod tests {
         let (original, stub) = plan.shape_stubs[0];
         assert_eq!(original, 5);
         let reduce_op = adjoint
-            .ops
             .iter()
-            .find(|o| matches!(&o.op, PrimalOp::Passthrough(n) if n == "reduce_to_shape"))
+            .find(|o| matches!(o.op, PrimalOp::Passthrough(n) if n == "reduce_to_shape"))
             .unwrap();
-        assert_eq!(reduce_op.inputs, vec![50, stub], "the reduce reads the stub");
-        assert!(adjoint.ops.iter().all(|o| !o.inputs.contains(&5)));
+        assert_eq!(reduce_op.inputs, &[50, stub], "the reduce reads the stub");
+        assert!(adjoint.iter().all(|o| !o.inputs.contains(&5)));
 
-        // The forward makes the stub just before it frees v5, in block 1's
-        // free list; block 0's list only frees v3.
         plan.free_eligible = HashSet::from([3, 5]);
         let lists = build_segment_free_lists(&plan);
-        assert_eq!(lists[0].ops.len(), 1);
-        assert!(matches!(lists[0].ops[0].op, PrimalOp::FreeTensor));
-        assert_eq!(lists[1].ops.len(), 2);
+        assert_eq!(lists[0].len(), 1);
+        assert!(matches!(lists[0].ops[0], PrimalOp::FreeTensor));
+        assert_eq!(lists[1].len(), 2);
         assert!(
-            matches!(&lists[1].ops[0].op, PrimalOp::Passthrough(n) if n == "ccr_shape_stub")
+            matches!(&lists[1].ops[0], PrimalOp::Passthrough(n) if n == "ccr_shape_stub")
         );
-        assert_eq!((lists[1].ops[0].inputs.clone(), lists[1].ops[0].result), (vec![5], stub));
-        assert!(matches!(lists[1].ops[1].op, PrimalOp::FreeTensor));
-        assert_eq!(lists[1].ops[1].inputs, vec![5]);
+        assert_eq!((lists[1].inputs(0), lists[1].results[0]), (&[5][..], stub));
+        assert!(matches!(lists[1].ops[1], PrimalOp::FreeTensor));
+        assert_eq!(lists[1].inputs(1), &[5]);
     }
 
     /// Only the TARGET of a `reduce_to_shape` (operand 1) is read for its
@@ -3004,13 +2822,13 @@ mod tests {
         assert_eq!(plan.shape_stubs.len(), 1);
         assert_eq!(plan.shape_stubs[0].0, 5);
         // The clone of the Relu still reads the saved original v3.
-        let relu = adjoint.ops.iter().find(|o| matches!(o.op, PrimalOp::Relu)).unwrap();
-        assert_eq!(relu.inputs, vec![3]);
+        let relu = adjoint.iter().find(|o| matches!(o.op, PrimalOp::Relu)).unwrap();
+        assert_eq!(relu.inputs, &[3]);
         // Block 1's free list: the stub, then the release of v5.
         let lists = build_segment_free_lists(&plan);
-        assert_eq!(lists[1].ops.len(), 2);
-        assert_eq!(lists[1].ops[0].result, plan.shape_stubs[0].1);
-        assert_eq!(lists[1].ops[1].inputs, vec![5]);
+        assert_eq!(lists[1].len(), 2);
+        assert_eq!(lists[1].results[0], plan.shape_stubs[0].1);
+        assert_eq!(lists[1].inputs(1), &[5]);
 
         // Without the per-segment lists nothing is released.
         let mut plan = super::plan(&primal, None, CcrPolicy::Selective, false, 1).unwrap();
@@ -3023,8 +2841,7 @@ mod tests {
             apply_to_adjoint(&primal, &mut adjoint, &mut plan, &mut fresh, false).unwrap();
         assert_eq!(summary.released, 0);
         assert!(plan.shape_stubs.is_empty());
-        let reduce_op = &adjoint.ops[0];
-        assert_eq!(reduce_op.inputs, vec![50, 5], "the reduce still reads the saved v5");
+        assert_eq!(adjoint.inputs(0), &[50, 5], "the reduce still reads the saved v5");
     }
 
     /// D1: what the per-segment free lists free and what the CSLA window
@@ -3075,7 +2892,7 @@ mod tests {
             let lists = build_segment_free_lists(&plan);
             let freed: HashSet<VarId> = lists
                 .iter()
-                .flat_map(|l| &l.ops)
+                .flat_map(|l| l.iter())
                 .filter(|o| matches!(o.op, PrimalOp::FreeTensor))
                 .map(|o| o.inputs[0])
                 .collect();
@@ -3085,7 +2902,7 @@ mod tests {
                 "{name}: freed {freed:?} meets the window imports {imports:?}"
             );
             // Every stub the adjoint reads rides the window.
-            for op in &adjoint.ops {
+            for op in adjoint.iter() {
                 for v in op.inputs.iter().filter(|v| stubs.contains(v)) {
                     assert!(imports.contains(v), "{name}: stub v{v} is not buffered");
                 }
@@ -3094,11 +2911,10 @@ mod tests {
             for &(victim, stub) in &plan.shape_stubs {
                 let list = lists
                     .iter()
-                    .find(|l| l.ops.iter().any(|o| o.result == stub))
+                    .find(|l| l.defines(stub))
                     .unwrap_or_else(|| panic!("{name}: no list makes stub v{stub}"));
-                let made = list.ops.iter().position(|o| o.result == stub).unwrap();
+                let made = list.find_producer_idx(stub).unwrap();
                 let free = list
-                    .ops
                     .iter()
                     .position(|o| matches!(o.op, PrimalOp::FreeTensor) && o.inputs == [victim])
                     .unwrap_or_else(|| panic!("{name}: v{victim} is not freed with its stub"));
@@ -3137,34 +2953,23 @@ mod tests {
 
     #[test]
     fn no_blocks_declines() {
-        let primal = WengertList {
-            ops: vec![
+        let primal = WengertTape::from_ops(
+            vec![
                 op(0, 0, PrimalOp::Input("x".into()), vec![]),
                 op(1, 1, PrimalOp::Param("m.w".into()), vec![]),
                 op(2, 2, PrimalOp::Matmul, vec![0, 1]),
             ],
-            output: 2,
-            var_names: HashMap::new(),
-            var_types: HashMap::new(),
-        };
+            2,
+        );
         assert!(plan(&primal, None, CcrPolicy::Block, false, 1).is_none());
     }
 
     #[test]
     fn dropout_mask_is_force_saved() {
         let mut primal = toy_primal();
-        // The mask launch (result = the RNG mask) must never enter the
-        // recompute set: replaying it draws a DIFFERENT mask, decorrelating
-        // the backward from the forward it is differentiating.
-        //
-        // Placement matters (review finding on 6e3993ab): REPLACING block-0's
-        // Matmul would drop the blocks.0.w consumption, push the op outside
-        // every segment, and make the assert vacuously true. Instead the mask
-        // goes BETWEEN the interior Matmul and the boundary Add — a genuine
-        // segment interior with a downstream consumer:
-        //   v3 = Matmul(x, w0); v9 = DropoutMask(v3); v4 = Add(v9, x)
-        primal.ops.insert(4, op(9, 9, PrimalOp::DropoutMask { p: 0.1 }, vec![3]));
-        primal.ops[5] = op(4, 4, PrimalOp::Add, vec![9, 0]);
+        primal.insert(4, op(9, 9, PrimalOp::DropoutMask { p: 0.1 }, vec![3]));
+        primal.remove(5);
+        primal.insert(5, op(4, 4, PrimalOp::Add, vec![9, 0]));
         let plan = plan(&primal, None, CcrPolicy::Block, false, 1).unwrap();
         // Negative control: the ordinary Matmul interior at the SAME segment
         // IS recomputable — proof the segment actually covers these ops, so
@@ -3193,12 +2998,9 @@ mod tests {
             "this test assumes the default"
         );
         let mut primal = toy_primal();
-        // v3 = Matmul(x, w0); v9 = Dropout(v3, key); v4 = Add(v9, x). (Any
-        // earlier var stands in for the key: plan() applies no AD rules.)
-        primal
-            .ops
-            .insert(4, op(9, 9, PrimalOp::Dropout { p: 0.1 }, vec![3, 0]));
-        primal.ops[5] = op(4, 4, PrimalOp::Add, vec![9, 0]);
+        primal.insert(4, op(9, 9, PrimalOp::Dropout { p: 0.1 }, vec![3, 0]));
+        primal.remove(5);
+        primal.insert(5, op(4, 4, PrimalOp::Add, vec![9, 0]));
         let block = plan(&primal, None, CcrPolicy::Block, false, 1).unwrap();
         assert!(
             block.recompute.contains(&3),
@@ -3221,22 +3023,16 @@ mod tests {
     /// recompute victim under Block; the backward reads it only for its shape
     /// (the residual add) and the key only in the dropout backward, so under
     /// both it is freed at its block's end with a stub and never recomputed.
-    fn toy_primal_with_dropout() -> WengertList {
+    fn toy_primal_with_dropout() -> WengertTape {
         let mut primal = toy_primal_with_relu();
-        primal
-            .ops
-            .insert(5, op(11, 11, PrimalOp::DropoutMask { p: 0.1 }, vec![9]));
-        primal
-            .ops
-            .insert(6, op(12, 12, PrimalOp::Dropout { p: 0.1 }, vec![9, 11]));
-        primal.ops[7] = op(4, 4, PrimalOp::Add, vec![12, 0]);
+        primal.insert(5, op(11, 11, PrimalOp::DropoutMask { p: 0.1 }, vec![9]));
+        primal.insert(6, op(12, 12, PrimalOp::Dropout { p: 0.1 }, vec![9, 11]));
+        primal.remove(7);
+        primal.insert(7, op(4, 4, PrimalOp::Add, vec![12, 0]));
         primal
     }
 
-    /// The adjoint as the compiler emits it for that block: the residual
-    /// gradient reduced onto the output (shape only), then the dropout
-    /// backward reading the key.
-    fn dropout_tail_adjoint() -> WengertList {
+    fn dropout_tail_adjoint() -> WengertTape {
         let bwd = crate::source_ad::dropout_backward_name(0.1);
         adjoint_of(vec![
             reduce(0, 100, 50, 12),
@@ -3244,12 +3040,11 @@ mod tests {
         ])
     }
 
-    fn the_dropout_backward(adjoint: &WengertList) -> &WengertOp {
+    fn the_dropout_backward(adjoint: &WengertTape) -> crate::wengert::WengertOpRef<'_> {
         adjoint
-            .ops
             .iter()
             .find(|o| {
-                matches!(&o.op, PrimalOp::Passthrough(n)
+                matches!(o.op, PrimalOp::Passthrough(n)
                     if n.starts_with(crate::source_ad::DROPOUT_BACKWARD_PREFIX))
             })
             .expect("the dropout backward")
@@ -3273,7 +3068,9 @@ mod tests {
                 "{policy:?}: the key is force-saved, never released"
             );
             match policy {
-                CcrPolicy::Selective => assert!(plan.per_segment_kept[0].contains(&12)),
+                CcrPolicy::Selective | CcrPolicy::SelectiveWithNorms => {
+                    assert!(plan.per_segment_kept[0].contains(&12))
+                }
                 CcrPolicy::Block => assert!(plan.per_segment_recompute[0].contains(&12)),
             }
             let mut adjoint = dropout_tail_adjoint();
@@ -3283,7 +3080,6 @@ mod tests {
             // Freed at the segment's end: released (Selective) or an
             // unrecomputed shape-only victim (Block); either way a stub.
             let freed = build_segment_free_lists(&plan)[0]
-                .ops
                 .iter()
                 .filter(|o| matches!(o.op, PrimalOp::FreeTensor))
                 .map(|o| o.inputs[0])
@@ -3303,13 +3099,13 @@ mod tests {
                 .expect("a stub for the output")
                 .1;
             assert_eq!(
-                adjoint.ops[0].inputs,
-                vec![50, stub],
+                adjoint.inputs(0),
+                &[50, stub],
                 "{policy:?}: the reduce reads the stub"
             );
             assert_eq!(
                 the_dropout_backward(&adjoint).inputs,
-                vec![100, 11],
+                &[100, 11],
                 "{policy:?}: the backward still reads the saved key"
             );
             assert_eq!(
@@ -3319,9 +3115,6 @@ mod tests {
         }
     }
 
-    /// A backward that reads the dropout output's VALUE: under Selective it
-    /// stays resident (no replay); under Block it is recomputed from its key
-    /// by a clone of the apply, which reads the saved key.
     #[test]
     fn a_dropout_output_read_for_value_is_kept_or_replayed_from_its_key() {
         let primal = toy_primal_with_dropout();
@@ -3338,8 +3131,8 @@ mod tests {
         assert!(!plan.per_segment_released[0].contains(&12));
         assert!(!plan.recompute.contains(&12));
         assert_eq!(
-            adjoint.ops[1].inputs,
-            vec![12, 100],
+            adjoint.inputs(1),
+            &[12, 100],
             "the product reads the saved output"
         );
 
@@ -3352,17 +3145,16 @@ mod tests {
             .iter()
             .find(|(_, orig)| **orig == 12)
             .expect("the output is recomputed");
-        let replay = adjoint.ops.iter().find(|o| o.result == clone).unwrap();
+        let replay = adjoint.find_producer(clone).unwrap();
         assert!(matches!(replay.op, PrimalOp::Dropout { .. }));
         assert_eq!(replay.inputs[1], 11, "the replay reads the saved key");
         let product = adjoint
-            .ops
             .iter()
             .find(|o| matches!(o.op, PrimalOp::Mul))
             .unwrap();
         assert_eq!(
             product.inputs,
-            vec![clone, 100],
+            &[clone, 100],
             "the product reads the replay"
         );
         assert_eq!(
@@ -3375,19 +3167,15 @@ mod tests {
     #[test]
     fn a_dropout_key_read_by_anything_but_its_backward_is_refused() {
         let primal = toy_primal_with_dropout();
-        // The stored-mask backward's multiply reading a key would read 32
-        // bytes as a tensor the size of the input.
         let adjoint = adjoint_of(vec![adj_op(0, 101, PrimalOp::Mul, vec![100, 11])]);
         let err = crate::source_ad::check_dropout_key_readers(&primal, &adjoint).unwrap_err();
         assert!(
             err.contains("VarId 11") && err.contains("NSL_DROPOUT_REGEN=0"),
             "{err}"
         );
-        // In the forward, only the dropout's own apply op may name it.
         let mut bad = primal.clone();
-        bad.ops.push(op(13, 13, PrimalOp::Relu, vec![11]));
+        bad.push_op(op(13, 13, PrimalOp::Relu, vec![11]));
         assert!(crate::source_ad::check_dropout_key_readers(&bad, &adjoint_of(vec![])).is_err());
-        // The key as operand 0 of the backward (a swapped pair) is refused too.
         let bwd = crate::source_ad::dropout_backward_name(0.1);
         let swapped = adjoint_of(vec![adj_op(
             0,
@@ -3396,7 +3184,6 @@ mod tests {
             vec![11, 100],
         )]);
         assert!(crate::source_ad::check_dropout_key_readers(&primal, &swapped).is_err());
-        // And the name carries p exactly.
         assert_eq!(
             crate::source_ad::dropout_backward_p(&crate::source_ad::dropout_backward_name(0.1))
                 .map(f64::to_bits),
@@ -3410,12 +3197,10 @@ mod tests {
 
     #[test]
     fn a_random_draw_is_force_saved() {
-        // Same placement as the dropout-mask test above: the draw sits in
-        // block 0's interior with a downstream consumer.
-        //   v3 = Matmul(x, w0); v9 = randn(); v4 = Add(v9, x)
         let mut primal = toy_primal();
-        primal.ops.insert(4, op(9, 9, PrimalOp::Passthrough("randn".into()), vec![]));
-        primal.ops[5] = op(4, 4, PrimalOp::Add, vec![9, 0]);
+        primal.insert(4, op(9, 9, PrimalOp::Passthrough("randn".into()), vec![]));
+        primal.remove(5);
+        primal.insert(5, op(4, 4, PrimalOp::Add, vec![9, 0]));
         let plan = plan(&primal, None, CcrPolicy::Block, false, 1).unwrap();
         assert!(
             plan.recompute.contains(&3),
@@ -3425,35 +3210,25 @@ mod tests {
             !plan.recompute.contains(&9),
             "randn must not be re-drawn in the backward"
         );
-        // A deterministic creation op in the same position stays
-        // recomputable: the rule is about randomness, not about creation.
         let mut primal = toy_primal();
-        primal.ops.insert(4, op(9, 9, PrimalOp::Passthrough("ones_like".into()), vec![3]));
-        primal.ops[5] = op(4, 4, PrimalOp::Add, vec![9, 0]);
+        primal.insert(4, op(9, 9, PrimalOp::Passthrough("ones_like".into()), vec![3]));
+        primal.remove(5);
+        primal.insert(5, op(4, 4, PrimalOp::Add, vec![9, 0]));
         let deterministic = super::plan(&primal, None, CcrPolicy::Block, false, 1).unwrap();
         assert!(deterministic.recompute.contains(&9), "ones_like is replayable");
     }
 
     #[test]
     fn dropout_is_not_recomputed_under_the_selective_policy() {
-        // The force-save tests above plan under Block. Coder-500M's production
-        // line runs --checkpoint-selective with dropout 0.1, and Selective
-        // replays exactly the cheap elementwise interiors a dropout sits among.
-        // Neither the draw nor the dropout's output may be a recompute victim
-        // there: a re-run draw is a different mask, and the backward would
-        // differentiate values the forward never produced. The dropout sits
-        // after a Relu, which Selective does replay (the control):
-        //   v3 = Matmul(x, w0); v10 = Relu(v3); v9 = <dropout op>(v10);
-        //   v4 = Add(v9, x)
         for (what, dropout, inputs) in [
             ("DropoutMask", PrimalOp::DropoutMask { p: 0.1 }, vec![10]),
-            // inputs[1] is the mask slot of the two-op split.
             ("Dropout", PrimalOp::Dropout { p: 0.1 }, vec![10, 0]),
         ] {
             let mut primal = toy_primal();
-            primal.ops[4] = op(4, 4, PrimalOp::Add, vec![9, 0]);
-            primal.ops.insert(4, op(9, 9, dropout, inputs));
-            primal.ops.insert(4, op(10, 10, PrimalOp::Relu, vec![3]));
+            primal.remove(4);
+            primal.insert(4, op(4, 4, PrimalOp::Add, vec![9, 0]));
+            primal.insert(4, op(9, 9, dropout, inputs));
+            primal.insert(4, op(10, 10, PrimalOp::Relu, vec![3]));
             let plan = plan(&primal, None, CcrPolicy::Selective, false, 1).unwrap();
             assert!(
                 plan.recompute.contains(&10),
@@ -3473,8 +3248,14 @@ mod tests {
         // Insert a Relu over block-0's Matmul so the block has one cheap
         // and one expensive interior: v3 = Matmul, v9 = Relu(v3), and the
         // residual add consumes the Relu instead.
-        primal.ops[4] = op(4, 4, PrimalOp::Add, vec![9, 0]);
-        primal.ops.insert(4, op(9, 9, PrimalOp::Relu, vec![3]));
+        primal.splice_ops(
+            4,
+            1,
+            [
+                op(9, 9, PrimalOp::Relu, vec![3]),
+                op(4, 4, PrimalOp::Add, vec![9, 0]),
+            ],
+        );
         let plan = plan(&primal, None, CcrPolicy::Selective, false, 1).unwrap();
         assert!(!plan.recompute.contains(&3), "matmul output must stay saved");
         assert!(plan.recompute.contains(&9), "relu is replayable");
@@ -3483,8 +3264,14 @@ mod tests {
     #[test]
     fn compress_targets_selective_saves_and_splices_decompress() {
         let mut primal = toy_primal();
-        primal.ops[4] = op(4, 4, PrimalOp::Add, vec![9, 0]);
-        primal.ops.insert(4, op(9, 9, PrimalOp::Relu, vec![3]));
+        primal.splice_ops(
+            4,
+            1,
+            [
+                op(9, 9, PrimalOp::Relu, vec![3]),
+                op(4, 4, PrimalOp::Add, vec![9, 0]),
+            ],
+        );
         let mut plan = plan(&primal, None, CcrPolicy::Selective, true, 1).unwrap();
         assert!(
             plan.compress.contains(&3) && plan.compress.contains(&5),
@@ -3500,26 +3287,26 @@ mod tests {
         let mut fresh = 300;
         let map = insert_compressed_saves(&mut primal, &mut plan, &mut fresh);
         let half = map[&3];
-        let is_cast_of = |o: &WengertOp, v: VarId| {
-            matches!(&o.op, PrimalOp::Passthrough(p) if p == "ccr_cast_bf16") && o.inputs == vec![v]
+        let is_cast_of = |o: WengertOpRef<'_>, v: VarId| {
+            matches!(o.op, PrimalOp::Passthrough(p) if p == "ccr_cast_bf16") && o.inputs == [v]
         };
         let is_free_of =
-            |o: &WengertOp, v: VarId| matches!(o.op, PrimalOp::FreeTensor) && o.inputs == vec![v];
+            |o: WengertOpRef<'_>, v: VarId| matches!(o.op, PrimalOp::FreeTensor) && o.inputs == [v];
         // Each block's cast and free sit at the END OF THAT BLOCK, after its
         // last reader of the full-precision value (the Relu at 4) and before
         // the next block's first op: v3 is released while block 1 runs, not
         // after the whole forward.
-        assert!(is_cast_of(&primal.ops[6], 3), "{:?}", primal.ops[6]);
-        assert!(is_free_of(&primal.ops[7], 3), "{:?}", primal.ops[7]);
+        assert!(is_cast_of(primal.op_view(6), 3), "{:?}", primal.op_view(6));
+        assert!(is_free_of(primal.op_view(7), 3), "{:?}", primal.op_view(7));
         assert!(
-            matches!(primal.ops[8].op, PrimalOp::Matmul) && primal.ops[8].result == 5,
+            matches!(primal.ops[8], PrimalOp::Matmul) && primal.results[8] == 5,
             "block 1 starts right after block 0's casts: {:?}",
-            primal.ops[8]
+            primal.op_view(8)
         );
-        assert!(is_cast_of(&primal.ops[11], 5), "{:?}", primal.ops[11]);
-        assert!(is_free_of(&primal.ops[12], 5), "{:?}", primal.ops[12]);
-        assert_eq!(primal.ops[13].result, 8, "the head follows block 1's casts");
-        assert_eq!(primal.ops.len(), 14);
+        assert!(is_cast_of(primal.op_view(11), 5), "{:?}", primal.op_view(11));
+        assert!(is_free_of(primal.op_view(12), 5), "{:?}", primal.op_view(12));
+        assert_eq!(primal.results[13], 8, "the head follows block 1's casts");
+        assert_eq!(primal.len(), 14);
         // The segments moved with the ops they describe.
         assert_eq!((plan.segments[0].start, plan.segments[0].end), (3, 8));
         assert_eq!((plan.segments[1].start, plan.segments[1].end), (8, 13));
@@ -3531,19 +3318,17 @@ mod tests {
         assert_eq!((again.segments[1].start, again.segments[1].end), (8, 13));
 
         // Adjoint consuming the original v3 gets a restore.
-        let mut adjoint = WengertList {
-            ops: vec![adj_op(0, 100, PrimalOp::Mul, vec![3, 0])],
-            output: 0,
-            var_names: HashMap::new(),
-            var_types: HashMap::new(),
-        };
+        let mut adjoint = WengertTape::from_ops(
+            vec![adj_op(0, 100, PrimalOp::Mul, vec![3, 0])],
+            0,
+        );
         splice_decompress(&mut adjoint, &map, &mut fresh).unwrap();
-        assert!(matches!(&adjoint.ops[0].op, PrimalOp::Passthrough(p) if p == "ccr_cast_f32"));
-        assert_eq!(adjoint.ops[0].inputs, vec![half]);
-        assert!(matches!(adjoint.ops[1].op, PrimalOp::FreeTensor));
-        assert_eq!(adjoint.ops[1].inputs, vec![half]);
-        let restored = adjoint.ops[0].result;
-        assert_eq!(adjoint.ops[2].inputs, vec![restored, 0], "consumer remapped");
+        assert!(matches!(&adjoint.ops[0], PrimalOp::Passthrough(p) if p == "ccr_cast_f32"));
+        assert_eq!(adjoint.inputs(0), [half]);
+        assert!(matches!(adjoint.ops[1], PrimalOp::FreeTensor));
+        assert_eq!(adjoint.inputs(1), [half]);
+        let restored = adjoint.results[0];
+        assert_eq!(adjoint.inputs(2), [restored, 0], "consumer remapped");
     }
 
     #[test]

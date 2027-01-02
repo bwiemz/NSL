@@ -14,6 +14,26 @@ use crate::tensor::NslTensor;
 #[cfg(feature = "cuda")]
 use crate::autodiff;
 
+#[cfg(feature = "experimental-csha")]
+use crate::pca_tier_b_runtime as pca_tier_b_compat;
+#[cfg(not(feature = "experimental-csha"))]
+mod pca_tier_b_compat {
+    pub(crate) fn assert_tier_b_sentinels(_fn_name: &str, _tier_b_ptx_ptr: i64, _tier_b_name_ptr: i64) {}
+    #[cfg(feature = "cuda")]
+    pub(crate) fn should_dispatch_tier_b_at_runtime(_tier_b_ptx_ptr: i64, _seg_ptr: i64, _seq_len: u32) -> bool {
+        false
+    }
+    #[cfg(not(feature = "cuda"))]
+    #[allow(dead_code)]
+    pub(crate) fn should_dispatch_tier_b_at_runtime(_tier_b_ptx_ptr: i64, _seg_ptr: i64, _seq_len: u32) -> bool {
+        false
+    }
+    #[cfg(feature = "cuda")]
+    pub(crate) fn segment_ids_fit_shared_memory(seq_len: i64) -> bool {
+        seq_len >= 0 && seq_len <= 16384
+    }
+}
+
 /// One-time log guard: prints the selected kernel variant (FA3 or FA2) only once.
 #[cfg(feature = "cuda")]
 static FA_VARIANT_LOGGED: AtomicBool = AtomicBool::new(false);
@@ -558,7 +578,7 @@ pub extern "C" fn nsl_flash_attention(
     tier_b_ptx_ptr: i64,
     tier_b_name_ptr: i64,
 ) -> i64 {
-    use crate::pca_tier_b_runtime::{
+    use self::pca_tier_b_compat::{
         assert_tier_b_sentinels, should_dispatch_tier_b_at_runtime,
     };
 
@@ -1635,7 +1655,7 @@ pub extern "C" fn nsl_sdpa_fused_forward(
     block_q: i64, block_kv: i64,
     shared_mem_bytes: i64,
 ) -> i64 {
-    use crate::pca_tier_b_runtime::assert_tier_b_sentinels;
+    use self::pca_tier_b_compat::assert_tier_b_sentinels;
 
     // Tier B extension entry: assert sentinel agreement (planner spec §4.3).
     assert_tier_b_sentinels(
@@ -1647,7 +1667,7 @@ pub extern "C" fn nsl_sdpa_fused_forward(
     #[cfg(feature = "cuda")]
     {
         use crate::cuda::inner;
-        use crate::pca_tier_b_runtime::should_dispatch_tier_b_at_runtime;
+        use self::pca_tier_b_compat::should_dispatch_tier_b_at_runtime;
 
         // Baked into the PTX variant at codegen time (see doc comment).
         let _ = causal;
@@ -1851,7 +1871,7 @@ pub extern "C" fn nsl_sdpa_fused_forward(
         // does not bound the copy. Past that buffer's capacity it would
         // write over the tiles that follow it.
         if segment_ids_ptr != 0
-            && !crate::pca_tier_b_runtime::segment_ids_fit_shared_memory(s)
+            && !self::pca_tier_b_compat::segment_ids_fit_shared_memory(s)
         {
             flash_bwd_warn_once(
                 "[nsl] packed attention: the sequence is longer than the 16384 \
@@ -2484,7 +2504,7 @@ pub extern "C" fn nsl_flash_attention_csha(
     // sentinel-0 default is byte-identical for every existing caller.
     num_docs_or_zero: i64,
 ) -> i64 {
-    use crate::pca_tier_b_runtime::{
+    use self::pca_tier_b_compat::{
         assert_tier_b_sentinels, should_dispatch_tier_b_at_runtime,
     };
 
@@ -2902,7 +2922,7 @@ pub extern "C" fn nsl_flash_attention_csha_with_saves(
     // mirrors that behaviour exactly.
     num_docs_or_zero: i64,
 ) -> i64 {
-    use crate::pca_tier_b_runtime::{
+    use self::pca_tier_b_compat::{
         assert_tier_b_sentinels, should_dispatch_tier_b_at_runtime,
     };
 
@@ -3526,7 +3546,7 @@ pub extern "C" fn nsl_flash_attention_csha_backward(
     // suffix + nonzero count) returns -1 with an `eprintln!` diagnostic.
     num_docs_or_zero: i64,
 ) -> i64 {
-    use crate::pca_tier_b_runtime::{
+    use self::pca_tier_b_compat::{
         assert_tier_b_sentinels, should_dispatch_tier_b_at_runtime,
     };
 
@@ -5841,7 +5861,7 @@ pub extern "C" fn nsl_flash_attention_backward(
     // PCA Stage C: [batch, seq] segment ids for packed batches (0 = none).
     segment_ids_ptr: i64,
 ) -> i64 {
-    use crate::pca_tier_b_runtime::assert_tier_b_sentinels;
+    use self::pca_tier_b_compat::assert_tier_b_sentinels;
 
     // Tier B extension entry: assert sentinel agreement (planner spec §4.3).
     // Two-phase backward has no canonical dispatch shape; the runtime gate is

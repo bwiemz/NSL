@@ -254,8 +254,8 @@ fn nothing_after_the_limit_is_parsed() {
     let source = format!("let a = 1\n{}let = 2\n", deep("lists"));
     let (module, diags) = parse(&source);
     assert_eq!(messages(&diags).len(), 1, "{:?}", messages(&diags));
-    assert_eq!(module.stmts.len(), 2, "the good statement and the cut-off one");
-    assert!(matches!(module.stmts[0].kind, StmtKind::VarDecl { .. }));
+    assert_eq!(module.stmts().len(), 2, "the good statement and the cut-off one");
+    assert!(matches!(module.arena.stmt_kind(module.stmts()[0]), StmtKind::VarDecl { .. }));
 }
 
 #[test]
@@ -272,8 +272,9 @@ fn the_limit_stops_the_parser_on_the_input_not_past_it() {
                 assert_eq!(label.span.file_id, FileId(1), "{}: {d:?}", shape.name);
             }
         }
-        for stmt in &module.stmts {
-            assert_eq!(stmt.span.file_id, FileId(1), "{}: {:?}", shape.name, stmt.span);
+        for &stmt in module.stmts() {
+            let span = module.arena.stmt_span(stmt);
+            assert_eq!(span.file_id, FileId(1), "{}: {:?}", shape.name, span);
         }
     }
 }

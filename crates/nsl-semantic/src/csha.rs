@@ -16,7 +16,7 @@
 
 use nsl_ast::decl::Decorator;
 use nsl_ast::expr::ExprKind;
-use nsl_ast::{Span, Symbol};
+use nsl_ast::{AstArena, Span, Symbol};
 use nsl_errors::Diagnostic;
 
 /// The three CSHA fusion levels defined in §2 of the paper.
@@ -57,6 +57,7 @@ pub struct CshaConfig {
 }
 
 pub fn validate_csha_decorator(
+    arena: &AstArena,
     deco: &Decorator,
     resolve_sym: &dyn Fn(Symbol) -> String,
     diagnostics: &mut Vec<Diagnostic>,
@@ -65,9 +66,9 @@ pub fn validate_csha_decorator(
     let mut target: Option<String> = None;
     let mut disabled = false;
 
-    if let Some(ref args) = deco.args {
-        for arg in args {
-            let Some(ref name_sym) = arg.name else {
+    if let Some(args) = deco.args {
+        for arg in arena.args(args) {
+            let Some(name_sym) = arg.name else {
                 diagnostics.push(
                     Diagnostic::error(
                         "@csha: positional arguments are not allowed".to_string(),
@@ -76,10 +77,10 @@ pub fn validate_csha_decorator(
                 );
                 continue;
             };
-            let aname = resolve_sym(*name_sym);
+            let aname = resolve_sym(name_sym);
             match aname.as_str() {
-                "level" => match &arg.value.kind {
-                    ExprKind::IntLiteral(n) => match CshaLevel::from_u8(*n as u8) {
+                "level" => match *arena.expr_kind(arg.value) {
+                    ExprKind::IntLiteral(n) => match CshaLevel::from_u8(n as u8) {
                         Some(l) => level = Some(l),
                         None => diagnostics.push(
                             Diagnostic::error(format!(
@@ -96,9 +97,9 @@ pub fn validate_csha_decorator(
                         .with_label(arg.span, "expected integer"),
                     ),
                 },
-                "target" => match &arg.value.kind {
-                    ExprKind::Ident(sym) => target = Some(resolve_sym(*sym)),
-                    ExprKind::StringLiteral(s) => target = Some(s.clone()),
+                "target" => match *arena.expr_kind(arg.value) {
+                    ExprKind::Ident(sym) => target = Some(resolve_sym(sym)),
+                    ExprKind::StringLiteral(s) => target = Some(arena.str(s).to_owned()),
                     _ => diagnostics.push(
                         Diagnostic::error(
                             "@csha: target must be an identifier (e.g. h100, rtx5070ti)"
@@ -107,8 +108,8 @@ pub fn validate_csha_decorator(
                         .with_label(arg.span, "expected ident"),
                     ),
                 },
-                "disable" | "disabled" => match &arg.value.kind {
-                    ExprKind::BoolLiteral(b) => disabled = *b,
+                "disable" | "disabled" => match *arena.expr_kind(arg.value) {
+                    ExprKind::BoolLiteral(b) => disabled = b,
                     _ => diagnostics.push(
                         Diagnostic::error(
                             "@csha: disable must be a boolean literal".to_string(),
